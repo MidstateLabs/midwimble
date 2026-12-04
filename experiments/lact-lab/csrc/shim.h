@@ -1,0 +1,55 @@
+//! Bounded C shim over the pinned LACTv2 reference library.
+//!
+//! Exists so the Rust side never needs the layout of `context_t`, `coin_t` or
+//! `header_t`. Every struct is passed as an opaque, caller-allocated blob whose
+//! size the shim reports; all field access, allocation and freeing happens here.
+//!
+//! # Preconditions
+//! - Every non-null pointer argument refers to a buffer of at least the size
+//!   reported by the matching `shim_*_size()` call.
+//! - `shim_ctx_init` has succeeded before any other call that takes a context.
+//!
+//! # Postconditions
+//! - All functions return 0 on success and a negative value on failure.
+//! - No function frees a caller-owned buffer except the matching `*_free`.
+
+#ifndef LACT_LAB_SHIM_H
+#define LACT_LAB_SHIM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+size_t shim_ctx_size(void);
+size_t shim_coin_size(void);
+size_t shim_header_size(void);
+size_t shim_mask_bytes(void);
+
+int shim_ctx_init(void *ctx, const uint8_t seed[48]);
+void shim_ctx_free(void *ctx);
+
+int shim_coin_create(void *ctx, void *coin, uint8_t *mask, uint64_t v);
+int shim_coin_verify(void *ctx, void *coin);
+int shim_coin_open(void *ctx, void *coin, const uint8_t *mask, uint64_t v);
+
+int shim_header_create(void *ctx,
+                       void *header,
+                       unsigned int out_len,
+                       void *out_coins,
+                       const uint8_t *out_masks,
+                       const uint64_t *v_out,
+                       unsigned int in_len,
+                       void *in_coins,
+                       const uint8_t *in_masks,
+                       const uint64_t *v_in);
+int shim_header_verify(void *ctx, void *header);
+void shim_header_free(void *header);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

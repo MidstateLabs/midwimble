@@ -1,0 +1,23 @@
+[package]
+name = "lact-lab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-only"
+description = "Isolated demonstrator wrapping the pinned LACTv2 reference implementation (GPL-3.0). Not part of midwimble."
+
+# Deliberately NOT a workspace member and NOT a dependency of the root crate.
+# `experiments/` sits outside the root package's source tree, so `cargo test` in
+# the repository root never builds this crate.
+
+[lib]
+name = "lact_lab"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lact-bench"
+path = "src/bin/bench.rs"
+
+[profile.release]
+opt-level = 3
+debug = false
