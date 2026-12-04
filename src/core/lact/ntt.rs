@@ -316,6 +316,70 @@ pub fn makeup(a: &mut Poly, hint: &Poly) {
     }
 }
 
+
+/// Multiplies `a` by `value * X^i` in the negacyclic ring, the reference's
+/// `poly_easy_mul`.
+///
+/// Exists because the challenge response uses rotation by a known index rather
+/// than a general convolution, which is far cheaper.
+///
+/// # Preconditions
+/// - `i < N`.
+///
+/// # Postconditions
+/// - `c[j + i] = value * a[j]`, with the wrap-around negated.
+pub fn easy_mul(c: &mut Poly, a: &Poly, i: usize, value: i64) {
+    let mut tmp = [0i64; N];
+    for j in 0..(N - i) {
+        tmp[j + i] = value * a[j];
+    }
+    for j in (N - i)..N {
+        tmp[j + i - N] = -(value * a[j]);
+    }
+    *c = tmp;
+}
+
+/// Reduces every coefficient into the centred range, the reference's
+/// `poly_reduce_exact`.
+///
+/// # Postconditions
+/// - Each coefficient is in `[-(q-1)/2, (q-1)/2]`.
+pub fn reduce_exact(a: &mut Poly) {
+    for x in a.iter_mut() {
+        *x = reduce64_exact(*x);
+    }
+}
+
+/// Replaces every coefficient by `a * 2^p`, the reference's `poly_roundup`.
+///
+/// # Postconditions
+/// - Coefficients are congruent to `2^p` times their input modulo `q`.
+pub fn roundup_poly(a: &mut Poly, p: u32) {
+    for x in a.iter_mut() {
+        *x = roundup(*x, p);
+    }
+}
+
+/// Element-wise addition of two polynomials into a third.
+///
+/// # Postconditions
+/// - `c[i] = a[i] + b[i]`, unreduced.
+pub fn add_poly(c: &mut Poly, a: &Poly, b: &Poly) {
+    for i in 0..N {
+        c[i] = a[i] + b[i];
+    }
+}
+
+/// Element-wise subtraction of two polynomials into a third.
+///
+/// # Postconditions
+/// - `c[i] = a[i] - b[i]`, unreduced.
+pub fn sub_poly(c: &mut Poly, a: &Poly, b: &Poly) {
+    for i in 0..N {
+        c[i] = a[i] - b[i];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

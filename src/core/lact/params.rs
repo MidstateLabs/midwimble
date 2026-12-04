@@ -47,6 +47,15 @@ pub const GAMMA2: i64 = 549_755_813_888;
 /// Rounding parameter for the commitment `u` — `u_ERROR`.
 pub const U_ERROR: u32 = 14;
 
+/// Norm bound `GAMMA1 = 2^32` for the aggregated `s1` polynomial.
+pub const GAMMA1: i64 = 4_294_967_296;
+
+/// Rounding parameter for `t1` — `t1_ERROR`.
+pub const T1_ERROR: u32 = 24;
+
+/// Rounding parameter for `t2` — `t2_ERROR`.
+pub const T2_ERROR: u32 = 33;
+
 /// Maximum number of non-zero hint coefficients — `CHI`.
 pub const CHI: u32 = 64;
 
