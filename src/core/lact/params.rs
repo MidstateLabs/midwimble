@@ -44,6 +44,9 @@ pub const Q2: i64 = 8_796_093_014_016;
 /// Norm bound `GAMMA2 = 2^39`.
 pub const GAMMA2: i64 = 549_755_813_888;
 
+/// Rounding parameter for the commitment `u` — `u_ERROR`.
+pub const U_ERROR: u32 = 14;
+
 /// Maximum number of non-zero hint coefficients — `CHI`.
 pub const CHI: u32 = 64;
 

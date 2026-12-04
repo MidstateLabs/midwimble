@@ -30,11 +30,23 @@
 //! - Every fallible entry point returns [`LactError`]; nothing panics on
 //!   untrusted input and no loop runs without a bound.
 
+pub mod coin;
 pub mod ntt;
 pub mod pack;
 pub mod params;
+pub mod shake;
 
+pub use coin::{Coin, LactContext};
 pub use ntt::Poly;
+
+/// Fixed laboratory seed used by the tests and cross-checks in this module.
+///
+/// Exists so every vector in `core::lact` is derived from one documented seed
+/// that also exists in the C oracle (`experiments/lact-lab`).
+///
+/// # Postconditions
+/// - 48 bytes, matching `LAB_SEED` in the demonstrator.
+pub const LAB_SEED: [u8; 48] = *b"MIDWIMBLE-LACT-LAB-SEED-000000000000000000000000";
 
 /// Failure modes of the LACT+ engine.
 ///
