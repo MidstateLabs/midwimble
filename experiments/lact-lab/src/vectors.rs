@@ -140,9 +140,8 @@ pub fn fixture_two_in_two_out(ctx: &LactContext) -> Result<Fixture, Error> {
     let input_values = vec![6u64, 4u64];
     let outputs = vec![out0, out1];
     let output_masks = vec![out0_mask, out1_mask];
-    // 10 in, 10 out: the reference has no fee field and rejects any header whose
-    // sums differ (see `docs/LACT_ARCHITECTURE.md` §5). Fees therefore need an
-    // explicit output or a minted delta in any Midwimble adoption.
+    // 10 in, 10 out. The reference has no fee field and rejects any header whose
+    // sums differ, so every fixture here is zero-fee (see finding F-LAB-1).
     let output_values = vec![7u64, 3u64];
 
     let header = build_header(

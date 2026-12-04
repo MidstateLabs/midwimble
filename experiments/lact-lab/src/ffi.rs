@@ -42,6 +42,16 @@ extern "C" {
     ) -> c_int;
     fn shim_header_verify(ctx: *mut c_void, header: *mut c_void) -> c_int;
     fn shim_header_free(header: *mut c_void);
+
+    fn shim_store_size() -> usize;
+    fn shim_store_open(store: *mut c_void, seed: *const u8, path: *const std::os::raw::c_char);
+    fn shim_store_close(store: *mut c_void);
+    fn shim_store_verify(store: *mut c_void) -> c_int;
+    fn shim_ucoin_check(store: *mut c_void, coin: *const c_void) -> c_int;
+    fn shim_ucoin_add(store: *mut c_void, coin: *const c_void);
+
+    fn shim_coin_offset_u() -> usize;
+    fn shim_header_offset_sigma() -> usize;
 }
 
 /// Byte size of one opaque context blob.
@@ -51,6 +61,7 @@ extern "C" {
 /// # Postconditions
 /// - Returns a non-zero size that is stable for the linked archive.
 pub fn ctx_size() -> usize {
+    // SAFETY: no arguments, no pointers; it only returns a compile-time constant.
     unsafe { shim_ctx_size() }
 }
 
@@ -61,6 +72,7 @@ pub fn ctx_size() -> usize {
 /// # Postconditions
 /// - Returns the pinned size (29,035 bytes for the default parameters).
 pub fn coin_size() -> usize {
+    // SAFETY: no arguments, no pointers; it only returns a compile-time constant.
     unsafe { shim_coin_size() }
 }
 
@@ -69,6 +81,7 @@ pub fn coin_size() -> usize {
 /// # Postconditions
 /// - Returns the size of `header_t` for the pinned parameters.
 pub fn header_size() -> usize {
+    // SAFETY: no arguments, no pointers; it only returns a compile-time constant.
     unsafe { shim_header_size() }
 }
 
@@ -77,6 +90,7 @@ pub fn header_size() -> usize {
 /// # Postconditions
 /// - Returns `r_BYTES` (32 for the published parameters).
 pub fn mask_bytes() -> usize {
+    // SAFETY: no arguments, no pointers; it only returns a compile-time constant.
     unsafe { shim_mask_bytes() }
 }
 
@@ -186,4 +200,82 @@ pub unsafe fn header_verify(ctx: *mut c_void, header: *mut c_void) -> c_int {
 /// - The `z0`/`z1` allocations are freed exactly once.
 pub unsafe fn header_free(header: *mut c_void) {
     shim_header_free(header)
+}
+
+/// Byte size of one opaque store blob.
+///
+/// # Postconditions
+/// - Returns `sizeof(store_t)` for the pinned parameters.
+pub fn store_size() -> usize {
+    // SAFETY: no arguments, no pointers; it only returns a compile-time constant.
+    unsafe { shim_store_size() }
+}
+
+/// Opens (or creates) the reference store at `path`.
+///
+/// # Preconditions
+/// - `store` points to at least [`store_size`] bytes of aligned storage.
+/// - `path` is a NUL-terminated filesystem path; `seed` is 48 bytes.
+///
+/// # Postconditions
+/// - The store holds an sqlite handle and its own context; release it with
+///   [`store_close`] or the handle leaks.
+pub unsafe fn store_open(store: *mut c_void, seed: *const u8, path: *const std::os::raw::c_char) {
+    shim_store_open(store, seed, path)
+}
+
+/// Closes a store opened by [`store_open`] and frees its context.
+///
+/// # Preconditions
+/// - `store` came from `store_open` and is not used afterwards.
+///
+/// # Postconditions
+/// - The sqlite handle and the embedded context are released.
+pub unsafe fn store_close(store: *mut c_void) {
+    shim_store_close(store)
+}
+
+/// Runs the aggregate store verification.
+///
+/// # Postconditions
+/// - Returns 1 if and only if the whole store validates.
+pub unsafe fn store_verify(store: *mut c_void) -> c_int {
+    shim_store_verify(store)
+}
+
+/// Reports whether the store already holds this coin.
+///
+/// # Postconditions
+/// - Returns 1 when present, 0 when absent, negative on a null argument.
+pub unsafe fn ucoin_check(store: *mut c_void, coin: *const c_void) -> c_int {
+    shim_ucoin_check(store, coin)
+}
+
+/// Adds a coin to the store's ledger.
+///
+/// # Postconditions
+/// - On return, `ucoin_check` for the same coin reports 1.
+pub unsafe fn ucoin_add(store: *mut c_void, coin: *const c_void) {
+    shim_ucoin_add(store, coin)
+}
+
+/// Byte offset of `coin_t::u` (the commitment component).
+///
+/// Exists so adversarial tests can corrupt the commitment specifically rather
+/// than a random byte.
+///
+/// # Postconditions
+/// - The offset plus `u`'s size is within [`coin_size`].
+pub fn coin_offset_u() -> usize {
+    // SAFETY: no arguments, no pointers; it only returns an `offsetof` constant.
+    unsafe { shim_coin_offset_u() }
+}
+
+/// Byte offset of `header_t::sigma` (the balance signature).
+///
+/// # Postconditions
+/// - The offset is within [`header_size`].
+pub fn header_offset_sigma() -> usize {
+    // SAFETY: no arguments, no pointers; it only returns an `offsetof` constant.
+    unsafe { shim_header_offset_sigma() }
 }

@@ -42,8 +42,10 @@ int shim_coin_create(void *ctx, void *coin, uint8_t *mask, uint64_t v) {
     if (ctx == NULL || coin == NULL || mask == NULL) {
         return -2;
     }
-    return lactx_coin_create((context_t *)ctx, (coin_t *)coin,
-                             (uint8_t(*)[LACTX_m - 3][r_BYTES]) mask, v);
+    /* The reference types this parameter as a pointer to a row array; the
+     * caller supplies exactly `mask_bytes()` contiguous bytes for one row. */
+    uint8_t(*rows)[r_BYTES] = (uint8_t(*)[r_BYTES])(void *)mask;
+    return lactx_coin_create((context_t *)ctx, (coin_t *)coin, rows, v);
 }
 
 int shim_coin_verify(void *ctx, void *coin) {
@@ -57,8 +59,8 @@ int shim_coin_open(void *ctx, void *coin, const uint8_t *mask, uint64_t v) {
     if (ctx == NULL || coin == NULL || mask == NULL) {
         return -2;
     }
-    return lactx_coin_open((context_t *)ctx, (coin_t *)coin,
-                           (uint8_t(*)[LACTX_m - 3][r_BYTES]) mask, v);
+    uint8_t(*rows)[r_BYTES] = (uint8_t(*)[r_BYTES])(void *)mask;
+    return lactx_coin_open((context_t *)ctx, (coin_t *)coin, rows, v);
 }
 
 int shim_header_create(void *ctx,
@@ -103,3 +105,44 @@ void shim_header_free(void *header) {
         lactx_header_free((header_t *)header);
     }
 }
+
+size_t shim_store_size(void) { return sizeof(store_t); }
+
+/* The reference returns store_t by value; copying it into caller storage keeps
+ * the sqlite handle and context pointers valid because nothing here reallocs. */
+void shim_store_open(void *store, const uint8_t seed[48], const char *path) {
+    store_t s = lactx_get_store((uint8_t *)seed, (char *)path);
+    memcpy(store, &s, sizeof s);
+}
+
+void shim_store_close(void *store) {
+    if (store != NULL) {
+        lactx_db_close((store_t *)store);
+        /* `lactx_get_store` initialises an embedded context; free its BIGNUMs
+         * so a long-lived test process does not leak them. */
+        lactx_ctx_free(&((store_t *)store)->ctx);
+    }
+}
+
+int shim_store_verify(void *store) {
+    if (store == NULL) {
+        return -2;
+    }
+    return lactx_store_verify((store_t *)store);
+}
+
+int shim_ucoin_check(void *store, const void *coin) {
+    if (store == NULL || coin == NULL) {
+        return -2;
+    }
+    return lactx_ucoin_check((store_t *)store, (coin_t *)coin);
+}
+
+void shim_ucoin_add(void *store, const void *coin) {
+    if (store != NULL && coin != NULL) {
+        lactx_ucoin_add((store_t *)store, (coin_t *)coin);
+    }
+}
+
+size_t shim_coin_offset_u(void) { return offsetof(coin_t, u); }
+size_t shim_header_offset_sigma(void) { return offsetof(header_t, sigma); }

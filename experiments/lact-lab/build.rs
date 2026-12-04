@@ -33,20 +33,14 @@ const VENDOR_SOURCES: &[&str] = &[
     "src/lattice256/uniform.c",
 ];
 
-/// C flags required to build the reference on gcc 14 / ARM64.
+/// C flags for the reference on gcc 14 / ARM64.
 ///
-/// The upstream code predates C23 defaults and relies on implicit declarations
-/// in a few places, so it is pinned to gnu17 with those diagnostics downgraded;
-/// this matches the documented build recipe and changes no semantics.
-const CFLAGS: &[&str] = &[
-    "-std=gnu17",
-    "-O2",
-    "-fPIC",
-    "-Wno-implicit-function-declaration",
-    "-Wno-int-conversion",
-    "-Wno-incompatible-pointer-types",
-    "-Wno-builtin-declaration-mismatch",
-];
+/// No warning is suppressed: the one genuine defect (an undeclared
+/// `poly_uniform` in `poly.h`) is fixed in the vendored header instead, and the
+/// shim casts its mask parameter to the exact pointer type the reference
+/// declares. If a future upstream commit reintroduces an implicit declaration,
+/// the build fails loudly rather than hiding it.
+const CFLAGS: &[&str] = &["-std=gnu17", "-O2", "-fPIC"];
 
 fn run(cmd: &mut Command) {
     let status = cmd.status().expect("failed to spawn build tool");

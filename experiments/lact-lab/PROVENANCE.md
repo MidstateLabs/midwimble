@@ -37,6 +37,17 @@ Consequences that this crate respects:
   written from the published paper, not derived from this C source, precisely to
   keep licensing separable.
 
+## Local modifications to the vendored tree
+
+Exactly one, and it is a declaration only:
+
+- `src/lattice256/poly.h` — added the missing prototype for `poly_uniform`
+  (defined in `uniform.c`, called from `polyvec.c`). Upstream relies on an
+  implicit declaration, which gcc 14 rejects. No code or behaviour changed; the
+  build no longer suppresses `-Wimplicit-function-declaration` for anyone.
+
+Everything else is byte-identical to the pinned commit.
+
 ## Paper
 
 - LACT+: *Lattice-based Aggregable Confidential Transactions*, MDPI

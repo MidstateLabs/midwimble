@@ -130,10 +130,11 @@ These are properties of the pinned reference implementation that matter for any
 adoption decision. They were found by running it, not by reading the paper.
 
 - **There is no fee field.** `lactx_header_create` returns 0 unless
-  `sum(v_in) == sum(v_out)` exactly. A fee must therefore be modelled as an
-  explicit output (to a fee pool) or a minted delta, neither of which the
-  construction provides today. A 2-in/2-out transaction with a 1-unit fee is
-  simply rejected.
+  `sum(v_in) == sum(v_out)` exactly. Every transaction built by this demonstrator
+  is therefore zero-fee, and the directive's fee cases are not tested: inventing
+  a fee mechanism here would be inventing protocol, not measuring it. Any
+  Midwimble adoption must decide separately how fees are represented, and that
+  decision is out of scope for this iteration.
 - **Return codes are inconsistent.** `lactx_coin_create` returns 0 on success;
   `lactx_coin_verify`, `lactx_coin_open`, `lactx_header_init`,
   `lactx_header_create` and `lactx_header_verify` return 1. The shim maps each

@@ -85,6 +85,10 @@ int poly_chknorm_custom(const poly *a, int64_t B, int start, int end);
 
 void poly_challenge(poly *c, const uint8_t seed[SEED_BYTES]);
 
+/* Declared here because polyvec.c calls it: the upstream header omitted it and
+ * relied on an implicit declaration, which gcc 14 rejects by default. */
+void poly_uniform(poly *a, const uint8_t seed[SEED_BYTES], uint16_t nonce);
+
 
 
 #endif //LACTx_POLY_H

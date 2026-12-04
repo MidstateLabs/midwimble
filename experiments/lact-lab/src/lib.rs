@@ -213,8 +213,9 @@ impl fmt::Debug for Coin {
 
 /// A LACT+ coin: a commitment to a value plus its embedded range proof.
 ///
-/// Exists as the unit of confidential value in the demonstrator; the reference
-/// record is 29,035 bytes at the published parameters.
+/// Exists as the unit of confidential value in the demonstrator. Its in-memory
+/// size is whatever the pinned library reports (see [`coin_size`]); this crate
+/// deliberately hardcodes no record size.
 pub struct Coin {
     blob: Blob,
 }
@@ -313,6 +314,14 @@ impl Coin {
     /// - `dst` receives exactly `coin_size()` bytes; the source is unchanged.
     fn copy_into(&self, dst: &mut [u64]) {
         dst[..self.blob.words.len()].copy_from_slice(&self.blob.words);
+    }
+
+    /// Borrows the record pointer for FFI calls that only read it.
+    ///
+    /// # Postconditions
+    /// - The pointer stays valid while `self` is alive.
+    fn as_ptr(&self) -> *const c_void {
+        self.blob.as_ptr()
     }
 }
 
@@ -487,11 +496,105 @@ impl Drop for Header {
     }
 }
 
+/// A LACT+ store: the reference ledger (spent/known coin set plus state).
+///
+/// Exists so ledger-state rejection — "this coin is already known" — can be
+/// tested against the implementation's own check instead of being simulated.
+/// The store keeps an sqlite database on disk and an embedded context.
+pub struct Store {
+    blob: Blob,
+}
+
+impl Store {
+    /// Opens or creates a store at `path` with the context derived from `seed`.
+    ///
+    /// # Preconditions
+    /// - `path` contains no interior NUL and its parent directory exists.
+    /// - `seed` is the same seed the coins were created under.
+    ///
+    /// # Postconditions
+    /// - On `Ok`, the store owns an sqlite handle that `Drop` releases.
+    /// - On `Err`, nothing is leaked and no file handle remains open.
+    pub fn open(path: &std::path::Path, seed: &[u8; SEED_LEN]) -> Result<Self, Error> {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| Error::new(ErrorKind::Length, "path contains NUL"))?;
+        let mut blob = Blob::new(ffi::store_size());
+        // SAFETY: the blob is exactly `store_size()` bytes and aligned; `seed`
+        // is a 48-byte array and `c_path` is a live NUL-terminated string for
+        // the duration of the call.
+        unsafe { ffi::store_open(blob.as_mut_ptr(), seed.as_ptr(), c_path.as_ptr()) };
+        Ok(Store { blob })
+    }
+
+    /// Reports whether the ledger already knows this coin.
+    ///
+    /// # Postconditions
+    /// - `Ok(true)` means a second attempt to add it is a double spend.
+    pub fn contains(&self, coin: &Coin) -> Result<bool, Error> {
+        // SAFETY: both pointers come from live blobs of the sizes the shim uses.
+        let rc = unsafe { ffi::ucoin_check(self.blob.as_ptr() as *mut c_void, coin.as_ptr()) };
+        match rc {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(Error::new(ErrorKind::Rejected, "ucoin check")),
+        }
+    }
+
+    /// Adds a coin to the ledger.
+    ///
+    /// # Postconditions
+    /// - After the call `contains` reports `Ok(true)` for this coin.
+    pub fn add(&mut self, coin: &Coin) {
+        // SAFETY: both pointers are live; the shim performs the null checks.
+        unsafe { ffi::ucoin_add(self.blob.as_mut_ptr(), coin.as_ptr()) }
+    }
+
+    /// Runs the reference aggregate verification over the whole store.
+    ///
+    /// # Postconditions
+    /// - `Ok(())` if and only if the store validates end to end.
+    pub fn verify(&self) -> Result<(), Error> {
+        // SAFETY: the blob came from a successful `store_open`.
+        let rc = unsafe { ffi::store_verify(self.blob.as_ptr() as *mut c_void) };
+        if rc == 1 {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorKind::Rejected, "store verify"))
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // SAFETY: the blob was initialised by `store_open`; closing frees the
+        // sqlite handle and the embedded context exactly once.
+        unsafe { ffi::store_close(self.blob.as_mut_ptr()) }
+    }
+}
+
+/// Byte offset of the commitment component inside a coin record.
+///
+/// Exists so tests corrupt the commitment itself rather than an arbitrary byte.
+///
+/// # Postconditions
+/// - The offset is inside [`coin_size`]; the field's extent is parameter-defined.
+pub fn coin_offset_u() -> usize {
+    ffi::coin_offset_u()
+}
+
+/// Byte offset of the balance signature inside a header record.
+///
+/// # Postconditions
+/// - The offset is inside [`header_size`].
+pub fn header_offset_sigma() -> usize {
+    ffi::header_offset_sigma()
+}
+
 /// Length of a mask row, as reported by the linked archive.
 ///
 /// # Postconditions
-/// - Returns 32 for the published parameters; callers must use this rather than
-///   a literal so a parameter change cannot silently mis-size buffers.
+/// - Returns `r_BYTES` for the pinned parameters; callers must use this rather
+///   than a literal so a parameter change cannot silently mis-size buffers.
 pub fn mask_bytes() -> usize {
     ffi::mask_bytes()
 }
@@ -499,7 +602,8 @@ pub fn mask_bytes() -> usize {
 /// Size of one coin record in bytes, as reported by the linked archive.
 ///
 /// # Postconditions
-/// - Returns 29,035 for the published parameters.
+/// - Returns `sizeof(coin_t)` for the pinned parameters; callers must not assume
+///   a value, because a parameter change moves it.
 pub fn coin_size() -> usize {
     ffi::coin_size()
 }

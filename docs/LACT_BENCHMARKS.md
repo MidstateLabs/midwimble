@@ -17,13 +17,16 @@ cargo run   --manifest-path experiments/lact-lab/Cargo.toml --release --bin lact
 
 | Operation | Median | Notes |
 | --- | --- | --- |
-| Context init (`lactx_init`) | 0.15 – 0.94 ms | 51,328-byte context; variance is scheduler noise on a 1 GB box |
-| Coin creation (`lactx_coin_create`) | **24.6 ms** | 20 repetitions; an earlier idle run measured 13.9 ms, so treat ±40 % as host noise |
-| Coin verification (`lactx_coin_verify`) | **1.52 ms** | includes the embedded bit-range proof |
-| Header creation, proofs only (`lactx_header_create`, 2-in/2-out) | **42.9 ms** | reuse of existing coins and masks |
-| Header creation including 4 coins (fixture) | **79.1 ms** | 4 × coin create + header create |
-| Header verification (`lactx_header_verify`) | **2.85 ms** | carry + balance + activity proofs |
+| Context init (`lactx_init`) | 0.15 – 7.0 ms | 51,328-byte context; pure scheduler noise across runs on a 1 GB box |
+| Coin creation (`lactx_coin_create`) | **15.3 ms** (runs: 13.9 – 24.6) | 20 repetitions |
+| Coin verification (`lactx_coin_verify`) | **1.53 ms** | includes the embedded bit-range proof |
+| Header creation, proofs only (`lactx_header_create`, 2-in/2-out) | **21.2 ms** (runs: 21 – 43) | reuse of existing coins and masks |
+| Header creation including 4 coins (fixture) | **48.5 ms** (runs: 48 – 79) | 4 × coin create + header create |
+| Header verification (`lactx_header_verify`) | **2.86 ms** | carry + balance + activity proofs |
 | Reference `example` end-to-end (5 transactions + aggregation + `lactx_store_verify`) | **0.17 s wall**, 11.7 MB peak RSS | whole run, not isolated per tx |
+
+The spread is real, not a typo: this host swaps under other work, so any
+difference below ~2× between two runs is not a result.
 
 Aggregated store verification is exercised by the reference `example`
 (`LACTx store is valid`), but the pinned library exposes no per-call timer, so
@@ -32,23 +35,24 @@ directly would require patching pinned code; that is deliberately not done.
 
 ## Sizes
 
-| Item | Bytes | Kind |
+All sizes below are **reported by the pinned library at run time** (`shim_*_size`,
+`offsetof`), not hardcoded in the crate. `lact-bench` prints them; the numbers in
+parentheses are this host's run, quoted for convenience only.
+
+| Item | Source | Value on this host |
 | --- | --- | --- |
-| `coin_t` | 170,040 | **in-memory struct** |
-| `header_t` | 75,968 | in-memory struct (excludes the `malloc`ed carry rows `z0`/`z1`) |
-| `context_t` | 51,328 | in-memory struct |
-| mask row (`r_BYTES`) | 160 | opening key |
+| `coin_t` | `sizeof` | 170,040 bytes (in memory) |
+| `header_t` | `sizeof` | 75,968 bytes, excluding `malloc`ed carry rows |
+| `context_t` | `sizeof` | 51,328 bytes |
+| mask row | `r_BYTES` | 160 bytes |
 
-**Important:** the ~29 KB "coin" figure quoted for LACT+ is the **packed wire
-record** produced by `lactx_pack`. This iteration wraps the struct-level API only,
-so 170,040 bytes is what the demonstrator actually allocates per coin in memory —
-2.4× the wire figure. Conflating the two would overstate wire efficiency by a
-wide margin, and it is the single easiest mistake to make when reading the paper
-next to this code.
-
-A 2-in/2-out transaction therefore holds **756,128 bytes** of coin/header
-structures in memory (4 × 170,040 + 75,968) before any serialisation. Packed wire
-size needs the `lactx_pack` wrappers, which this iteration does not provide.
+**No wire size is claimed.** The library exposes component packers
+(`pack_poly_ring`, `pack_poly_z`, `pack_poly_m_R`, `get_sig_bytes`) but no
+whole-record packer, so a serialized coin/transaction size cannot be derived from
+the pinned code without inventing a layout — and this iteration does not wrap
+packing at all. Figures quoted from the paper are unverified against this build.
+The 2-in/2-out figure below is an **in-memory** footprint:
+4 × `sizeof(coin_t)` + `sizeof(header_t)`.
 
 ## What the numbers mean for Midwimble
 

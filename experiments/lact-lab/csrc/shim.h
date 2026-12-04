@@ -48,6 +48,16 @@ int shim_header_create(void *ctx,
 int shim_header_verify(void *ctx, void *header);
 void shim_header_free(void *header);
 
+size_t shim_store_size(void);
+void shim_store_open(void *store, const uint8_t seed[48], const char *path);
+void shim_store_close(void *store);
+int shim_store_verify(void *store);
+int shim_ucoin_check(void *store, const void *coin);
+void shim_ucoin_add(void *store, const void *coin);
+
+size_t shim_coin_offset_u(void);
+size_t shim_header_offset_sigma(void);
+
 #ifdef __cplusplus
 }
 #endif
