@@ -52,6 +52,11 @@ extern "C" {
 
     fn shim_coin_offset_u() -> usize;
     fn shim_header_offset_sigma() -> usize;
+
+    fn shim_coin_packed_size() -> usize;
+    fn shim_header_packed_size(in_len: c_uint, out_len: c_uint) -> usize;
+    fn shim_coin_pack(coin: *const c_void, out: *mut u8, cap: usize) -> c_int;
+    fn shim_header_pack(header: *const c_void, out: *mut u8, cap: usize) -> c_int;
 }
 
 /// Byte size of one opaque context blob.
@@ -70,7 +75,8 @@ pub fn ctx_size() -> usize {
 /// Exists so callers can allocate coin storage without knowing the layout.
 ///
 /// # Postconditions
-/// - Returns the pinned size (29,035 bytes for the default parameters).
+/// - Returns `sizeof(coin_t)` for the pinned parameters (an in-memory record,
+///   not a wire record).
 pub fn coin_size() -> usize {
     // SAFETY: no arguments, no pointers; it only returns a compile-time constant.
     unsafe { shim_coin_size() }
@@ -88,7 +94,7 @@ pub fn header_size() -> usize {
 /// Byte length of one mask row.
 ///
 /// # Postconditions
-/// - Returns `r_BYTES` (32 for the published parameters).
+/// - Returns `sizeof(key)`, i.e. `(LACTX_m - D) * r_BYTES`.
 pub fn mask_bytes() -> usize {
     // SAFETY: no arguments, no pointers; it only returns a compile-time constant.
     unsafe { shim_mask_bytes() }
@@ -137,7 +143,8 @@ pub unsafe fn coin_create(
 /// Verifies a coin's commitment and embedded range proof.
 ///
 /// # Postconditions
-/// - Returns 0 if and only if the reference verifier accepts the coin.
+/// - Returns 1 if and only if the reference verifier accepts the coin (the C
+///   verifiers return 1 for success, unlike `lactx_coin_create` which returns 0).
 pub unsafe fn coin_verify(ctx: *mut c_void, coin: *mut c_void) -> c_int {
     shim_coin_verify(ctx, coin)
 }
@@ -145,7 +152,7 @@ pub unsafe fn coin_verify(ctx: *mut c_void, coin: *mut c_void) -> c_int {
 /// Checks that `mask`/`v` open the commitment in `coin`.
 ///
 /// # Postconditions
-/// - Returns 0 if and only if the opening matches.
+/// - Returns 1 if and only if the opening matches (1 is success here).
 pub unsafe fn coin_open(
     ctx: *mut c_void,
     coin: *mut c_void,
@@ -164,7 +171,8 @@ pub unsafe fn coin_open(
 /// - `v_out`/`v_in` each hold `count` values.
 ///
 /// # Postconditions
-/// - Returns 0 on success; the header owns `malloc`ed carry rows and must be
+/// - Returns 1 on success (1, not 0); the header owns `malloc`ed carry rows and
+///   must be
 ///   released with [`header_free`].
 pub unsafe fn header_create(
     ctx: *mut c_void,
@@ -186,7 +194,7 @@ pub unsafe fn header_create(
 /// Verifies a header's carry, balance and activity proofs.
 ///
 /// # Postconditions
-/// - Returns 0 if and only if every embedded proof verifies.
+/// - Returns 1 if and only if every embedded proof verifies (1 is success).
 pub unsafe fn header_verify(ctx: *mut c_void, header: *mut c_void) -> c_int {
     shim_header_verify(ctx, header)
 }
@@ -278,4 +286,53 @@ pub fn coin_offset_u() -> usize {
 pub fn header_offset_sigma() -> usize {
     // SAFETY: no arguments, no pointers; it only returns an `offsetof` constant.
     unsafe { shim_header_offset_sigma() }
+}
+
+
+/// Byte size of one canonically packed coin record.
+///
+/// Exists so callers allocate the exact buffer the packer writes, derived from
+/// the library's constants rather than from a number in this crate.
+///
+/// # Postconditions
+/// - Returns `SEED_BYTES + u + t1 + t2_hints + z + R`.
+pub fn coin_packed_size() -> usize {
+    // SAFETY: no arguments and no pointers; it only returns a computed constant.
+    unsafe { shim_coin_packed_size() }
+}
+
+/// Byte size of one canonically packed header for the given shape.
+///
+/// # Preconditions
+/// - `in_len` and `out_len` are the counts the header was created with.
+///
+/// # Postconditions
+/// - The returned size includes the variable carry rows `z0`/`z1`.
+pub fn header_packed_size(in_len: usize, out_len: usize) -> usize {
+    // SAFETY: no pointers; the shim only reads its two integer arguments.
+    unsafe { shim_header_packed_size(in_len as c_uint, out_len as c_uint) }
+}
+
+/// Packs a coin into its canonical byte layout.
+///
+/// # Preconditions
+/// - `out` is writable for `cap` bytes, and `cap` is at least
+///   [`coin_packed_size`].
+///
+/// # Postconditions
+/// - Returns the number of bytes written, or a negative value on a short buffer.
+pub unsafe fn coin_pack(coin: *const c_void, out: *mut u8, cap: usize) -> c_int {
+    shim_coin_pack(coin, out, cap)
+}
+
+/// Packs a header into its canonical byte layout.
+///
+/// # Preconditions
+/// - `out` is writable for `cap` bytes, and `cap` is at least
+///   [`header_packed_size`] for the header's shape.
+///
+/// # Postconditions
+/// - Returns the number of bytes written, or a negative value on a short buffer.
+pub unsafe fn header_pack(header: *const c_void, out: *mut u8, cap: usize) -> c_int {
+    shim_header_pack(header, out, cap)
 }

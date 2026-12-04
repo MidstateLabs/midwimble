@@ -16,12 +16,14 @@
 #include "shim.h"
 #include "lactx_store.h"
 
+#include <math.h>
 #include <string.h>
 
 size_t shim_ctx_size(void) { return sizeof(context_t); }
 size_t shim_coin_size(void) { return sizeof(coin_t); }
 size_t shim_header_size(void) { return sizeof(header_t); }
-size_t shim_mask_bytes(void) { return (size_t)r_BYTES; }
+/* The opening is a `key`: (LACTX_m - D) rows of r_BYTES, not a single row. */
+size_t shim_mask_bytes(void) { return sizeof(key); }
 
 int shim_ctx_init(void *ctx, const uint8_t seed[48]) {
     if (ctx == NULL || seed == NULL) {
@@ -146,3 +148,102 @@ void shim_ucoin_add(void *store, const void *coin) {
 
 size_t shim_coin_offset_u(void) { return offsetof(coin_t, u); }
 size_t shim_header_offset_sigma(void) { return offsetof(header_t, sigma); }
+
+
+/* ------------------------------------------------------------------ packing */
+
+/* Canonical packed sizes, computed from the library's own constants rather than
+ * hardcoded. The layout mirrors exactly what `lactx_ucoin_add` and
+ * `lactx_header_add` bind into sqlite, field for field and width for width. */
+
+size_t shim_coin_packed_size(void) {
+    return SEED_BYTES + u_HIGHBITS + t1_HIGHBITS + HINTBYTES + z_BYTES + R_BYTES;
+}
+
+static int carry_bits(unsigned int len) {
+    if (len < 2) {
+        return ALPHA_BITS;
+    }
+    return ALPHA_BITS + (int)ceil(log2((double)(len - 1)) / 2.0);
+}
+
+size_t shim_header_packed_size(unsigned int in_len, unsigned int out_len) {
+    int z0 = (LACTX_L * LACTX_N * (carry_bits(in_len) + 1)) / 8 * get_carry_range(in_len);
+    int z1 = (LACTX_L * LACTX_N * (carry_bits(out_len) + 1)) / 8 * get_carry_range(out_len);
+    return 2 * SEED_BYTES + pk_HIGHBITS + get_sig_bytes(in_len, out_len) +
+           u_HIGHBITS + t1_HIGHBITS + z0 + z1 + R_BYTES + 2 * sizeof(uint64_t) +
+           2 * HINTBYTES;
+}
+
+int shim_coin_pack(const void *coin, uint8_t *out, size_t cap) {
+    if (coin == NULL || out == NULL) {
+        return -2;
+    }
+    if (cap < shim_coin_packed_size()) {
+        return -3;
+    }
+    const coin_t *c = (const coin_t *)coin;
+    size_t at = 0;
+    memcpy(out + at, c->x2, SEED_BYTES);
+    at += SEED_BYTES;
+    pack_poly_ring_custom(out + at, (poly_n *)&c->u, K1 - u_ERROR);
+    at += u_HIGHBITS;
+    pack_poly_ring_custom(out + at, (poly_n *)&c->t1, K1 - t1_ERROR);
+    at += t1_HIGHBITS;
+    pack_poly_ring_custom(out + at, (poly_n *)&c->t2_hints, HINTBITS);
+    at += HINTBYTES;
+    pack_poly_z(out + at, (poly *)c->z);
+    at += z_BYTES;
+    pack_poly_m_R(out + at, (poly *)c->R);
+    at += R_BYTES;
+    return (int)at;
+}
+
+int shim_header_pack(const void *header, uint8_t *out, size_t cap) {
+    if (header == NULL || out == NULL) {
+        return -2;
+    }
+    const header_t *h = (const header_t *)header;
+    unsigned in_len = h->in_len, out_len = h->out_len;
+    size_t need = shim_header_packed_size(in_len, out_len);
+    if (cap < need) {
+        return -3;
+    }
+    int in_carries = get_carry_range(in_len);
+    int out_carries = get_carry_range(out_len);
+    int z0l = (LACTX_L * LACTX_N * (carry_bits(in_len) + 1)) / 8;
+    int z1l = (LACTX_L * LACTX_N * (carry_bits(out_len) + 1)) / 8;
+
+    size_t at = 0;
+    memcpy(out + at, h->x0, SEED_BYTES);
+    at += SEED_BYTES;
+    memcpy(out + at, h->x2, SEED_BYTES);
+    at += SEED_BYTES;
+    pack_poly_ring_custom(out + at, (poly_n *)&h->pk, K1 - pk_ERROR);
+    at += pk_HIGHBITS;
+    pack_poly_sig(out + at, (poly *)h->sigma, (int)(in_len + out_len));
+    at += (size_t)get_sig_bytes(in_len, out_len);
+    pack_poly_ring_custom(out + at, (poly_n *)&h->u, K1 - u_ERROR);
+    at += u_HIGHBITS;
+    pack_poly_ring_custom(out + at, (poly_n *)&h->t1, K1 - t1_ERROR);
+    at += t1_HIGHBITS;
+    for (int l = 0; l < in_carries; l++) {
+        pack_poly_z_custom(out + at + (size_t)z0l * l, h->z0 + LACTX_L * l, carry_bits(in_len));
+    }
+    at += (size_t)z0l * in_carries;
+    for (int l = 0; l < out_carries; l++) {
+        pack_poly_z_custom(out + at + (size_t)z1l * l, h->z1 + LACTX_L * l, carry_bits(out_len));
+    }
+    at += (size_t)z1l * out_carries;
+    pack_poly_m_R(out + at, (poly *)h->R);
+    at += R_BYTES;
+    memcpy(out + at, &h->v_in, sizeof(uint64_t));
+    at += sizeof(uint64_t);
+    memcpy(out + at, &h->v_out, sizeof(uint64_t));
+    at += sizeof(uint64_t);
+    pack_poly_ring_custom(out + at, (poly_n *)&h->y_hints, HINTBITS);
+    at += HINTBYTES;
+    pack_poly_ring_custom(out + at, (poly_n *)&h->t2_hints, HINTBITS);
+    at += HINTBYTES;
+    return (int)at;
+}

@@ -54,15 +54,12 @@ does not have:
 
 ## 4. Size and weight consequences
 
-Record sizes are **reported by the library, not assumed**. This iteration wraps
-the struct-level API, so what it can state is the in-memory footprint:
-`sizeof(coin_t)`, `sizeof(header_t)` and `sizeof(context_t)`, printed by
-`lact-bench`. Those are large — the reference allocates one 256-coefficient
-polynomial array per commitment component.
-
-The library exposes **component** packers (`pack_poly_ring`, `pack_poly_z`,
-`pack_poly_m_R`, `get_sig_bytes`) but no whole-record packer, so a wire size for
-a coin or a transaction cannot be derived from the pinned code without inventing
-a layout. This document therefore makes no wire-size claim; the benchmarks file
-records the in-memory numbers and marks wire size as unmeasured. Any figure
-quoted from the paper must be treated as unverified against this implementation.
+Record sizes are **reported by the library**, and packed wire sizes come from the
+packer that mirrors the reference's own store layout (`lactx_ucoin_add`,
+`lactx_header_add`). Measured on this host: a coin packs to 31,568 B, a 2-in/2-out
+header to 58,864 B, so a self-contained 2-in/2-out transaction is 185,136 B
+against roughly 1.5 KB today. A Midwimble transaction would reference spent coins
+rather than carry them, so the comparable figure is the header plus the new
+outputs; the full number is still two orders of magnitude above the current
+format. Any adoption decision has to be made against block weight, and the
+single-use authority layer adds bytes on top of this.

@@ -323,6 +323,39 @@ impl Coin {
     fn as_ptr(&self) -> *const c_void {
         self.blob.as_ptr()
     }
+
+    /// Copies this record into a second coin handle.
+    ///
+    /// Exists for duplicate-input tests: two handles holding the same record are
+    /// the *same coin* as far as the ledger is concerned, which is exactly what
+    /// a double-spend attempt looks like.
+    ///
+    /// # Postconditions
+    /// - The copy verifies if and only if the original does, and the ledger
+    ///   treats both as one coin.
+    pub fn clone_record(&self) -> Coin {
+        let mut blob = Blob::new(self.blob.bytes);
+        blob.words.copy_from_slice(&self.blob.words);
+        Coin { blob }
+    }
+
+    /// Returns the canonical packed bytes of this coin.
+    ///
+    /// The layout mirrors what the reference binds into its store: `x2`, then
+    /// the packed `u`, `t1`, `t2_hints`, `z` and `R` components at the
+    /// library's own widths.
+    ///
+    /// # Postconditions
+    /// - The returned vector is exactly [`packed_coin_size`] bytes.
+    pub fn packed(&self) -> Vec<u8> {
+        let size = packed_coin_size();
+        let mut out = vec![0u8; size];
+        // SAFETY: `out` has exactly the size the packer requires, and the coin
+        // blob is live and `coin_size()` bytes.
+        let rc = unsafe { ffi::coin_pack(self.as_ptr(), out.as_mut_ptr(), out.len()) };
+        assert_eq!(rc as usize, size, "coin packer size mismatch");
+        out
+    }
 }
 
 /// One side of a transaction header: a coin, its value and its mask.
@@ -472,6 +505,29 @@ impl Header {
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         self.blob.as_bytes_mut()
     }
+
+    /// Returns the canonical packed bytes of this header.
+    ///
+    /// Layout mirrors the reference store: `x0`, `x2`, `pk`, `sigma`, `u`, `t1`,
+    /// the `z0`/`z1` carry rows, `R`, `v_in`, `v_out`, `y_hints`, `t2_hints`.
+    ///
+    /// # Postconditions
+    /// - The vector is exactly [`packed_header_size`] for this header's shape.
+    pub fn packed(&self) -> Vec<u8> {
+        let size = packed_header_size(self.in_len, self.out_len);
+        let mut out = vec![0u8; size];
+        // SAFETY: `out` is sized for this header's in/out counts, which the
+        // header itself records, and the blob is live.
+        let rc = unsafe {
+            ffi::header_pack(
+                self.blob.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(rc as usize, size, "header packer size mismatch");
+        out
+    }
 }
 
 /// Debug output deliberately omits the proof bytes.
@@ -590,11 +646,37 @@ pub fn header_offset_sigma() -> usize {
     ffi::header_offset_sigma()
 }
 
-/// Length of a mask row, as reported by the linked archive.
+/// Size of one canonically packed coin record, in bytes.
+///
+/// This is the wire-size counterpart of [`coin_size`]: the struct is an
+/// in-memory representation, this is what `Coin::packed` writes.
 ///
 /// # Postconditions
-/// - Returns `r_BYTES` for the pinned parameters; callers must use this rather
-///   than a literal so a parameter change cannot silently mis-size buffers.
+/// - Derived from the library's component widths, never hardcoded here.
+pub fn packed_coin_size() -> usize {
+    ffi::coin_packed_size()
+}
+
+/// Size of one canonically packed header for the given shape, in bytes.
+///
+/// # Preconditions
+/// - `in_len`/`out_len` match the header's actual input and output counts.
+///
+/// # Postconditions
+/// - Includes the variable carry rows, so it grows with both counts.
+pub fn packed_header_size(in_len: usize, out_len: usize) -> usize {
+    ffi::header_packed_size(in_len, out_len)
+}
+
+/// Length of one opening key (`key` in the reference), in bytes.
+///
+/// Exists because the opening is `(LACTX_m - D)` rows of `r_BYTES`, not a single
+/// row; with the pinned parameters that is one row of 160 bytes, but callers must
+/// read the value rather than assume it.
+///
+/// # Postconditions
+/// - Returns `sizeof(key)`; buffers of exactly this length are what
+///   [`Coin::create`] and [`Coin::open`] accept.
 pub fn mask_bytes() -> usize {
     ffi::mask_bytes()
 }

@@ -35,24 +35,34 @@ directly would require patching pinned code; that is deliberately not done.
 
 ## Sizes
 
-All sizes below are **reported by the pinned library at run time** (`shim_*_size`,
-`offsetof`), not hardcoded in the crate. `lact-bench` prints them; the numbers in
-parentheses are this host's run, quoted for convenience only.
+Struct sizes are reported by the library at run time (`sizeof`), and packed wire
+sizes come from the packer (`pack_poly_*`), never from a literal in this crate.
 
-| Item | Source | Value on this host |
+| Item | In-memory (`sizeof`) | Packed wire |
 | --- | --- | --- |
-| `coin_t` | `sizeof` | 170,040 bytes (in memory) |
-| `header_t` | `sizeof` | 75,968 bytes, excluding `malloc`ed carry rows |
-| `context_t` | `sizeof` | 51,328 bytes |
-| mask row | `r_BYTES` | 160 bytes |
+| `coin_t` | 170,040 | **31,568** |
+| `header_t` (2-in/2-out) | 75,968 (+ heap carry rows) | **58,864** |
+| `context_t` | 51,328 | — |
+| opening key | 160 | — |
+| 2-in/2-out transaction (4 coins + header) | 756,128 | **185,136** |
 
-**No wire size is claimed.** The library exposes component packers
-(`pack_poly_ring`, `pack_poly_z`, `pack_poly_m_R`, `get_sig_bytes`) but no
-whole-record packer, so a serialized coin/transaction size cannot be derived from
-the pinned code without inventing a layout — and this iteration does not wrap
-packing at all. Figures quoted from the paper are unverified against this build.
-The 2-in/2-out figure below is an **in-memory** footprint:
-4 × `sizeof(coin_t)` + `sizeof(header_t)`.
+The packed layout mirrors exactly what the reference binds into its store
+(`lactx_ucoin_add`, `lactx_header_add`), field for field and width for width:
+
+- coin: `x2` (48) ‖ `u` (5,760) ‖ `t1` (3,840) ‖ `t2_hints` (384) ‖ `z`
+  (20,480) ‖ `R` (1,056) = 31,568
+- header: `x0` ‖ `x2` ‖ `pk` (5,760) ‖ `sigma` (608 at 2+2) ‖ `u` ‖ `t1` ‖
+  `z0` (20,480) ‖ `z1` (20,480) ‖ `R` (1,056) ‖ `v_in` ‖ `v_out` ‖ `y_hints` ‖
+  `t2_hints` = 58,864
+
+For reference, the paper's ~29.9 KB coin is smaller than the 31,568 B this build
+produces; the difference is in component packing choices, and the measured value
+is the one to trust for this commit.
+
+**Reading the two honest caveats.** A Midwimble transaction would not carry its
+inputs in full — spent coins are referenced, not re-proved — so 185,136 B is the
+cost of the reference construction's self-contained form, not a claim about a
+future Midwimble wire format.
 
 ## What the numbers mean for Midwimble
 

@@ -112,6 +112,26 @@ impl Fixture {
             .map(|((coin, mask), &v)| Payment { coin, v, mask })
             .collect()
     }
+
+    /// Returns the canonical packed bytes of the whole 2-in/2-out transaction.
+    ///
+    /// Exists so the demonstrator can report a real wire size instead of an
+    /// in-memory struct size. The coins are included in full (a Midwimble
+    /// transaction would reference spent coins by identifier, but the reference
+    /// construction re-proves them), followed by the packed header.
+    ///
+    /// # Postconditions
+    /// - The vector is `4 * packed_coin_size() + packed_header_size(2, 2)` long.
+    pub fn packed_transaction(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            4 * crate::packed_coin_size() + crate::packed_header_size(2, 2),
+        );
+        for coin in self.inputs.iter().chain(self.outputs.iter()) {
+            out.extend_from_slice(&coin.packed());
+        }
+        out.extend_from_slice(&self.header.packed());
+        out
+    }
 }
 
 /// Builds the canonical 2-in/2-out fixture (6 + 4 in, 7 + 3 out, no fee).

@@ -127,6 +127,23 @@ fn main() {
     println!("header_create_only_ms_median={:.3}", median_ms(honly_ms));
     println!("header_verify_ms_median={:.3}", median_ms(hverify_ms));
     println!("header_bytes={header_bytes}");
+    println!(
+        "coin_packed_bytes={}",
+        lact_lab::packed_coin_size()
+    );
+    println!(
+        "header_packed_bytes={}",
+        lact_lab::packed_header_size(2, 2)
+    );
+    {
+        let fx = fixture_two_in_two_out(&ctx).expect("fixture");
+        let tx = fx.packed_transaction();
+        println!("tx_2in2out_wire_bytes={}", tx.len());
+        assert_eq!(
+            tx.len(),
+            4 * lact_lab::packed_coin_size() + lact_lab::packed_header_size(2, 2)
+        );
+    }
     println!("tx_2in2out_memory_bytes={}", 4 * lact_lab::coin_size() + header_bytes);
     println!("peak_rss_mb={:.1}", peak_rss_mb());
 }

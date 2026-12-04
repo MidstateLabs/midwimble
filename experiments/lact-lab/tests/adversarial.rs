@@ -226,6 +226,34 @@ mod crypto {
         assert!(lact_lab::coin_offset_u() < lact_lab::coin_size());
         assert!(lact_lab::header_offset_sigma() < lact_lab::header_size());
     }
+
+    /// Packed wire sizes are the packer's, and packing is deterministic.
+    ///
+    /// # Postconditions
+    /// - Every packed vector has exactly the size the library reports, repeated
+    ///   packing yields identical bytes, and the transaction total is the sum of
+    ///   its parts.
+    #[test]
+    fn packed_wire_sizes_are_canonical() {
+        let ctx = ctx();
+        let fx = fixture_two_in_two_out(&ctx).expect("fixture");
+
+        let coin = &fx.outputs[0];
+        let a = coin.packed();
+        let b = coin.packed();
+        assert_eq!(a, b, "packing must be deterministic");
+        assert_eq!(a.len(), lact_lab::packed_coin_size());
+
+        let h = fx.header.packed();
+        assert_eq!(h.len(), lact_lab::packed_header_size(2, 2));
+
+        let tx = fx.packed_transaction();
+        assert_eq!(
+            tx.len(),
+            4 * lact_lab::packed_coin_size() + lact_lab::packed_header_size(2, 2)
+        );
+        assert!(tx.len() > 0);
+    }
 }
 
 /// Rejections that depend on ledger state rather than on proofs.
@@ -287,5 +315,45 @@ mod ledger {
         store.add(&a);
         assert!(store.contains(&a).expect("check a"));
         assert!(!store.contains(&b).expect("check b"), "coin b falsely known");
+    }
+
+    /// The same coin twice in one header: the proof layer may accept it, the
+    /// ledger does not.
+    ///
+    /// LACT+ has no notion of a spent set inside a header — the balance proof
+    /// only knows values and openings — so a header spending one coin "twice"
+    /// can be arithmetically sound. This test records that explicitly: if the
+    /// builder accepts it (balance 5+5 = 10 out), the header verifies, and the
+    /// only thing that stops the spend is the store recognising the record.
+    ///
+    /// # Postconditions
+    /// - If the header is built, it verifies (documenting the gap). Either way,
+    ///   after the first add the ledger reports the duplicate record as known.
+    #[test]
+    fn duplicate_coin_in_one_header_is_caught_by_the_ledger() {
+        let ctx = ctx();
+        let mut mask = DeterministicRng::new(303).mask();
+        let coin = Coin::create(&ctx, 5, &mut mask).expect("coin");
+        let dup = coin.clone_record();
+
+        let mut out_mask = DeterministicRng::new(404).mask();
+        let out = Coin::create(&ctx, 10, &mut out_mask).expect("out");
+
+        let ins = vec![coin.clone_record(), dup.clone_record()];
+        let masks = vec![mask.clone(), mask.clone()];
+        let built = build_header(&ctx, &ins, &masks, &[5, 5], &[out], &[out_mask], &[10]);
+        if let Ok(h) = built {
+            h.verify(&ctx)
+                .expect("proof layer accepted a duplicated input, as documented");
+        }
+
+        let path = scratch("dup-header");
+        let mut store = Store::open(&path, &LAB_SEED).expect("store open");
+        assert!(!store.contains(&coin).expect("check"), "fresh coin present");
+        store.add(&coin);
+        assert!(
+            store.contains(&dup).expect("check"),
+            "the ledger must recognise the same record under a second handle"
+        );
     }
 }

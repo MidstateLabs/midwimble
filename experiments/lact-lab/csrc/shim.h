@@ -58,6 +58,11 @@ void shim_ucoin_add(void *store, const void *coin);
 size_t shim_coin_offset_u(void);
 size_t shim_header_offset_sigma(void);
 
+size_t shim_coin_packed_size(void);
+size_t shim_header_packed_size(unsigned int in_len, unsigned int out_len);
+int shim_coin_pack(const void *coin, uint8_t *out, size_t cap);
+int shim_header_pack(const void *header, uint8_t *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif
