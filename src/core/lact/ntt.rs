@@ -16,7 +16,8 @@
 //!   intermediate is `i128` or `i64` with wrapping only where the reference
 //!   wraps. Arithmetic is total for all `i64` inputs.
 
-use crate::core::lact::params::{N, Q, ZETAS};
+use crate::core::lact::params::{CHI, GAMMA2, K1, K11, N, Q, Q2, ZETAS};
+use crate::core::lact::LactError;
 
 /// A ring element modulo `q`, in whatever Montgomery domain the caller holds.
 ///
@@ -191,6 +192,130 @@ pub fn reduce(a: &mut Poly) {
     }
 }
 
+
+/// Reduces a `i64` modulo `q` using the reference's shift-and-subtract.
+///
+/// Exists because the reference's polynomial code assumes coefficients arrive in
+/// roughly `[-2^50, 2^50]`; this is the function that puts them there.
+///
+/// # Preconditions
+/// - `a` is in `[-2^50, 2^50]`, the range the library maintains.
+///
+/// # Postconditions
+/// - Returns a value congruent to `a` modulo `q`.
+pub fn reduce64(a: i64) -> i64 {
+    let t = (a + (1i64 << K11)) >> K1;
+    a - t * Q
+}
+
+/// Reduces a `i64` into `[-(q-1)/2, (q-1)/2]`.
+///
+/// # Postconditions
+/// - The result is centred: `|result| <= q/2`.
+/// - Congruent to `a` modulo `q`.
+pub fn reduce64_exact(a: i64) -> i64 {
+    let t = (a + (1i64 << K11)) >> K1;
+    let mut t = a - t * Q;
+    if t > Q2 {
+        t = -Q + t;
+    }
+    if t < -Q2 {
+        t = Q + t;
+    }
+    t
+}
+
+/// Returns `a * 2^p` reduced, the reference's `roundup`.
+///
+/// # Postconditions
+/// - Congruent to `a * 2^p` modulo `q`.
+pub fn roundup(a: i64, p: u32) -> i64 {
+    reduce64(a << p)
+}
+
+/// Returns the high bits of `a` at shift `p`, as the reference computes them.
+///
+/// # Preconditions
+/// - `p` is in `1..K1`.
+///
+/// # Postconditions
+/// - The special case `a == (q-1)/2` maps to zero, matching the reference.
+pub fn highbits(a: i64, p: u32) -> i64 {
+    let mut a = a;
+    if a == (Q - 1) >> 1 {
+        a = 0;
+    }
+    (a & ((((1i64 << (K1 - p)) - 1) << (p - 1)))) >> p
+}
+
+/// Checks that every coefficient of `a` is below `bound`.
+///
+/// # Preconditions
+/// - `bound <= GAMMA2`.
+///
+/// # Postconditions
+/// - Returns `false` if any `|coef| >= bound`, matching `poly_chknorm`.
+pub fn chknorm(a: &Poly, bound: i64) -> bool {
+    if bound > GAMMA2 {
+        return false;
+    }
+    for &c in a.iter() {
+        let t = c >> 63;
+        let abs = c - (t & (2 * c));
+        if abs >= bound {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes hint coefficients between two vectors, rejecting out-of-range ones.
+///
+/// Exists for the `t2`/`y` hint reconciliation: a hint may only cancel a
+/// difference of exactly `±1`, and the reference rejects more than [`CHI`]
+/// non-zero hints.
+///
+/// # Postconditions
+/// - `Ok(hint)` where each entry is `-1`, `0` or `1`;
+///   `Err(InvalidProof)` if any difference exceeds that or the count is over
+///   [`CHI`].
+pub fn hints(a: &[Poly], b: &[Poly]) -> Result<Vec<Poly>, LactError> {
+    if a.len() != b.len() || a.is_empty() {
+        return Err(LactError::Length);
+    }
+    let mut out = Vec::with_capacity(a.len());
+    let mut count = 0u32;
+    for (pa, pb) in a.iter().zip(b.iter()) {
+        let mut h = [0i64; N];
+        for i in 0..N {
+            let d = pa[i] - pb[i];
+            match d {
+                0 => {}
+                1 | -1 => {
+                    h[i] = d;
+                    count += 1;
+                }
+                _ => return Err(LactError::InvalidProof),
+            }
+        }
+        out.push(h);
+    }
+    if count > CHI {
+        return Err(LactError::InvalidProof);
+    }
+    Ok(out)
+}
+
+/// Applies a hint vector to `a`, the reference's `poly_n_makeup`.
+///
+/// # Postconditions
+/// - `a[i] += hint[i]` for every coefficient; a no-op for zero hints.
+pub fn makeup(a: &mut Poly, hint: &Poly) {
+    for i in 0..N {
+        a[i] += hint[i];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +383,78 @@ mod tests {
         pointwise_montgomery(&mut c, &a, &b);
         invntt_tomont(&mut c);
         assert_eq!(c, ORACLE_CONV);
+    }
+
+
+    /// `reduce64` is congruent to its input modulo `q`.
+    #[test]
+    fn reduce64_is_congruent() {
+        for a in [0i64, 1, -1, 1 << 40, -(1 << 40), (1 << 49) - 1] {
+            assert_eq!(reduce64(a).rem_euclid(Q), a.rem_euclid(Q));
+        }
+    }
+
+    /// `reduce64_exact` lands in the centred range.
+    #[test]
+    fn reduce64_exact_is_centred() {
+        for a in [0i64, 1, -1, Q, Q - 1, -Q, (1 << 49) - 1, -((1 << 49) - 1)] {
+            let r = reduce64_exact(a);
+            assert!(r >= -(Q / 2) && r <= Q / 2, "{a} -> {r}");
+            assert_eq!(r.rem_euclid(Q), a.rem_euclid(Q));
+        }
+    }
+
+    /// `highbits` extracts the expected window of a small value.
+    #[test]
+    fn highbits_matches_the_formula() {
+        let p = 14u32;
+        for a in [0i64, 1 << p, (1 << (p + 3)) + 7, -(1 << p)] {
+            let expected = ((a & (((1i64 << (K1 - p)) - 1) << (p - 1))) >> p);
+            assert_eq!(highbits(a, p), expected, "a={a}");
+        }
+    }
+
+    /// `roundup` multiplies by `2^p` modulo `q`.
+    #[test]
+    fn roundup_matches_multiplication() {
+        for a in [1i64, 3, -7, 1000] {
+            assert_eq!(roundup(a, 5).rem_euclid(Q), (a << 5).rem_euclid(Q));
+        }
+    }
+
+    /// `chknorm` accepts small vectors and rejects large ones.
+    #[test]
+    fn chknorm_bounds() {
+        let mut a = [0i64; N];
+        assert!(chknorm(&a, 100));
+        a[7] = 99;
+        assert!(chknorm(&a, 100));
+        a[7] = 100;
+        assert!(!chknorm(&a, 100));
+        a[7] = -100;
+        assert!(!chknorm(&a, 100));
+    }
+
+    /// Hints cancel a one-unit difference and makeup restores the vector.
+    #[test]
+    fn hints_and_makeup_round_trip() {
+        let a = [5i64; N];
+        let mut b = [5i64; N];
+        b[3] = 6;
+        b[4] = 4;
+        let h = hints(&[a], &[b]).expect("hints");
+        let mut restored = b;
+        makeup(&mut restored, &h[0]);
+        assert_eq!(restored, a);
+    }
+
+    /// A difference larger than one is refused rather than hinted.
+    #[test]
+    fn oversized_hint_is_refused() {
+        let a = [5i64; N];
+        let mut b = [5i64; N];
+        b[0] = 7;
+        assert_eq!(hints(&[a], &[b]), Err(LactError::InvalidProof));
     }
 
     /// Addition and subtraction are exact inverses.

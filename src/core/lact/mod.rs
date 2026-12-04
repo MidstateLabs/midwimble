@@ -94,7 +94,7 @@ mod tests {
         assert_eq!(N, 256);
         assert_eq!(L, 64);
         assert_eq!(M - D, 1);
-        assert_eq!(U_BITS, 30);
+        assert_eq!(U_BOUND_BYTE, 30);
     }
 
     /// The packed sizes are the reference's arithmetic, not literals.
