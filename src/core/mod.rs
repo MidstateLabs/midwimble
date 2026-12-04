@@ -10,6 +10,7 @@ pub mod finality;
 pub mod cuda_walk;
 #[cfg(feature = "gpu")]
 pub mod gpu_mining;
+pub mod lact;
 pub mod mmr;
 pub mod mss;
 pub mod mw;

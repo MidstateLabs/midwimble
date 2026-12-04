@@ -1,0 +1,124 @@
+//! Pure-Rust LACT+ monetary accounting — foundation layer.
+//!
+//! Exists as the native counterpart to `experiments/lact-lab`: the same
+//! published construction (MDPI Cryptography 7(2):24), written from the paper in
+//! safe Rust with no C, no FFI and no `unsafe`, so it can eventually become
+//! consensus code instead of a licence-bound experiment.
+//!
+//! # Status of this module
+//!
+//! Implemented and oracle-checked:
+//!
+//! * [`params`] — the pinned instance, extracted from the reference rather than
+//!   invented, including packed widths.
+//! * [`ntt`] — Montgomery NTT and polynomial arithmetic, verified
+//!   element-for-element against vectors produced by the reference.
+//! * [`pack`] — the reference's bit-sliced wire format, with strict length and
+//!   range checks before any allocation.
+//!
+//! **Not implemented yet:** `Coin` (commitment, range proof, mint) and `Header`
+//! (carry proofs, balance signature, activity proof, native fee). They are the
+//! cryptographic core and are deliberately absent rather than stubbed: a
+//! half-written proof system that compiles is worse than none, because it invites
+//! wiring. Nothing in this module may be connected to consensus until those
+//! exist and are cross-checked against the oracle.
+//!
+//! # Preconditions
+//! - No consensus code calls into this module. It is inert until Pass 2.
+//!
+//! # Postconditions
+//! - Every fallible entry point returns [`LactError`]; nothing panics on
+//!   untrusted input and no loop runs without a bound.
+
+pub mod ntt;
+pub mod pack;
+pub mod params;
+
+pub use ntt::Poly;
+
+/// Failure modes of the LACT+ engine.
+///
+/// Exists so callers can distinguish a malformed encoding from a rejected proof
+/// without matching on strings; the parser and the verifier must not be
+/// conflated, because one means "this node is being fed garbage" and the other
+/// means "this transaction is invalid".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LactError {
+    /// A buffer or slice length did not match the format's fixed size.
+    Length,
+    /// A coefficient, value or count was outside its permitted range.
+    Range,
+    /// More inputs or outputs than [`params::MAX_COINS_PER_SIDE`].
+    Count,
+    /// A rejection-sampling loop hit [`params::MAX_REJECTION_ITERS`].
+    RejectionExhausted,
+    /// The cryptographic proof did not verify.
+    InvalidProof,
+    /// The operation exists in the interface but not yet in this engine.
+    Unsupported,
+}
+
+impl core::fmt::Display for LactError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let s = match self {
+            LactError::Length => "length mismatch",
+            LactError::Range => "value out of range",
+            LactError::Count => "too many inputs or outputs",
+            LactError::RejectionExhausted => "rejection sampling exhausted",
+            LactError::InvalidProof => "proof does not verify",
+            LactError::Unsupported => "not implemented in this pass",
+        };
+        f.write_str(s)
+    }
+}
+
+impl std::error::Error for LactError {}
+
+#[cfg(test)]
+mod tests {
+    use super::params::*;
+    use super::LactError;
+
+    /// The modulus is the published one, not a typo of it.
+    #[test]
+    fn q_is_the_published_modulus() {
+        assert_eq!(Q, (1i64 << 44) - (1i64 << 14) + 1);
+        assert_eq!(Q % 512, 1, "a 512nd root of unity must exist");
+    }
+
+    /// Limits are the documented ones and cannot be zero.
+    #[test]
+    fn limits_are_sane() {
+        assert_eq!(MAX_COINS_PER_SIDE, 16);
+        assert!(MAX_REJECTION_ITERS >= 1024);
+        assert_eq!(N, 256);
+        assert_eq!(L, 64);
+        assert_eq!(M - D, 1);
+        assert_eq!(U_BITS, 30);
+    }
+
+    /// The packed sizes are the reference's arithmetic, not literals.
+    #[test]
+    fn packed_sizes_are_derived() {
+        assert_eq!(PACKED_COIN_BYTES, 31_568);
+        assert_eq!(PACKED_U_BYTES, 5_760);
+        assert_eq!(PACKED_Z_BYTES, 20_480);
+        assert_eq!(PACKED_R_BYTES, 1_056);
+        assert_eq!(PACKED_HINT_BYTES, 384);
+    }
+
+    /// Errors render without allocating and never panic.
+    #[test]
+    fn error_display_is_total() {
+        for e in [
+            LactError::Length,
+            LactError::Range,
+            LactError::Count,
+            LactError::RejectionExhausted,
+            LactError::InvalidProof,
+            LactError::Unsupported,
+        ] {
+            assert!(!e.to_string().is_empty());
+        }
+    }
+}
