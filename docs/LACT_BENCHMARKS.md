@@ -74,9 +74,15 @@ prints the medians from `coin::tests::timing_report`. Same host as above.
 | `Coin::create(v = 1)` | **2.82 ms** | 10 | one attempt |
 | `Coin::create(v = u32::MAX)` | **2.80 ms** | 5 | 32 set bits — same cost, see below |
 | `Coin::verify` | **1.63 ms** | 10 | norms, challenge recomputation, `t2` reconstruction |
+| `Header::verify` (2-in/2-out) | **3.11 ms** | 10 | both challenges, `H·s`, `y` and `t2` reconstruction with hints |
 
 Creation cost is now **flat in the value**: popcount 1 and popcount 32 differ by
 0.7 %, inside run-to-run noise.
+
+`Header::verify` costs 3.11 ms against the reference's 2.86 ms for the same
+shape, and the packed form is byte-identical to the reference's packer
+(58,864 bytes at 2-in/2-out). `Header::create` is not implemented yet, so no
+header-proving number is reported.
 
 ### Why it used to be exponential (finding F-LACT-2, fixed)
 

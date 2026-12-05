@@ -320,3 +320,59 @@ int shim_ctx_h(const void *ctx, int i, int j, int64_t *out) {
     }
     return 0;
 }
+
+/* -------------------------------------------------------------- header I/O */
+
+int shim_header_unpack(void *header, const uint8_t *in, size_t len,
+                       unsigned int in_len, unsigned int out_len) {
+    if (header == NULL || in == NULL) {
+        return -2;
+    }
+    if (len != shim_header_packed_size(in_len, out_len)) {
+        return -3;
+    }
+    header_t *h = (header_t *)header;
+    if (lactx_header_init(h, out_len, in_len) != 1) {
+        return -1;
+    }
+    int in_carries = get_carry_range(in_len);
+    int out_carries = get_carry_range(out_len);
+    int z0l = (LACTX_L * LACTX_N * (carry_bits(in_len) + 1)) / 8;
+    int z1l = (LACTX_L * LACTX_N * (carry_bits(out_len) + 1)) / 8;
+
+    size_t at = 0;
+    memcpy(h->x0, in + at, SEED_BYTES);
+    at += SEED_BYTES;
+    memcpy(h->x2, in + at, SEED_BYTES);
+    at += SEED_BYTES;
+    unpack_poly_ring_custom(&h->pk, in + at, K1 - pk_ERROR);
+    at += pk_HIGHBITS;
+    unpack_poly_sig(h->sigma, (uint8_t *)(in + at), (int)(in_len + out_len));
+    at += (size_t)get_sig_bytes(in_len, out_len);
+    unpack_poly_ring_custom(&h->u, in + at, K1 - u_ERROR);
+    at += u_HIGHBITS;
+    unpack_poly_ring_custom(&h->t1, in + at, K1 - t1_ERROR);
+    at += t1_HIGHBITS;
+    for (int l = 0; l < in_carries; l++) {
+        unpack_poly_z_custom(h->z0 + LACTX_L * l, in + at + (size_t)z0l * l, carry_bits(in_len));
+    }
+    at += (size_t)z0l * in_carries;
+    for (int l = 0; l < out_carries; l++) {
+        unpack_poly_z_custom(h->z1 + LACTX_L * l, in + at + (size_t)z1l * l, carry_bits(out_len));
+    }
+    at += (size_t)z1l * out_carries;
+    unpack_poly_m_R((poly *)h->R, in + at);
+    at += R_BYTES;
+    memcpy(&h->v_in, in + at, sizeof(uint64_t));
+    at += sizeof(uint64_t);
+    memcpy(&h->v_out, in + at, sizeof(uint64_t));
+    at += sizeof(uint64_t);
+    unpack_poly_ring_custom(&h->y_hints, in + at, HINTBITS);
+    at += HINTBYTES;
+    unpack_poly_ring_custom(&h->t2_hints, in + at, HINTBITS);
+    at += HINTBYTES;
+
+    h->in_len = in_len;
+    h->out_len = out_len;
+    return 0;
+}

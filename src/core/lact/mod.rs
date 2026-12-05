@@ -47,12 +47,14 @@
 //!   untrusted input and no loop runs without a bound.
 
 pub mod coin;
+pub mod header;
 pub mod ntt;
 pub mod pack;
 pub mod params;
 pub mod shake;
 
 pub use coin::{Coin, LactContext};
+pub use header::Header;
 pub use ntt::Poly;
 
 /// Fixed laboratory seed used by the tests and cross-checks in this module.

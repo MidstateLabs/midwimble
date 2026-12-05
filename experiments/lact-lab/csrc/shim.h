@@ -76,6 +76,19 @@ int shim_coin_unpack(void *coin, const uint8_t *in, size_t len);
  * is too small. */
 int shim_coin_fields(const void *coin, int64_t *out, size_t cap);
 
+/* Reverse of `shim_header_pack`: fills a caller-owned header blob from the
+ * canonical bytes. Calls `lactx_header_init` first because the carry rows are
+ * heap-allocated. Returns 0 on success, -1 on init failure, -2 null pointer,
+ * -3 wrong length. */
+int shim_header_unpack(void *header, const uint8_t *in, size_t len,
+                       unsigned int in_len, unsigned int out_len);
+
+/* Header verifier trace, defined in csrc/trace.c. Writes 15 polynomials in the
+ * order y, s0, s1, s2, t2 and the two recomputed challenge seeds; returns the
+ * reference verdict. */
+int shim_header_verify_trace(void *ctx, void *header, int64_t *out, size_t cap,
+                             uint8_t *x0_out, uint8_t *x2_out);
+
 /* Verifier trace, defined in csrc/trace.c. Writes 4096 i64 in the order
  * x1, x2(plain), s0, s1, t2(highbits), t2(after makeup); returns the C
  * verifier's verdict. */

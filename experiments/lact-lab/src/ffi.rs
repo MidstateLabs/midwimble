@@ -59,6 +59,15 @@ extern "C" {
     fn shim_header_pack(header: *const c_void, out: *mut u8, cap: usize) -> c_int;
     fn shim_coin_unpack(coin: *mut c_void, input: *const u8, len: usize) -> c_int;
     fn shim_coin_fields(coin: *const c_void, out: *mut i64, cap: usize) -> c_int;
+    fn shim_header_unpack(header: *mut c_void, input: *const u8, len: usize, in_len: c_uint, out_len: c_uint) -> c_int;
+    fn shim_header_verify_trace(
+        ctx: *mut c_void,
+        header: *mut c_void,
+        out: *mut i64,
+        cap: usize,
+        x0_out: *mut u8,
+        x2_out: *mut u8,
+    ) -> c_int;
     fn shim_coin_verify_trace(
         ctx: *mut c_void,
         coin: *mut c_void,
@@ -399,4 +408,39 @@ pub unsafe fn coin_verify_trace(
 /// - Returns 0 on success, negative for a null pointer or out-of-range index.
 pub unsafe fn ctx_h(ctx: *const c_void, i: usize, j: usize, out: *mut i64) -> c_int {
     shim_ctx_h(ctx, i as c_int, j as c_int, out)
+}
+
+/// Fills a header blob from canonical packed bytes.
+///
+/// # Preconditions
+/// - `input` holds exactly `header_packed_size(in_len, out_len)` bytes.
+///
+/// # Postconditions
+/// - Returns 0 on success; the blob owns heap carry rows that `Drop` releases.
+pub unsafe fn header_unpack(
+    header: *mut c_void,
+    input: *const u8,
+    len: usize,
+    in_len: usize,
+    out_len: usize,
+) -> c_int {
+    shim_header_unpack(header, input, len, in_len as c_uint, out_len as c_uint)
+}
+
+/// Runs the reference header verifier and records its intermediates.
+///
+/// # Preconditions
+/// - `out` is writable for `15 * 256` i64; the challenge buffers are 48 bytes.
+///
+/// # Postconditions
+/// - Returns the reference verdict and fills the trace buffers.
+pub unsafe fn header_verify_trace(
+    ctx: *mut c_void,
+    header: *mut c_void,
+    out: *mut i64,
+    cap: usize,
+    x0_out: *mut u8,
+    x2_out: *mut u8,
+) -> c_int {
+    shim_header_verify_trace(ctx, header, out, cap, x0_out, x2_out)
 }

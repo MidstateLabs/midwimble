@@ -785,3 +785,62 @@ impl Coin {
         (rc == 1, out, x1, x2)
     }
 }
+
+impl Header {
+    /// Decodes a header from its canonical packed form.
+    ///
+    /// Exists so a recorded oracle header can be checked by the reference
+    /// verifier; without it the demonstrator could only produce headers.
+    ///
+    /// # Preconditions
+    /// - `bytes.len()` is exactly [`packed_header_size`] for the shape.
+    ///
+    /// # Postconditions
+    /// - On `Ok`, `verify` reflects the packed record.
+    pub fn from_packed(bytes: &[u8], in_len: usize, out_len: usize) -> Result<Self, Error> {
+        if bytes.len() != packed_header_size(in_len, out_len) {
+            return Err(Error::new(ErrorKind::Length, "packed header length"));
+        }
+        let mut blob = Blob::new(ffi::header_size());
+        // SAFETY: the blob is `header_size()` bytes and aligned; the length was
+        // checked above, and the shim allocates the carry rows itself.
+        let rc = unsafe {
+            ffi::header_unpack(blob.as_mut_ptr(), bytes.as_ptr(), bytes.len(), in_len, out_len)
+        };
+        if rc < 0 {
+            return Err(Error::new(ErrorKind::Rejected, "header unpack"));
+        }
+        Ok(Header {
+            blob,
+            in_len,
+            out_len,
+        })
+    }
+}
+
+impl Header {
+    /// Runs the reference verifier and returns its per-stage intermediates.
+    ///
+    /// Order: `y` (after makeup), `s0`, `s1`, `s2`, `t2` (after makeup).
+    ///
+    /// # Postconditions
+    /// - Returns `(verdict, 15 polynomials, x0 recomputed, x2 recomputed)`.
+    pub fn verify_trace(&self, ctx: &LactContext) -> (bool, Vec<i64>, [u8; 48], [u8; 48]) {
+        let mut out = vec![0i64; 15 * 256];
+        let mut x0 = [0u8; 48];
+        let mut x2 = [0u8; 48];
+        // SAFETY: the header blob is live, `out` has the documented capacity and
+        // the challenge buffers are 48 bytes each.
+        let rc = unsafe {
+            ffi::header_verify_trace(
+                ctx.as_ptr(),
+                self.blob.as_ptr() as *mut c_void,
+                out.as_mut_ptr(),
+                out.len(),
+                x0.as_mut_ptr(),
+                x2.as_mut_ptr(),
+            )
+        };
+        (rc == 1, out, x0, x2)
+    }
+}

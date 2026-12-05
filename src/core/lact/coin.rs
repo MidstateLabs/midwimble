@@ -835,6 +835,28 @@ fn decode_value_mask(row: &[u8]) -> Poly {
 /// - Each returned polynomial is `invntt_tomont(sum_j H[i][j] * s[j])` reduced
 ///   with [`reduce64`], identical to the reference's `poly_matrix_mul`.
 fn matmul(ctx: &LactContext, s: &[Poly]) -> Vec<Poly> {
+    let mut out = matmul_ntt(ctx, s);
+    for p in out.iter_mut() {
+        invntt_tomont(p);
+        for c in p.iter_mut() {
+            *c = reduce64(*c);
+        }
+    }
+    out
+}
+
+/// Computes `H * s` in the NTT domain, without the inverse transform.
+///
+/// Exists because the header verifier subtracts `x2 (x1 u + t1)` from `H s`
+/// *before* inverting, so it needs the product unreduced; keeping one product
+/// routine is what stops the coin and header paths from drifting apart.
+///
+/// # Preconditions
+/// - `s` holds `M` polynomials already in the NTT domain.
+///
+/// # Postconditions
+/// - Each returned polynomial is the unreduced pointwise sum `sum_j H[i][j] s[j]`.
+pub(crate) fn matmul_ntt(ctx: &LactContext, s: &[Poly]) -> Vec<Poly> {
     let mut out = Vec::with_capacity(RANK);
     for row in ctx.h.iter() {
         let mut acc = [0i64; N];
@@ -845,10 +867,6 @@ fn matmul(ctx: &LactContext, s: &[Poly]) -> Vec<Poly> {
             for (a, b) in acc.iter_mut().zip(t.iter()) {
                 *a += *b;
             }
-        }
-        invntt_tomont(&mut acc);
-        for c in acc.iter_mut() {
-            *c = reduce64(*c);
         }
         out.push(acc);
     }
@@ -872,7 +890,7 @@ fn pack_vec(polys: &[Poly], bound: usize) -> Result<Vec<u8>, LactError> {
 ///
 /// # Postconditions
 /// - On `Ok`, returns exactly `count` polynomials.
-fn unpack_vec(bytes: &[u8], count: usize, bound: usize) -> Result<Vec<Poly>, LactError> {
+pub(crate) fn unpack_vec(bytes: &[u8], count: usize, bound: usize) -> Result<Vec<Poly>, LactError> {
     let w = packed_len(bound);
     if bytes.len() != w * count {
         return Err(LactError::Length);
