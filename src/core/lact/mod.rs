@@ -29,14 +29,15 @@
 //! module may be connected to consensus until that exists and is cross-checked
 //! against the oracle.
 //!
-//! # Known limitation
+//! # Finding F-LACT-2 (resolved)
 //!
-//! `Coin::create` cost is exponential in the **popcount** of the value, not in
-//! its size (finding F-LACT-2, documented in
-//! `docs/LACT_BENCHMARKS.md`): each set bit adds a polynomial whose response can
-//! be rejected. `u32::MAX` cannot be proven at all, and the engine returns
-//! [`LactError::RejectionExhausted`] rather than spinning. Any value range wired
-//! in later must be validated against that cost.
+//! The reference's value-mask sampler clamps only the zero-bit branch, so a set
+//! bit could emit a coefficient of `ALPHA - 1`, whose response then failed the
+//! `|z_i| < ALPHA - 1` check: creation cost was `0.65^popcount(value)`, and
+//! `u32::MAX` never terminated in the reference. This engine clamps both
+//! branches to 509, which bounds every response at 510 — inside the prover's
+//! bound and well inside the verifier's `ALPHA`. Creation is now flat in the
+//! value; the analysis is recorded in `docs/LACT_BENCHMARKS.md`.
 //!
 //! # Preconditions
 //! - No consensus code calls into this module. It is inert until Pass 2.

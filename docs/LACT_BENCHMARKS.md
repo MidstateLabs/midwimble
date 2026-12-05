@@ -71,33 +71,42 @@ prints the medians from `coin::tests::timing_report`. Same host as above.
 
 | Operation | Median | Reps | Notes |
 | --- | --- | --- | --- |
-| `Coin::create(v = 1)` | **2.95 ms** | 10 | popcount 1 — the arithmetic, not the rejection loop |
-| `Coin::create(v = 1,000,000)` | **43.8 ms** | 5 | popcount 7; see the cost law below |
+| `Coin::create(v = 1)` | **2.82 ms** | 10 | one attempt |
+| `Coin::create(v = u32::MAX)` | **2.80 ms** | 5 | 32 set bits — same cost, see below |
 | `Coin::verify` | **1.63 ms** | 10 | norms, challenge recomputation, `t2` reconstruction |
 
-Creation cost is a function of the **number of set bits in the value**, not its
-magnitude: the reference clamps a value-mask coefficient below `ALPHA - 1` only
-when the committed bit is zero, so each set bit adds one polynomial whose
-response can reach `ALPHA` and be rejected. Acceptance is roughly
-`0.65^popcount(value)`, measured against the reference itself:
+Creation cost is now **flat in the value**: popcount 1 and popcount 32 differ by
+0.7 %, inside run-to-run noise.
 
-| popcount | reference `lactx_coin_create` | pure-Rust `Coin::create` |
-| ---: | ---: | ---: |
-| 1 | 15.0 ms | 2.95 ms |
-| 8 | 89.8 ms | — |
-| 12 | 475.8 ms | — |
-| 16 | 1,339 ms | — |
-| 32 (`u32::MAX`) | does not terminate (> 90 s observed) | `LactError::RejectionExhausted` |
+### Why it used to be exponential (finding F-LACT-2, fixed)
 
-The Rust engine is faster per attempt than the C reference on this host (2.95 ms
-against 15.0 ms for the same popcount) because the masks come from a
-caller-supplied generator instead of OpenSSL's `RAND_bytes`, and the rejection
-loop is the same algorithm. That is not a claim of cryptographic superiority.
+The reference's `get_value_mask` clamps a value-mask coefficient below
+`ALPHA - 1` only when the committed bit is **zero**, where the response is
+`z_i = a_i` and one unit of headroom is enough. For a set bit the response is
+`z_i = a_i + x2 rot(1, i)` with the challenge coefficient in `{0, ±1}`, and the
+sampler still leaves `|a_i| = 511` in about 1/512 of coefficients, so the
+response reaches `ALPHA` and `create`'s `|z_i| < ALPHA - 1` check rejects.
+Acceptance was therefore `0.65^popcount(value)`, measured against the reference:
 
-**Finding F-LACT-2.** `u32::MAX` and other dense amounts cannot be proven by this
-parameter set. The bounded cap converts the reference's non-termination into an
-error, which is required for consensus code but means any future value range must
-be validated against popcount, not against the carry width alone.
+| popcount | reference `lactx_coin_create` |
+| ---: | ---: |
+| 1 | 15.0 ms |
+| 8 | 89.8 ms |
+| 12 | 475.8 ms |
+| 16 | 1,339 ms |
+| 32 (`u32::MAX`) | does not terminate (> 90 s observed) |
+
+Note the reference's *verifier* uses `|z_i| < ALPHA`, one unit looser than its
+own prover, so it would have accepted the witnesses being rejected.
+
+`core::lact` clamps both branches to `509`, which bounds every response at 510 —
+inside the prover's bound and well inside the verifier's. The rejection
+disappears, so `create` is constant-time and `u32::MAX` proves in the same
+2.8 ms as any other amount. The clamp moves two of 1024 magnitude values, the
+same class of deviation the reference already makes on the zero-bit branch, and
+it changes neither the wire format nor the verifier: the reference accepted all
+six test coins — including `u32::MAX` and a dense 60-bit value — and opened each
+with the Rust mask.
 
 ## What the numbers mean for Midwimble
 

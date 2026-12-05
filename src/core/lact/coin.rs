@@ -461,7 +461,7 @@ fn create_bounded(
         for i in 0..L {
             let mut seed = [0u8; VALUE_MASK_BYTES];
             rng.fill_bytes(&mut seed);
-            a[i] = decode_value_mask(&mut seed, b[i]);
+            a[i] = decode_value_mask(&seed);
             a_ntt[i] = a[i];
             ntt(&mut a_ntt[i]);
         }
@@ -785,43 +785,42 @@ fn decode_mask(row: &[u8], bits: u32) -> Poly {
     out
 }
 
-/// Decodes one value-mask row, applying the reference's clamp.
+/// Largest magnitude a value-mask coefficient may take.
 ///
-/// `get_value_mask` clears the lowest magnitude bit whenever a coefficient's
-/// truncated magnitude reaches `ALPHA - 1`, but only when the committed value
-/// bit is zero. That asymmetry is load-bearing: for `b_i == 0` the response is
-/// `z_i = a_i` and the norm check is `|z_i| < ALPHA - 1`, so a raw 511 would
-/// reject every attempt. Skipping the clamp makes `Coin::create` exhaust its
-/// rejection budget with near-certainty.
+/// `create` checks `|z_i| < ALPHA - 1`, and the response to a set value bit is
+/// `z_i = a_i + x2 rot(1, i)` with the challenge coefficient in `{0, ±1}`, so
+/// the response adds at most one unit. 509 therefore bounds the response at
+/// 510, safely inside the 511 bound.
+const VALUE_MASK_MAX: i64 = 509;
+
+/// Decodes one value-mask row, clamped so every response passes the norm check.
+///
+/// The reference's `get_value_mask` clamps only when the committed bit is
+/// **zero**, where the response is `z_i = a_i` and one unit of headroom suffices.
+/// For a set bit the sampler leaves `|a_i| = 511` in about 1/512 of coefficients
+/// and the response reaches `ALPHA`, so `|z_i| < ALPHA - 1` rejects: that is
+/// finding F-LACT-2, whose cost is exponential in the popcount of the value
+/// (0.65^popcount, measured against the reference).
+///
+/// Clamping both branches to `ALPHA - 2` bounds the response by `ALPHA - 1`,
+/// which the verifier accepts (its own bound is `ALPHA`), so the rejection
+/// disappears without touching the wire format or the verifier. Saturating
+/// rather than resampling keeps creation constant-time; it moves two of 1024
+/// magnitude values, the same class of deviation the reference already makes on
+/// the zero-bit branch.
 ///
 /// # Preconditions
-/// - `row.len() == VALUE_MASK_BYTES`; `b` is the value bit for this row.
+/// - `row.len() == VALUE_MASK_BYTES`.
 ///
 /// # Postconditions
-/// - Coefficients are in `[-ALPHA + 1, ALPHA - 1]` when `b == 0` and in
-///   `[-ALPHA, ALPHA]` otherwise, matching the reference bit for bit.
-fn decode_value_mask(row: &mut [u8], b: i64) -> Poly {
-    let period = N / 8;
-    if b == 0 {
-        for i in 0..N {
-            let byte = i / 8;
-            let bit = i % 8;
-            if (row[period + byte] >> bit) & 1 == 0 {
-                continue;
-            }
-            let mut coef = 1i64;
-            for j in 1..ALPHA_BITS as usize {
-                if (row[period * (j + 1) + byte] >> bit) & 1 == 0 {
-                    break;
-                }
-                coef += 1i64 << j;
-            }
-            if coef >= ALPHA - 1 {
-                row[period + byte] &= !(1u8 << bit);
-            }
-        }
+/// - Every coefficient is in `[-ALPHA + 2, ALPHA - 2]`, so `|z_i| < ALPHA - 1`
+///   holds for any unit rotation.
+fn decode_value_mask(row: &[u8]) -> Poly {
+    let mut p = decode_mask(row, ALPHA_BITS);
+    for c in p.iter_mut() {
+        *c = (*c).clamp(-VALUE_MASK_MAX, VALUE_MASK_MAX);
     }
-    decode_mask(row, ALPHA_BITS)
+    p
 }
 
 /// Computes the matrix product `H * s`, inverse-transformed and reduced.
@@ -1174,52 +1173,51 @@ mod tests {
             reps
         );
 
-        // A realistic amount, 1,000,000 = 7 set bits, to show the popcount cost
-        // that F-LACT-2 describes.
-        let mut realistic = Vec::with_capacity(5);
+        // The value the reference could not prove at all, to show the cost is
+        // flat in popcount after the F-LACT-2 clamp.
+        let mut dense = Vec::with_capacity(5);
         for n in 0..5u64 {
             let mut rng = TestRng::new(0xFEED_0000 + n);
             let start = Instant::now();
-            Coin::create(&ctx, 1_000_000, &mut rng).expect("create");
-            realistic.push(start.elapsed().as_secs_f64() * 1e3);
+            Coin::create(&ctx, u32::MAX as u64, &mut rng).expect("create");
+            dense.push(start.elapsed().as_secs_f64() * 1e3);
         }
         println!(
-            "core::lact 5 reps: create(v=1,000,000, popcount 7) median {:.2} ms (min {:.2}, max {:.2})",
-            median(&mut realistic),
-            realistic[0],
-            realistic[4]
+            "core::lact 5 reps: create(v=u32::MAX, popcount 32) median {:.2} ms (min {:.2}, max {:.2})",
+            median(&mut dense),
+            dense[0],
+            dense[4]
         );
     }
 
-    /// Dense values are infeasible, and the engine fails instead of spinning.
+    /// Dense values prove first time.
     ///
-    /// Finding F-LACT-2. The reference clamps a value-mask coefficient below
-    /// `ALPHA - 1` only when the committed bit is **zero**; for a set bit the
-    /// response `z_i = x2 rot(1, i) + a_i` can therefore reach `ALPHA`, which the
-    /// norm check rejects. Acceptance is about `0.65^popcount(value)`, so the
-    /// cost doubles with every set bit of the amount:
-    ///
-    /// | popcount | reference `lactx_coin_create` |
-    /// |---------:|------------------------------:|
-    /// |        1 |                     ~15 ms   |
-    /// |        8 |                     ~90 ms   |
-    /// |       12 |                    ~476 ms   |
-    /// |       16 |                  ~1,340 ms   |
-    ///
-    /// `u32::MAX` (32 set bits) needs on the order of `10^6` attempts and does
-    /// not terminate in the C reference either — measured, not inferred: a
-    /// 90-second run of `lactx_coin_create(ctx, 0xFFFFFFFF)` returned nothing.
-    /// The bound turns that into an error here.
+    /// Regression for finding F-LACT-2. The reference sampler leaves value-mask
+    /// coefficients at `ALPHA - 1` for set bits, so its responses reach `ALPHA`
+    /// and the `|z_i| < ALPHA - 1` check rejects; acceptance is about
+    /// `0.65^popcount(value)`, so `u32::MAX` (32 set bits) never terminates —
+    /// measured, not inferred: a 90-second run of the C `lactx_coin_create`
+    /// with `0xFFFFFFFF` returned nothing. After clamping both branches to 509
+    /// no response can reach the bound, so the cost is flat in popcount.
     #[test]
-    fn create_is_bounded_for_dense_values() {
+    fn create_proves_dense_values() {
         let ctx = LactContext::lab();
-        let mut rng = TestRng::new(11);
-        assert_eq!(
-            create_bounded(&ctx, u32::MAX as u64, &mut rng, 8).err(),
-            Some(LactError::RejectionExhausted)
-        );
-        // The cap itself is the pinned constant, enforced by the only public
-        // entry point.
+        for (n, v) in [u32::MAX as u64, (1u64 << 60) - 1].into_iter().enumerate() {
+            let mut rng = TestRng::new(0xD3E5_0000 + n as u64);
+            let (coin, opening) = Coin::create(&ctx, v, &mut rng).expect("dense value must prove");
+            let bytes = coin.to_bytes().expect("encode");
+            let back = Coin::from_bytes(&bytes).expect("decode");
+            back.verify(&ctx).expect("dense coin must verify");
+            back.open(&ctx, v, &opening.mask).expect("dense coin must open");
+        }
+    }
+
+    /// The public entry point keeps the pinned hard cap.
+    #[test]
+    fn create_uses_the_pinned_cap() {
+        // One call site: `create` delegates with `MAX_REJECTION_ITERS`. The cap
+        // no longer fires for any representable value, but it is what turns a
+        // future sampler regression into an error instead of a consensus stall.
         assert_eq!(MAX_REJECTION_ITERS, 4096);
     }
 }
