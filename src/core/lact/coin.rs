@@ -770,7 +770,7 @@ fn commit(ctx: &LactContext, value: u64, mask: &[[u8; MASK_ROW_BYTES]; M - D]) -
 /// # Postconditions
 /// - Every coefficient has magnitude below `2^bits`, negated where the sign bit
 ///   is set.
-fn decode_mask(row: &[u8], bits: u32) -> Poly {
+pub(crate) fn decode_mask(row: &[u8], bits: u32) -> Poly {
     let period = N / 8;
     let mut out = [0i64; N];
     for (i, c) in out.iter_mut().enumerate() {

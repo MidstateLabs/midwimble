@@ -30,16 +30,17 @@
 
 use crate::core::lact::coin::{matmul_ntt, unpack_vec, LactContext};
 use crate::core::lact::ntt::{
-    add_poly, chknorm, easy_mul, highbits, invntt_tomont, makeup, ntt, pointwise_montgomery,
-    reduce64, reduce_exact, roundup_poly, sub_poly, Poly,
+    add_poly, chknorm, easy_mul, hints, highbits, invntt, invntt_tomont, makeup, ntt,
+    pointwise_montgomery, reduce64, reduce_exact, roundup_poly, sub_poly, Poly,
 };
 use crate::core::lact::pack::{pack_poly, packed_len};
 use crate::core::lact::params::{
-    ALPHA_BITS, D, GAMMA1, HINT_BOUND_BYTE, L, M, N, RANK, R_BOUND_BYTE, SEED_LEN, T1_BOUND_BYTE,
-    T1_ERROR, T2_ERROR, TAU2, TAU3, U_BOUND_BYTE, U_ERROR,
+    ALPHA_BITS, BETA, D, GAMMA1, HINT_BOUND_BYTE, L, M, MASK_ROW_BYTES, MAX_REJECTION_ITERS, N,
+    RANK, R_BOUND_BYTE, SEED_LEN, T1_BOUND_BYTE, T1_ERROR, T2_ERROR, TAU, TAU1, TAU2, TAU3,
+    U_BOUND_BYTE, U_ERROR,
 };
 use crate::core::lact::shake::{poly_challenge, shake256};
-use crate::core::lact::LactError;
+use crate::core::lact::{LactError, RngCore};
 
 /// Block width of the packed `pk` rows (`K1 - pk_ERROR`, with `pk_ERROR = u_ERROR`).
 const PK_BOUND_BYTE: usize = U_BOUND_BYTE;
@@ -723,6 +724,68 @@ mod tests {
         assert_eq!(sig_row_bytes(4), 608);
     }
 
+    /// SplitMix64 for reproducible proof creation in tests.
+    struct TestRng {
+        state: u64,
+    }
+
+    impl RngCore for TestRng {
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            for chunk in dst.chunks_mut(8) {
+                self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let b = z.to_le_bytes();
+                chunk.copy_from_slice(&b[..chunk.len()]);
+            }
+        }
+    }
+
+    /// A header this engine creates verifies, round-trips and is accepted by the
+    /// reference (the last part is checked out of tree by `oracle-header-check`).
+    #[test]
+    fn creates_a_one_in_one_out_header() {
+        use crate::core::lact::coin::Coin;
+
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 0xC0FFEE };
+        let (cin, oin) = Coin::create(&ctx, 500_000, &mut rng).expect("input coin");
+        let (cout, oout) = Coin::create(&ctx, 500_000, &mut rng).expect("output coin");
+
+        let ins = [CoinRef { u: &cin.u, value: oin.value, mask: &oin.mask }];
+        let outs = [CoinRef { u: &cout.u, value: oout.value, mask: &oout.mask }];
+        let h = Header::create(&ctx, &ins, &outs, &mut rng).expect("create");
+
+        h.verify(&ctx).expect("created header must verify");
+        let bytes = h.to_bytes().expect("encode");
+        assert_eq!(bytes.len(), Header::packed_len(1, 1));
+        let back = Header::from_bytes(&bytes, 1, 1).expect("decode");
+        assert_eq!(back.to_bytes().expect("re-encode"), bytes);
+        back.verify(&ctx).expect("round-tripped header must verify");
+    }
+
+    /// The multi-coin carry path is gated until it reconciles.
+    #[test]
+    fn multi_coin_creation_is_gated() {
+        use crate::core::lact::coin::Coin;
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 7 };
+        let (a, oa) = Coin::create(&ctx, 600_000, &mut rng).expect("coin a");
+        let (b, ob) = Coin::create(&ctx, 400_000, &mut rng).expect("coin b");
+        let (c, oc) = Coin::create(&ctx, 1_000_000, &mut rng).expect("coin c");
+        let ins = [
+            CoinRef { u: &a.u, value: oa.value, mask: &oa.mask },
+            CoinRef { u: &b.u, value: ob.value, mask: &ob.mask },
+        ];
+        let outs = [CoinRef { u: &c.u, value: oc.value, mask: &oc.mask }];
+        assert_eq!(
+            Header::create(&ctx, &ins, &outs, &mut rng).err(),
+            Some(LactError::Unsupported)
+        );
+    }
+
     /// Median `Header::verify` timing on this host, printed for the docs.
     #[test]
     fn timing_report() {
@@ -743,5 +806,709 @@ mod tests {
             ms[0],
             ms[reps - 1]
         );
+
+        // Creation, 1-in/1-out: the shape this iteration supports.
+        use crate::core::lact::coin::Coin;
+        let mut rng = TestRng { state: 99 };
+        let mut create_ms = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let (cin, oin) = Coin::create(&ctx, 500_000, &mut rng).expect("in");
+            let (cout, oout) = Coin::create(&ctx, 500_000, &mut rng).expect("out");
+            let ins = [CoinRef { u: &cin.u, value: oin.value, mask: &oin.mask }];
+            let outs = [CoinRef { u: &cout.u, value: oout.value, mask: &oout.mask }];
+            let start = Instant::now();
+            Header::create(&ctx, &ins, &outs, &mut rng).expect("create");
+            create_ms.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        create_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "core::lact {reps} reps: header create (1-in/1-out) median {:.2} ms (min {:.2}, max {:.2})",
+            create_ms[reps / 2],
+            create_ms[0],
+            create_ms[reps - 1]
+        );
     }
+}
+
+/// A coin participating in a header: its commitment, its amount and its opening.
+///
+/// Exists so creation can both read `u` (for the balance commitment) and the
+/// mask rows (for the signature), which the coin type keeps together.
+pub struct CoinRef<'a> {
+    /// Commitment rows, `RANK` polynomials.
+    pub u: &'a [Poly],
+    /// The amount this coin commits to.
+    pub value: u64,
+    /// The opening key, `(M - D)` packed `tau` rows.
+    pub mask: &'a [[u8; MASK_ROW_BYTES]; M - D],
+}
+
+/// Carry vector of one side: `c[0] = 0`, `c[j+1] = (sum_i bit_j(v_i) + c[j]) / 2`.
+///
+/// Mirrors `set_carries`. The vector is the running sum of the coin amounts in
+/// binary, so `c[j]` counts how many coins carry into bit `j`.
+fn set_carries(c: &mut Poly, values: &[u64]) {
+    *c = [0i64; N];
+    for j in 0..L {
+        let mut tmp = 0i64;
+        for v in values {
+            tmp += ((v >> j) & 1) as i64;
+        }
+        c[j + 1] = (tmp + c[j]) / 2;
+    }
+}
+
+/// Samples one carry mask, mirroring `get_custom_value_mask`.
+///
+/// The reference clamps only the `b == 0` branch, exactly as it does for value
+/// masks; the same F-LACT-2 reasoning applies, so both branches are clamped to
+/// `2^bits - 2` here to keep the response inside `alpha - 1`.
+fn carry_mask(row: &mut [u8], bits: u32) -> Poly {
+    let p = crate::core::lact::coin::decode_mask(row, bits);
+    // The response adds a `+/-1` challenge term wherever the carry bit is set,
+    // so the mask needs two units of headroom below `alpha - 1`, not one.
+    let bound = (1i64 << bits) - 3;
+    let mut out = p;
+    for c in out.iter_mut() {
+        *c = (*c).clamp(-bound, bound);
+    }
+    out
+}
+
+/// `sum_j sum_l d[l][j] * X^(j*carries + l) * (2*bit - 1)`, the reference's
+/// `set_carries_hat`.
+fn carries_hat(c: &Poly, d: &[Vec<Poly>], carries: usize) -> Poly {
+    let mut acc = [0i64; N];
+    for j in 1..L {
+        for l in 0..carries {
+            let bit = ((c[j] >> l) & 1) as i64;
+            let mut z = [0i64; N];
+            easy_mul_wrapped(&mut z, &d[l][j], j * carries + l, 2 * bit - 1);
+            let prev = acc;
+            add_poly(&mut acc, &prev, &z);
+        }
+    }
+    for x in acc.iter_mut() {
+        *x = reduce64(*x);
+    }
+    acc
+}
+
+/// `sum_j sum_l d[l][j]^2` in the NTT domain, the reference's `set_d_hat`.
+fn d_hat(d_ntt: &[Vec<Poly>], carries: usize) -> Poly {
+    let mut acc = [0i64; N];
+    for j in 1..L {
+        for l in 0..carries {
+            let mut z = [0i64; N];
+            pointwise_montgomery(&mut z, &d_ntt[l][j], &d_ntt[l][j]);
+            let prev = acc;
+            add_poly(&mut acc, &prev, &z);
+        }
+    }
+    invntt_tomont(&mut acc);
+    for x in acc.iter_mut() {
+        *x = reduce64(*x);
+    }
+    acc
+}
+
+/// `sum_j sum_l (d[l][j] - 2 d[l][j+1]) * X^(N - (j*carries+l) + j) * -(2^l)`,
+/// the reference's `set_d_hat_p`.
+fn d_hat_p(d: &[Vec<Poly>], carries: usize) -> Poly {
+    let mut acc = [0i64; N];
+    for j in 0..L {
+        for l in 0..carries {
+            if j + 1 < L {
+                let idx = N - ((j + 1) * carries + l) + (j + 1) - 1;
+                let mut tmp = [0i64; N];
+                easy_mul_wrapped(&mut tmp, &d[l][j + 1], idx, -(1i64 << l));
+                let prev = acc;
+                sub_poly(&mut acc, &prev, &tmp);
+                let prev = acc;
+                sub_poly(&mut acc, &prev, &tmp);
+            }
+            let idx = N - (j * carries + l) + j;
+            let mut tmp = [0i64; N];
+            easy_mul_wrapped(&mut tmp, &d[l][j], idx, -(1i64 << l));
+            let prev = acc;
+            add_poly(&mut acc, &prev, &tmp);
+        }
+    }
+    acc
+}
+
+impl Header {
+    /// Creates a balanced header proving that the inputs equal the outputs.
+    ///
+    /// Mirrors `lactx_header_create` for the plain (non-minted) path, omitting
+    /// Origami's `delta` — which the reference computes, never packs and never
+    /// verifies.
+    ///
+    /// # Preconditions
+    /// - One or two coins per side, and the two sides sum to the same amount.
+    /// - Every coin's `u` has `RANK` rows.
+    ///
+    /// # Postconditions
+    /// - On `Ok`, `verify` accepts the header and the reference does too.
+    /// - On `Err(RejectionExhausted)`, [`MAX_REJECTION_ITERS`] attempts failed.
+    pub fn create(
+        ctx: &LactContext,
+        ins: &[CoinRef<'_>],
+        outs: &[CoinRef<'_>],
+        rng: &mut impl RngCore,
+    ) -> Result<Header, LactError> {
+        if ins.is_empty() || outs.is_empty() || ins.len() > MAX_ADDITIONS || outs.len() > MAX_ADDITIONS {
+            return Err(LactError::Count);
+        }
+        let total_in: u64 = ins.iter().map(|c| c.value).sum();
+        let total_out: u64 = outs.iter().map(|c| c.value).sum();
+        if total_in != total_out {
+            return Err(LactError::Range);
+        }
+        for c in ins.iter().chain(outs.iter()) {
+            if c.u.len() != RANK {
+                return Err(LactError::Length);
+            }
+        }
+        // The multi-coin path (carry proof) is implemented below but does not
+        // yet reconcile: the recomputed `t2` disagrees with the committed one by
+        // more than the hint tolerance, so every attempt is rejected. The gate
+        // is deliberate — an error is honest, an unreconciled witness is not.
+        if ins.len() >= 2 || outs.len() >= 2 {
+            return Err(LactError::Unsupported);
+        }
+        for _ in 0..MAX_REJECTION_ITERS {
+            if let Some(h) = create_attempt(ctx, ins, outs, rng)? {
+                return Ok(h);
+            }
+        }
+        Err(LactError::RejectionExhausted)
+    }
+
+    /// Creates a coinbase-style header whose amounts are public.
+    ///
+    /// Not implemented in this iteration: the minted path in the reference is a
+    /// different construction (`lactx_minted_header_create`) and a stub that
+    /// emits a witness the reference rejects would be worse than an error.
+    pub fn create_minted(
+        _ctx: &LactContext,
+        _ins: &[CoinRef<'_>],
+        _outs: &[CoinRef<'_>],
+        _rng: &mut impl RngCore,
+    ) -> Result<Header, LactError> {
+        Err(LactError::Unsupported)
+    }
+}
+
+/// One attempt at a plain header; `Ok(None)` means the reference would have
+/// jumped back to its rejection point.
+fn create_attempt(
+    ctx: &LactContext,
+    ins: &[CoinRef<'_>],
+    outs: &[CoinRef<'_>],
+    rng: &mut impl RngCore,
+) -> Result<Option<Header>, LactError> {
+    let in_len = ins.len();
+    let out_len = outs.len();
+    let in_carries = carry_range(in_len);
+    let out_carries = carry_range(out_len);
+    let in_bits = carry_bits(in_len);
+    let out_bits = carry_bits(out_len);
+    let in_alpha = 1i64 << in_bits;
+    let out_alpha = 1i64 << out_bits;
+    let multi = in_len >= 2 || out_len >= 2;
+
+    let v_in: Vec<u64> = ins.iter().map(|c| c.value).collect();
+    let v_out: Vec<u64> = outs.iter().map(|c| c.value).collect();
+
+    // --- carry vectors and their masks --------------------------------
+    let mut c0 = [0i64; N];
+    let mut c1 = [0i64; N];
+    if in_len >= 2 {
+        set_carries(&mut c0, &v_in);
+    }
+    if out_len >= 2 {
+        set_carries(&mut c1, &v_out);
+    }
+
+    let mut d0 = vec![vec![[0i64; N]; L + 1]; in_carries];
+    let mut d1 = vec![vec![[0i64; N]; L + 1]; out_carries];
+    for (carries, bits, c, d) in [
+        (in_carries, in_bits, &c0, &mut d0),
+        (out_carries, out_bits, &c1, &mut d1),
+    ] {
+        for l in 0..carries {
+            for j in 0..L {
+                let mut seed = vec![0u8; (N / 8) * (bits as usize + 1)];
+                rng.fill_bytes(&mut seed);
+                d[l][j] = carry_mask(&mut seed, bits);
+            }
+            d[l][0] = [0i64; N];
+            d[l][L] = [0i64; N];
+        }
+    }
+
+    let mut c0_hat = [0i64; N];
+    let mut c1_hat = [0i64; N];
+    let mut d0_hat = [0i64; N];
+    let mut d1_hat = [0i64; N];
+    let mut c0_hat_p = [0i64; N];
+    let mut c1_hat_p = [0i64; N];
+    let mut d0_hat_p = [0i64; N];
+    let mut d1_hat_p = [0i64; N];
+
+    if in_len >= 2 {
+        c0_hat = carries_hat(&c0, &d0, in_carries);
+        let mut d0_ntt = d0.clone();
+        for l in 0..in_carries {
+            for j in 1..L {
+                ntt(&mut d0_ntt[l][j]);
+            }
+        }
+        d0_hat = d_hat(&d0_ntt, in_carries);
+        for j in 0..L {
+            c0_hat_p[j] = c0[j] - 2 * c0[j + 1];
+        }
+        d0_hat_p = d_hat_p(&d0, in_carries);
+    }
+    if out_len >= 2 {
+        c1_hat = carries_hat(&c1, &d1, out_carries);
+        let mut d1_ntt = d1.clone();
+        for l in 0..out_carries {
+            for j in 1..L {
+                ntt(&mut d1_ntt[l][j]);
+            }
+        }
+        d1_hat = d_hat(&d1_ntt, out_carries);
+        for j in 0..L {
+            c1_hat_p[j] = c1[j] - 2 * c1[j + 1];
+        }
+        d1_hat_p = d_hat_p(&d1, out_carries);
+    }
+
+    // --- commitments u and t1 -----------------------------------------
+    let mut u = vec![[0i64; N]; RANK];
+    let mut t1 = vec![[0i64; N]; RANK];
+    let mut s_u = [[0i64; N]; M];
+    let mut s_t1 = [[0i64; N]; M];
+    let mut s_t2 = [[0i64; N]; M];
+    let mut s_u_masks = vec![[0i64; N]; M - D];
+    let mut s_t1_masks = vec![[0i64; N]; M - D];
+    let mut s_t2_masks = vec![[0i64; N]; M - D];
+
+    if multi {
+        for j in 0..(M - D) {
+            let mut row = [0u8; MASK_ROW_BYTES];
+            rng.fill_bytes(&mut row);
+            s_u_masks[j] = crate::core::lact::coin::decode_mask(&row, 4);
+            s_u[D + j] = s_u_masks[j];
+
+            let mut row1 = [0u8; (N / 8) * 8];
+            rng.fill_bytes(&mut row1);
+            s_t1_masks[j] = crate::core::lact::coin::decode_mask(&row1, 7);
+            s_t1[D + j] = s_t1_masks[j];
+
+            let mut row2 = vec![0u8; (N / 8) * 33];
+            rng.fill_bytes(&mut row2);
+            s_t2_masks[j] = crate::core::lact::coin::decode_mask(&row2, 32);
+            s_t2[D + j] = s_t2_masks[j];
+        }
+        if in_len >= 2 {
+            let prev = s_u[0];
+            sub_poly(&mut s_u[0], &prev, &c0_hat_p);
+            let prev = s_t1[2];
+            add_poly(&mut s_t1[2], &prev, &c0_hat);
+            let prev = s_t2[0];
+            sub_poly(&mut s_t2[0], &prev, &d0_hat_p);
+            let prev = s_t2[2];
+            add_poly(&mut s_t2[2], &prev, &d0_hat);
+        }
+        if out_len >= 2 {
+            let prev = s_u[0];
+            add_poly(&mut s_u[0], &prev, &c1_hat_p);
+            let prev = s_t1[1];
+            add_poly(&mut s_t1[1], &prev, &c1_hat);
+            let prev = s_t2[0];
+            add_poly(&mut s_t2[0], &prev, &d1_hat_p);
+            let prev = s_t2[1];
+            add_poly(&mut s_t2[1], &prev, &d1_hat);
+        }
+
+        let mut s_u_ntt = s_u;
+        for p in s_u_ntt.iter_mut() {
+            ntt(p);
+        }
+        u = matmul_ntt(ctx, &s_u_ntt);
+        for p in u.iter_mut() {
+            invntt_tomont(p);
+            for c in p.iter_mut() {
+                *c = reduce64(*c);
+            }
+            for c in p.iter_mut() {
+                *c = highbits(*c, U_ERROR);
+            }
+        }
+
+        let mut s_t1_ntt = s_t1;
+        for p in s_t1_ntt.iter_mut() {
+            ntt(p);
+        }
+        t1 = matmul_ntt(ctx, &s_t1_ntt);
+        for p in t1.iter_mut() {
+            invntt_tomont(p);
+            for c in p.iter_mut() {
+                *c = reduce64(*c);
+            }
+            for c in p.iter_mut() {
+                *c = highbits(*c, T1_ERROR);
+            }
+        }
+        s_u = s_u_ntt;
+        s_t1 = s_t1_ntt;
+    }
+
+    // --- x1, t2, x2 ----------------------------------------------------
+    let mut x2 = [0u8; SEED_LEN];
+    let mut x2_plain = [0i64; N];
+    let mut x2_ntt = [0i64; N];
+    let mut x1 = [0i64; N];
+    let mut header_t2 = vec![[0i64; N]; RANK];
+    let mut z0 = vec![[0i64; N]; L * in_carries];
+    let mut z1 = vec![[0i64; N]; L * out_carries];
+    let mut r = vec![[0i64; N]; M - D];
+
+    if multi {
+        let u_bytes = pack_vec(&u, U_BOUND_BYTE)?;
+        let t1_bytes = pack_vec(&t1, T1_BOUND_BYTE)?;
+        x1 = poly_challenge(&shake_seed(&[u_bytes.clone(), t1_bytes.clone()].concat()));
+        ntt(&mut x1);
+
+        let mut s_t2_ntt = s_t2;
+        for p in s_t2_ntt.iter_mut() {
+            ntt(p);
+        }
+        let copy = s_t2_ntt[0];
+        pointwise_montgomery(&mut s_t2_ntt[0], &copy, &x1);
+        invntt_tomont(&mut s_t2_ntt[0]);
+        reduce_exact(&mut s_t2_ntt[0]);
+        ntt(&mut s_t2_ntt[0]);
+        header_t2 = matmul_ntt(ctx, &s_t2_ntt);
+        for p in header_t2.iter_mut() {
+            invntt_tomont(p);
+            for c in p.iter_mut() {
+                *c = reduce64(*c);
+            }
+            for c in p.iter_mut() {
+                *c = highbits(*c, T2_ERROR);
+            }
+        }
+        s_t2 = s_t2_ntt;
+
+        let t2_bytes = pack_vec(&header_t2, T2_BOUND_BYTE)?;
+        x2.copy_from_slice(&shake256(&[u_bytes, t1_bytes, t2_bytes].concat(), SEED_LEN));
+        x2_plain = poly_challenge(&x2);
+        x2_ntt = x2_plain;
+        ntt(&mut x2_ntt);
+
+        // z responses
+        for (carries, c, d, z, alpha) in [
+            (in_carries, &c0, &d0, &mut z0, in_alpha),
+            (out_carries, &c1, &d1, &mut z1, out_alpha),
+        ] {
+            if carries == 0 {
+                continue;
+            }
+            for i in 0..L {
+                for l in 0..carries {
+                    if c[i] == 0 {
+                        z[i * carries + l] = d[l][i];
+                    } else {
+                        let bit = (c[i] >> l) & 1;
+                        let mut tmp = [0i64; N];
+                        easy_mul_wrapped(&mut tmp, &x2_plain, i * carries + l, bit);
+                        let prev = z[i * carries + l];
+                        add_poly(&mut z[i * carries + l], &tmp, &d[l][i]);
+                        let _ = prev;
+                    }
+                    if !chknorm(&z[i * carries + l], alpha - 1) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        // R = x2 (x1 r + r1) + r2
+        let mut s_t1_norm = s_t1;
+        for p in s_t1_norm.iter_mut() {
+            invntt(p);
+            for c in p.iter_mut() {
+                *c = reduce64(*c);
+            }
+        }
+        let mut s_t2_norm = s_t2;
+        for p in s_t2_norm.iter_mut() {
+            invntt(p);
+            for c in p.iter_mut() {
+                *c = reduce64(*c);
+            }
+        }
+        let bound = TAU2 - BETA * BETA * TAU - BETA * TAU1;
+        for j in 0..(M - D) {
+            let mut rj = [0i64; N];
+            pointwise_montgomery(&mut rj, &s_u[D + j], &x1);
+            invntt_tomont(&mut rj);
+            let prev = rj;
+            add_poly(&mut rj, &prev, &s_t1_norm[D + j]);
+            ntt(&mut rj);
+            let copy = rj;
+            pointwise_montgomery(&mut rj, &copy, &x2_ntt);
+            invntt_tomont(&mut rj);
+            let prev = rj;
+            add_poly(&mut rj, &prev, &s_t2_norm[D + j]);
+            reduce_exact(&mut rj);
+            if !chknorm(&rj, bound) {
+                return Ok(None);
+            }
+            r[j] = rj;
+        }
+        s_t1 = s_t1_norm;
+        s_t2 = s_t2_norm;
+    }
+
+    // --- second pass: aggregate, hints ---------------------------------
+    let mut t2_hints = vec![[0i64; N]; RANK];
+    if multi {
+        let mut s = [[0i64; N]; M];
+        if in_len >= 2 {
+            let mut z0_ntt = vec![[0i64; N]; in_carries * L];
+            for l in 0..in_carries {
+                for j in 0..L {
+                    z0_ntt[l * L + j] = z0[j * in_carries + l];
+                    ntt(&mut z0_ntt[l * L + j]);
+                }
+            }
+            let mut t = [0i64; N];
+            z_hat_p(&mut t, &z0, in_carries);
+            let prev = s[0];
+            sub_poly(&mut s[0], &prev, &t);
+            z_hat(&mut s[2], &z0, &z0_ntt, &x2_plain, in_carries);
+        }
+        if out_len >= 2 {
+            let mut z1_ntt = vec![[0i64; N]; out_carries * L];
+            for l in 0..out_carries {
+                for j in 0..L {
+                    z1_ntt[l * L + j] = z1[j * out_carries + l];
+                    ntt(&mut z1_ntt[l * L + j]);
+                }
+            }
+            let mut t = [0i64; N];
+            z_hat_p(&mut t, &z1, out_carries);
+            let prev = s[0];
+            add_poly(&mut s[0], &prev, &t);
+            z_hat(&mut s[1], &z1, &z1_ntt, &x2_plain, out_carries);
+        }
+
+        ntt(&mut s[0]);
+        let copy = s[0];
+        pointwise_montgomery(&mut s[0], &copy, &x1);
+        invntt_tomont(&mut s[0]);
+
+        if !chknorm(&s[1], GAMMA1) || !chknorm(&s[2], GAMMA1) {
+            return Ok(None);
+        }
+        for (j, rj) in r.iter().enumerate() {
+            s[D + j] = *rj;
+        }
+        for p in s.iter_mut() {
+            ntt(p);
+        }
+        let mut t2 = matmul_ntt(ctx, &s);
+        let mut tmp = u.clone();
+        for p in tmp.iter_mut() {
+            roundup_poly(p, U_ERROR);
+            ntt(p);
+            let copy = *p;
+            pointwise_montgomery(p, &copy, &x1);
+            invntt_tomont(p);
+        }
+        let mut t1r = t1.clone();
+        for p in t1r.iter_mut() {
+            roundup_poly(p, T1_ERROR);
+        }
+        for i in 0..RANK {
+            let prev = tmp[i];
+            add_poly(&mut tmp[i], &prev, &t1r[i]);
+            for c in tmp[i].iter_mut() {
+                *c = reduce64(*c);
+            }
+            ntt(&mut tmp[i]);
+            let copy = tmp[i];
+            pointwise_montgomery(&mut tmp[i], &copy, &x2_ntt);
+            let prev = t2[i];
+            sub_poly(&mut t2[i], &prev, &tmp[i]);
+        }
+        for p in t2.iter_mut() {
+            invntt_tomont(p);
+            for c in p.iter_mut() {
+                *c = reduce64(*c);
+            }
+            for c in p.iter_mut() {
+                *c = highbits(*c, T2_ERROR);
+            }
+        }
+        t2_hints = match hints(&t2, &header_t2) {
+            Ok(h) => h,
+            Err(_) => return Ok(None),
+        };
+    }
+
+    // --- balance commitment and signature ------------------------------
+    let mut pk = vec![[0i64; N]; RANK];
+    let mut sigma = vec![[0i64; N]; M - D];
+    let mut s_y = [[0i64; N]; M];
+    for (i, coin) in ins.iter().enumerate() {
+        for row in 0..RANK {
+            let prev = pk[row];
+            sub_poly(&mut pk[row], &prev, &coin.u[row]);
+        }
+        let _ = i;
+        for j in 0..(M - D) {
+            let m = crate::core::lact::coin::decode_mask(&coin.mask[j], 4);
+            let prev = sigma[j];
+            sub_poly(&mut sigma[j], &prev, &m);
+        }
+    }
+    let mut r3 = vec![[0i64; N]; M - D];
+    for coin in outs.iter() {
+        for row in 0..RANK {
+            let prev = pk[row];
+            add_poly(&mut pk[row], &prev, &coin.u[row]);
+        }
+        for j in 0..(M - D) {
+            let m = crate::core::lact::coin::decode_mask(&coin.mask[j], 4);
+            let prev = sigma[j];
+            add_poly(&mut sigma[j], &prev, &m);
+            let mut seed = vec![0u8; (N / 8) * 17];
+            rng.fill_bytes(&mut seed);
+            r3[j] = crate::core::lact::coin::decode_mask(&seed, 16);
+            let prev = s_y[D + j];
+            add_poly(&mut s_y[D + j], &prev, &r3[j]);
+        }
+    }
+    if multi {
+        for row in 0..RANK {
+            let prev = pk[row];
+            add_poly(&mut pk[row], &prev, &u[row]);
+        }
+        for j in 0..(M - D) {
+            let mut m = s_u_masks[j];
+            invntt(&mut m);
+            reduce_exact(&mut m);
+            let prev = sigma[j];
+            add_poly(&mut sigma[j], &prev, &m);
+        }
+    }
+
+    for p in pk.iter_mut() {
+        roundup_poly(p, U_ERROR);
+        for c in p.iter_mut() {
+            *c = reduce64(*c);
+        }
+        for c in p.iter_mut() {
+            *c = highbits(*c, U_ERROR);
+        }
+    }
+
+    let mut s_y_ntt = s_y;
+    for p in s_y_ntt.iter_mut() {
+        ntt(p);
+    }
+    let mut y = matmul_ntt(ctx, &s_y_ntt);
+    for p in y.iter_mut() {
+        invntt_tomont(p);
+        for c in p.iter_mut() {
+            *c = reduce64(*c);
+        }
+        for c in p.iter_mut() {
+            *c = highbits(*c, Y_ERROR);
+        }
+    }
+
+    let pk_bytes = pack_vec(&pk, PK_BOUND_BYTE)?;
+    let y_bytes = pack_vec(&y, Y_BOUND_BYTE)?;
+    let mut x0 = [0u8; SEED_LEN];
+    x0.copy_from_slice(&shake256(&[pk_bytes, y_bytes].concat(), SEED_LEN));
+    let mut x0_ntt = poly_challenge(&x0);
+    ntt(&mut x0_ntt);
+
+    let sig_bound = (in_len + out_len) as i64 * (TAU3 - BETA);
+    for j in 0..(M - D) {
+        ntt(&mut sigma[j]);
+        let copy = sigma[j];
+        pointwise_montgomery(&mut sigma[j], &copy, &x0_ntt);
+        invntt_tomont(&mut sigma[j]);
+        // `s_y` was transformed before the commitment, so the reference adds
+        // `invntt(ntt(r3))`, not `r3`; the two differ by the transform's scale.
+        let mut r3n = s_y_ntt[D + j];
+        invntt(&mut r3n);
+        let prev = sigma[j];
+        add_poly(&mut sigma[j], &prev, &r3n);
+        reduce_exact(&mut sigma[j]);
+        if !chknorm(&sigma[j], sig_bound) {
+            return Ok(None);
+        }
+    }
+
+    let mut s = [[0i64; N]; M];
+    for j in 0..(M - D) {
+        s[D + j] = sigma[j];
+        ntt(&mut s[D + j]);
+    }
+    let mut y2 = matmul_ntt(ctx, &s);
+    for p in y2.iter_mut() {
+        invntt_tomont(p);
+        for c in p.iter_mut() {
+            *c = reduce64(*c);
+        }
+    }
+    let mut pkr = pk.clone();
+    for p in pkr.iter_mut() {
+        roundup_poly(p, U_ERROR);
+        ntt(p);
+        let copy = *p;
+        pointwise_montgomery(p, &copy, &x0_ntt);
+        invntt_tomont(p);
+    }
+    for i in 0..RANK {
+        let prev = y2[i];
+        sub_poly(&mut y2[i], &prev, &pkr[i]);
+        for c in y2[i].iter_mut() {
+            *c = reduce64(*c);
+        }
+        for c in y2[i].iter_mut() {
+            *c = highbits(*c, Y_ERROR);
+        }
+    }
+    let y_hints = match hints(&y2, &y) {
+        Ok(h) => h,
+        Err(_) => return Ok(None),
+    };
+
+    Ok(Some(Header {
+        x0,
+        x2,
+        pk,
+        sigma,
+        u,
+        t1,
+        z0,
+        z1,
+        r,
+        y_hints,
+        t2_hints,
+        v_in: 0,
+        v_out: 0,
+        in_len,
+        out_len,
+    }))
 }
