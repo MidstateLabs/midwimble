@@ -199,7 +199,7 @@ pub fn coin_widths() -> (usize, usize, usize, usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::lact::params::{ORACLE_PACK_30, PACKED_COIN_BYTES, RANK};
+    use crate::core::lact::params::{ORACLE_PACK_30, ORACLE_PACK_33, PACKED_COIN_BYTES, RANK};
 
     /// The polynomial the reference vectors were produced from.
     ///
@@ -275,6 +275,29 @@ mod tests {
         let mut buf = vec![0u8; 64];
         assert_eq!(pack_poly(&mut buf, &a, 0), Err(LactError::Length));
         assert_eq!(pack_poly(&mut buf, &a, 10), Err(LactError::Length));
+    }
+
+    /// Width 33 reproduces the reference's bytes for full-range coefficients.
+    ///
+    /// # Postconditions
+    /// - Byte-for-byte equality, and the values round-trip.
+    #[test]
+    fn matches_reference_width_33() {
+        let mut a = [0i64; N];
+        for i in 0..N {
+            a[i] = if i % 2 == 1 {
+                -(((i as i64 * 2_654_435_761) % (1 << 31)) as i64)
+            } else {
+                ((i as i64 * 40_503) % (1 << 32)) as i64
+            };
+        }
+        let mut buf = vec![0u8; packed_len(R_BOUND_BYTE)];
+        pack_poly(&mut buf, &a, R_BOUND_BYTE).expect("pack 33");
+        assert_eq!(buf, ORACLE_PACK_33.to_vec(), "width 33 parity");
+
+        let mut b = [0i64; N];
+        unpack_poly(&mut b, &buf, R_BOUND_BYTE).expect("unpack 33");
+        assert_eq!(a, b);
     }
 
     /// A coefficient too large for the block is refused, not truncated.

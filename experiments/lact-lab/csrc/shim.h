@@ -63,6 +63,28 @@ size_t shim_header_packed_size(unsigned int in_len, unsigned int out_len);
 int shim_coin_pack(const void *coin, uint8_t *out, size_t cap);
 int shim_header_pack(const void *header, uint8_t *out, size_t cap);
 
+/* Reverse of `shim_coin_pack`: fills a caller-owned coin blob from canonical
+ * bytes. Exists so a recorded oracle coin can be verified by the reference
+ * instead of only produced by it. Returns 0 on success, -2 on a null pointer,
+ * -3 on a wrong length. */
+int shim_coin_unpack(void *coin, const uint8_t *in, size_t len);
+
+/* Copies the decoded fields of a coin into a flat i64 buffer, for differential
+ * comparison with the pure-Rust decoder. Layout: x2 bytes are not included;
+ * the buffer receives u (6*256), t1 (6*256), t2_hints (6*256), z (64*256),
+ * R (1*256), in that order. Returns the number of i64 written, or -3 if `cap`
+ * is too small. */
+int shim_coin_fields(const void *coin, int64_t *out, size_t cap);
+
+/* Verifier trace, defined in csrc/trace.c. Writes 4096 i64 in the order
+ * x1, x2(plain), s0, s1, t2(highbits), t2(after makeup); returns the C
+ * verifier's verdict. */
+int shim_coin_verify_trace(void *ctx, void *coin, int64_t *out, size_t cap,
+                           uint8_t *x1_out, uint8_t *x2_out);
+
+/* Copies H[i][j] (256 coefficients) into `out`. */
+int shim_ctx_h(const void *ctx, int i, int j, int64_t *out);
+
 #ifdef __cplusplus
 }
 #endif

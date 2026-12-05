@@ -191,6 +191,21 @@ impl LactContext {
     fn as_ptr(&self) -> *mut c_void {
         self.blob.as_ptr() as *mut c_void
     }
+
+    /// Returns matrix entry `H[i][j]` as a polynomial.
+    ///
+    /// Exists for differential testing of the matrix expansion.
+    ///
+    /// # Postconditions
+    /// - The returned array holds the 256 coefficients the reference stores.
+    pub fn h(&self, i: usize, j: usize) -> [i64; 256] {
+        let mut out = [0i64; 256];
+        // SAFETY: the blob is live and `out` has 256 i64 slots, the size the
+        // shim documents.
+        let rc = unsafe { ffi::ctx_h(self.as_ptr(), i, j, out.as_mut_ptr()) };
+        assert_eq!(rc, 0, "matrix index out of range");
+        out
+    }
 }
 
 impl Drop for LactContext {
@@ -696,4 +711,77 @@ pub fn coin_size() -> usize {
 /// - Returns the C `sizeof(header_t)`, which excludes the heap carry rows.
 pub fn header_size() -> usize {
     ffi::header_size()
+}
+
+impl Coin {
+    /// Decodes a coin from its canonical packed form.
+    ///
+    /// Exists so a recorded oracle record can be checked by the reference
+    /// verifier; without it the demonstrator could only *produce* coins and
+    /// never re-read one, which makes a stored vector unverifiable.
+    ///
+    /// # Preconditions
+    /// - `bytes.len()` is exactly [`packed_coin_size`].
+    ///
+    /// # Postconditions
+    /// - On `Ok`, `verify` on the result reflects the packed record.
+    /// - On `Err`, nothing is retained.
+    pub fn from_packed(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != packed_coin_size() {
+            return Err(Error::new(ErrorKind::Length, "packed coin length"));
+        }
+        let mut blob = Blob::new(ffi::coin_size());
+        // SAFETY: the blob is `coin_size()` bytes and aligned; `bytes` is
+        // length-checked above, so the C side reads exactly that many bytes.
+        let rc = unsafe { ffi::coin_unpack(blob.as_mut_ptr(), bytes.as_ptr(), bytes.len()) };
+        if rc < 0 {
+            return Err(Error::new(ErrorKind::Rejected, "coin unpack"));
+        }
+        Ok(Coin { blob })
+    }
+
+    /// Returns the decoded polynomial fields, in reference order.
+    ///
+    /// Order is `u` (6x256), `t1`, `t2_hints`, `z` (64x256), `R` (1x256).
+    /// Exists purely for differential testing against the pure-Rust decoder.
+    ///
+    /// # Postconditions
+    /// - The returned vector has exactly `88 * 256` entries.
+    pub fn fields(&self) -> Vec<i64> {
+        let n = (6 + 6 + 6 + 64 + 1) * 256;
+        let mut out = vec![0i64; n];
+        // SAFETY: `out` has exactly the capacity the shim documents.
+        let rc = unsafe { ffi::coin_fields(self.as_ptr(), out.as_mut_ptr(), out.len()) };
+        assert_eq!(rc as usize, n, "coin field count mismatch");
+        out
+    }
+}
+
+impl Coin {
+    /// Runs the reference verifier and returns its per-stage intermediates.
+    ///
+    /// Order: `x1`, `x2` (plain), `s0`, `s1`, `t2` (high bits), `t2` (after the
+    /// hint makeup). Exists so a divergence can be pinned to one stage instead
+    /// of inferred from a final accept/reject.
+    ///
+    /// # Postconditions
+    /// - Returns `(verdict, 4096 i64, x1_bytes, x2_bytes)`.
+    pub fn verify_trace(&self, ctx: &LactContext) -> (bool, Vec<i64>, [u8; 48], [u8; 48]) {
+        let mut out = vec![0i64; 32 * 256];
+        let mut x1 = [0u8; 48];
+        let mut x2 = [0u8; 48];
+        // SAFETY: the coin blob is live, `out` has the documented capacity and
+        // the two challenge buffers are 48 bytes.
+        let rc = unsafe {
+            ffi::coin_verify_trace(
+                ctx.as_ptr(),
+                self.blob.as_ptr() as *mut c_void,
+                out.as_mut_ptr(),
+                out.len(),
+                x1.as_mut_ptr(),
+                x2.as_mut_ptr(),
+            )
+        };
+        (rc == 1, out, x1, x2)
+    }
 }

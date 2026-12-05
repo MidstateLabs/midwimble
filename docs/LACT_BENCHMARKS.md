@@ -64,6 +64,41 @@ inputs in full — spent coins are referenced, not re-proved — so 185,136 B is
 cost of the reference construction's self-contained form, not a claim about a
 future Midwimble wire format.
 
+## Pure-Rust `core::lact` (no C, no FFI, no `unsafe`)
+
+Measured with `cargo test --lib core::lact --release -- --nocapture`, which
+prints the medians from `coin::tests::timing_report`. Same host as above.
+
+| Operation | Median | Reps | Notes |
+| --- | --- | --- | --- |
+| `Coin::create(v = 1)` | **2.95 ms** | 10 | popcount 1 — the arithmetic, not the rejection loop |
+| `Coin::create(v = 1,000,000)` | **43.8 ms** | 5 | popcount 7; see the cost law below |
+| `Coin::verify` | **1.63 ms** | 10 | norms, challenge recomputation, `t2` reconstruction |
+
+Creation cost is a function of the **number of set bits in the value**, not its
+magnitude: the reference clamps a value-mask coefficient below `ALPHA - 1` only
+when the committed bit is zero, so each set bit adds one polynomial whose
+response can reach `ALPHA` and be rejected. Acceptance is roughly
+`0.65^popcount(value)`, measured against the reference itself:
+
+| popcount | reference `lactx_coin_create` | pure-Rust `Coin::create` |
+| ---: | ---: | ---: |
+| 1 | 15.0 ms | 2.95 ms |
+| 8 | 89.8 ms | — |
+| 12 | 475.8 ms | — |
+| 16 | 1,339 ms | — |
+| 32 (`u32::MAX`) | does not terminate (> 90 s observed) | `LactError::RejectionExhausted` |
+
+The Rust engine is faster per attempt than the C reference on this host (2.95 ms
+against 15.0 ms for the same popcount) because the masks come from a
+caller-supplied generator instead of OpenSSL's `RAND_bytes`, and the rejection
+loop is the same algorithm. That is not a claim of cryptographic superiority.
+
+**Finding F-LACT-2.** `u32::MAX` and other dense amounts cannot be proven by this
+parameter set. The bounded cap converts the reference's non-termination into an
+error, which is required for consensus code but means any future value range must
+be validated against popcount, not against the carry width alone.
+
 ## What the numbers mean for Midwimble
 
 - **Verification is cheap, proving is not.** 1.5 ms per coin and 2.9 ms per

@@ -308,11 +308,18 @@ pub fn hints(a: &[Poly], b: &[Poly]) -> Result<Vec<Poly>, LactError> {
 
 /// Applies a hint vector to `a`, the reference's `poly_n_makeup`.
 ///
+/// Exists because the reconstructed `t2` and the stored hints differ by exactly
+/// the hint value, and the reference **subtracts** it: `a -= hint`, not `a +=
+/// hint`. Getting the sign wrong leaves every coefficient off by one where a
+/// hint is set, which changes the challenge and rejects a valid coin.
+///
 /// # Postconditions
-/// - `a[i] += hint[i]` for every coefficient; a no-op for zero hints.
+/// - `a[i] -= hint[i]` for every non-zero hint; zero hints are a no-op.
 pub fn makeup(a: &mut Poly, hint: &Poly) {
     for i in 0..N {
-        a[i] += hint[i];
+        if hint[i] != 0 {
+            a[i] -= hint[i];
+        }
     }
 }
 
@@ -473,7 +480,7 @@ mod tests {
     fn highbits_matches_the_formula() {
         let p = 14u32;
         for a in [0i64, 1 << p, (1 << (p + 3)) + 7, -(1 << p)] {
-            let expected = ((a & (((1i64 << (K1 - p)) - 1) << (p - 1))) >> p);
+            let expected = (a & (((1i64 << (K1 - p)) - 1) << (p - 1))) >> p;
             assert_eq!(highbits(a, p), expected, "a={a}");
         }
     }
@@ -499,7 +506,11 @@ mod tests {
         assert!(!chknorm(&a, 100));
     }
 
-    /// Hints cancel a one-unit difference and makeup restores the vector.
+    /// Hints cancel a one-unit difference and makeup recovers the target.
+    ///
+    /// `hints(a, b)` returns `a - b`; `makeup(x, h)` subtracts `h`, so applying
+    /// it to `a` yields `b` — the sign convention of the reference's
+    /// `poly_n_makeup`, which subtracts rather than adds.
     #[test]
     fn hints_and_makeup_round_trip() {
         let a = [5i64; N];
@@ -507,9 +518,9 @@ mod tests {
         b[3] = 6;
         b[4] = 4;
         let h = hints(&[a], &[b]).expect("hints");
-        let mut restored = b;
-        makeup(&mut restored, &h[0]);
-        assert_eq!(restored, a);
+        let mut x = a;
+        makeup(&mut x, &h[0]);
+        assert_eq!(x, b);
     }
 
     /// A difference larger than one is refused rather than hinted.

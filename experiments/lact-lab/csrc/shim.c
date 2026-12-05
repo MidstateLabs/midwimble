@@ -247,3 +247,76 @@ int shim_header_pack(const void *header, uint8_t *out, size_t cap) {
     at += HINTBYTES;
     return (int)at;
 }
+
+/* ---------------------------------------------------------------- unpacking */
+
+int shim_coin_unpack(void *coin, const uint8_t *in, size_t len) {
+    if (coin == NULL || in == NULL) {
+        return -2;
+    }
+    if (len != shim_coin_packed_size()) {
+        return -3;
+    }
+    coin_t *c = (coin_t *)coin;
+    memset(c, 0, sizeof *c);
+    size_t at = 0;
+    memcpy(c->x2, in + at, SEED_BYTES);
+    at += SEED_BYTES;
+    unpack_poly_ring_custom((poly_n *)&c->u, in + at, K1 - u_ERROR);
+    at += u_HIGHBITS;
+    unpack_poly_ring_custom((poly_n *)&c->t1, in + at, K1 - t1_ERROR);
+    at += t1_HIGHBITS;
+    unpack_poly_ring_custom((poly_n *)&c->t2_hints, in + at, HINTBITS);
+    at += HINTBYTES;
+    unpack_poly_z((poly *)c->z, in + at);
+    at += z_BYTES;
+    unpack_poly_m_R((poly *)c->R, in + at);
+    at += R_BYTES;
+    /* `s` marks a minted coin; a packed confidential record never carries it. */
+    c->s = 0;
+    return (int)at;
+}
+
+int shim_coin_fields(const void *coin, int64_t *out, size_t cap) {
+    if (coin == NULL || out == NULL) {
+        return -2;
+    }
+    size_t need = (size_t)(LACTX_n * LACTX_N * 3 + LACTX_L * LACTX_N + (LACTX_m - D) * LACTX_N);
+    if (cap < need) {
+        return -3;
+    }
+    const coin_t *c = (const coin_t *)coin;
+    size_t at = 0;
+    for (int i = 0; i < LACTX_n; i++) {
+        for (int k = 0; k < LACTX_N; k++) out[at++] = c->u.vec[i].coef[k];
+    }
+    for (int i = 0; i < LACTX_n; i++) {
+        for (int k = 0; k < LACTX_N; k++) out[at++] = c->t1.vec[i].coef[k];
+    }
+    for (int i = 0; i < LACTX_n; i++) {
+        for (int k = 0; k < LACTX_N; k++) out[at++] = c->t2_hints.vec[i].coef[k];
+    }
+    for (int i = 0; i < LACTX_L; i++) {
+        for (int k = 0; k < LACTX_N; k++) out[at++] = c->z[i].coef[k];
+    }
+    for (int i = 0; i < LACTX_m - D; i++) {
+        for (int k = 0; k < LACTX_N; k++) out[at++] = c->R[i].coef[k];
+    }
+    return (int)at;
+}
+
+/* ------------------------------------------------------------ matrix access */
+
+int shim_ctx_h(const void *ctx, int i, int j, int64_t *out) {
+    if (ctx == NULL || out == NULL) {
+        return -2;
+    }
+    if (i < 0 || i >= LACTX_n || j < 0 || j >= LACTX_m) {
+        return -3;
+    }
+    const context_t *c = (const context_t *)ctx;
+    for (int k = 0; k < LACTX_N; k++) {
+        out[k] = c->H[i].vec[j].coef[k];
+    }
+    return 0;
+}

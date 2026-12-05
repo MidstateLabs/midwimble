@@ -53,6 +53,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=csrc/shim.c");
     println!("cargo:rerun-if-changed=csrc/shim.h");
+    println!("cargo:rerun-if-changed=csrc/trace.c");
     println!("cargo:rerun-if-changed=vendor/LACTv2/src");
     println!("cargo:rerun-if-changed=vendor/LACTv2/include");
 
@@ -67,6 +68,7 @@ fn main() {
 
     let mut sources: Vec<PathBuf> = VENDOR_SOURCES.iter().map(|s| vendor.join(s)).collect();
     sources.push(PathBuf::from("csrc/shim.c"));
+    sources.push(PathBuf::from("csrc/trace.c"));
 
     for src in &sources {
         let stem = src

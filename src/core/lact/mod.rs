@@ -15,13 +15,28 @@
 //!   element-for-element against vectors produced by the reference.
 //! * [`pack`] — the reference's bit-sliced wire format, with strict length and
 //!   range checks before any allocation.
+//! * [`coin`] — the matrix `H`, public-value minting, confidential coin
+//!   creation (`Coin::create`), the range-proof verifier, and canonical
+//!   encode/decode. Acceptance is cross-checked in **both** directions: this
+//!   engine verifies a coin the reference produced, and the reference verifies
+//!   coins this engine produced, including that each side's mask bytes open the
+//!   other side's commitment.
 //!
-//! **Not implemented yet:** `Coin` (commitment, range proof, mint) and `Header`
-//! (carry proofs, balance signature, activity proof, native fee). They are the
-//! cryptographic core and are deliberately absent rather than stubbed: a
-//! half-written proof system that compiles is worse than none, because it invites
-//! wiring. Nothing in this module may be connected to consensus until those
-//! exist and are cross-checked against the oracle.
+//! **Not implemented yet:** `Header` (carry proofs, balance signature, activity
+//! proof, native fee). It is the remaining cryptographic core and is
+//! deliberately absent rather than stubbed: a half-written proof system that
+//! compiles is worse than none, because it invites wiring. Nothing in this
+//! module may be connected to consensus until that exists and is cross-checked
+//! against the oracle.
+//!
+//! # Known limitation
+//!
+//! `Coin::create` cost is exponential in the **popcount** of the value, not in
+//! its size (finding F-LACT-2, documented in
+//! `docs/LACT_BENCHMARKS.md`): each set bit adds a polynomial whose response can
+//! be rejected. `u32::MAX` cannot be proven at all, and the engine returns
+//! [`LactError::RejectionExhausted`] rather than spinning. Any value range wired
+//! in later must be validated against that cost.
 //!
 //! # Preconditions
 //! - No consensus code calls into this module. It is inert until Pass 2.
@@ -47,6 +62,25 @@ pub use ntt::Poly;
 /// # Postconditions
 /// - 48 bytes, matching `LAB_SEED` in the demonstrator.
 pub const LAB_SEED: [u8; 48] = *b"MIDWIMBLE-LACT-LAB-SEED-000000000000000000000000";
+
+/// Minimal cryptographically-secure generator interface.
+///
+/// Exists because `core::lact` must stay dependency-free, so it cannot name
+/// `rand::RngCore`; the prove path still needs unpredictable mask bytes. Any
+/// caller type — `rand::rngs::OsRng`, a HSM handle, a test PRNG — implements
+/// this one method and passes `&mut self`.
+///
+/// # Security
+/// - Implementations must be cryptographically secure in production. A
+///   predictable mask reveals the committed value even though the proof still
+///   verifies.
+pub trait RngCore {
+    /// Fills `dst` completely with random bytes.
+    ///
+    /// # Postconditions
+    /// - Every byte of `dst` is written.
+    fn fill_bytes(&mut self, dst: &mut [u8]);
+}
 
 /// Failure modes of the LACT+ engine.
 ///

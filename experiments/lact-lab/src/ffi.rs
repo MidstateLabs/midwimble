@@ -57,6 +57,17 @@ extern "C" {
     fn shim_header_packed_size(in_len: c_uint, out_len: c_uint) -> usize;
     fn shim_coin_pack(coin: *const c_void, out: *mut u8, cap: usize) -> c_int;
     fn shim_header_pack(header: *const c_void, out: *mut u8, cap: usize) -> c_int;
+    fn shim_coin_unpack(coin: *mut c_void, input: *const u8, len: usize) -> c_int;
+    fn shim_coin_fields(coin: *const c_void, out: *mut i64, cap: usize) -> c_int;
+    fn shim_coin_verify_trace(
+        ctx: *mut c_void,
+        coin: *mut c_void,
+        out: *mut i64,
+        cap: usize,
+        x1_out: *mut u8,
+        x2_out: *mut u8,
+    ) -> c_int;
+    fn shim_ctx_h(ctx: *const c_void, i: c_int, j: c_int, out: *mut i64) -> c_int;
 }
 
 /// Byte size of one opaque context blob.
@@ -335,4 +346,57 @@ pub unsafe fn coin_pack(coin: *const c_void, out: *mut u8, cap: usize) -> c_int 
 /// - Returns the number of bytes written, or a negative value on a short buffer.
 pub unsafe fn header_pack(header: *const c_void, out: *mut u8, cap: usize) -> c_int {
     shim_header_pack(header, out, cap)
+}
+
+/// Fills a coin blob from canonical packed bytes.
+///
+/// # Preconditions
+/// - `coin` is writable for [`coin_size`] bytes and `input` holds exactly
+///   [`coin_packed_size`] bytes.
+///
+/// # Postconditions
+/// - Returns 0 on success, or a negative value if the length or a pointer is
+///   wrong; on failure the blob may be partially written and must not be used.
+pub unsafe fn coin_unpack(coin: *mut c_void, input: *const u8, len: usize) -> c_int {
+    shim_coin_unpack(coin, input, len)
+}
+
+/// Copies a coin's decoded polynomial fields into `out`.
+///
+/// # Preconditions
+/// - `out` is writable for `cap` i64 values; the reference layout needs
+///   `(6 + 6 + 6 + 64 + 1) * 256` of them.
+///
+/// # Postconditions
+/// - Returns the number of values written, or a negative value on a short
+///   buffer or null pointer.
+pub unsafe fn coin_fields(coin: *const c_void, out: *mut i64, cap: usize) -> c_int {
+    shim_coin_fields(coin, out, cap)
+}
+
+/// Runs the reference verifier and records every intermediate it computes.
+///
+/// # Preconditions
+/// - `out` is writable for 4096 i64 values; `x1_out`/`x2_out` are writable for
+///   48 bytes each or null.
+///
+/// # Postconditions
+/// - Returns the C verdict (1 valid, 0 invalid) and fills the trace buffers.
+pub unsafe fn coin_verify_trace(
+    ctx: *mut c_void,
+    coin: *mut c_void,
+    out: *mut i64,
+    cap: usize,
+    x1_out: *mut u8,
+    x2_out: *mut u8,
+) -> c_int {
+    shim_coin_verify_trace(ctx, coin, out, cap, x1_out, x2_out)
+}
+
+/// Copies matrix entry `H[i][j]` into a 256-element buffer.
+///
+/// # Postconditions
+/// - Returns 0 on success, negative for a null pointer or out-of-range index.
+pub unsafe fn ctx_h(ctx: *const c_void, i: usize, j: usize, out: *mut i64) -> c_int {
+    shim_ctx_h(ctx, i as c_int, j as c_int, out)
 }
