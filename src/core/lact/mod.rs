@@ -30,8 +30,8 @@
 //!   2-in/2-out and minted, and this engine accepts what the reference creates.
 //!
 //! * [`tx`] — the transaction envelope: which commitments a header is over, the
-//!   public fee, and the ciphertext/signature slots the quantum-spend pass fills
-//!   in. It is where finding **F-LACT-4** is closed: a minted header commits to
+//!   public fee, and the ML-KEM ciphertext and ML-DSA signature slots every
+//!   payment carries. It is where finding **F-LACT-4** is closed: a minted header commits to
 //!   the carry *excess* of its two plaintext amounts rather than the amounts, so
 //!   [`tx::LactTx::verify`] derives both public commitments from the amounts and
 //!   folds them into `pk`, which the header signs. Strictly stronger than the
@@ -46,11 +46,21 @@
 //!   spend key, which costs output linkability for a reused address and buys
 //!   recipient-only spending.
 //!
+//! * [`ledger`] — what the envelope cannot check: [`ledger::LactUtxoSet`] keeps
+//!   the commitments and spend keys of unspent outputs, refuses a repeat spend,
+//!   a duplicated input, a substituted commitment or a substituted key, and only
+//!   then runs the envelope's own verifier. Every check precedes the first
+//!   mutation, so a rejection cannot half-apply.
+//!
+//! * [`wallet`] — the client side: [`wallet::LactWallet`] holds one 32-byte seed,
+//!   derives indexed subaddresses from it, scans outputs by trying their
+//!   payloads against the watched scan keys, and builds, seals and signs
+//!   transfers.
+//!
 //! **Not implemented yet:** the activity proof (the reference's `delta` is
-//! create-only and never verified), block-body wiring, and wallet-side scanning.
-//! [`tx`] coexists with the legacy path as a parallel, versioned envelope;
-//! nothing in this module may be connected to consensus before the integration
-//! pass says so.
+//! create-only and never verified) and block-body wiring. [`tx`] coexists with
+//! the legacy path as a parallel, versioned envelope; nothing in this module may
+//! be connected to consensus before the integration pass says so.
 //!
 //! # Finding F-LACT-2 (resolved)
 //!
@@ -71,12 +81,14 @@
 
 pub mod coin;
 pub mod header;
+pub mod ledger;
 pub mod ntt;
 pub mod pack;
 pub mod params;
 pub mod shake;
 pub mod stealth;
 pub mod tx;
+pub mod wallet;
 
 pub use coin::{Coin, LactContext};
 pub use header::Header;

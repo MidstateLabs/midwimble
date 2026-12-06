@@ -49,6 +49,7 @@ const X2_LEN: usize = SEED_LEN;
 ///
 /// Exists so every commitment in a run uses the same 6x4 matrix, derived from
 /// one 48-byte seed exactly as `lactx_init` derives it.
+#[derive(Clone)]
 pub struct LactContext {
     /// Derived domain seed (`shake256` of the caller's seed).
     pub seed: [u8; SEED_LEN],

@@ -66,13 +66,21 @@ must never happen is promoting the balance signature to the sole authority — t
 phase-one patch's `LatticeOnly` policy is only sound while it is paired with a
 receiver-held key, which is exactly what `pq_tag` provides.
 
-**Interim authority.** Until reusable post-quantum stealth addresses exist,
-authority keys are **receiver-generated and reuse-limited**: the receiver hands
-out an address (a `PqAddress`, §3), the payer builds the output to it, and the
-key is reused only as often as the address is. That keeps non-interactive payment
-and receiver-only authority at the cost of address bookkeeping — the same trade
-recorded in `docs/UNLINKABILITY.md`, including its two risks (a *published* pool
-re-links the receiver; concurrent payers can collide on one key).
+**Interim authority.** Until rerandomisable post-quantum stealth addresses
+exist, authority keys are **receiver-generated and reuse-limited**: the receiver
+hands out an address (a `PqAddress`, §3), the payer builds the output to it, and
+the key is reused only as often as the address is. That keeps non-interactive
+payment and receiver-only authority at the cost of address bookkeeping — the
+same trade recorded in `docs/UNLINKABILITY.md`, including its two risks (a
+*published* pool re-links the receiver; concurrent payers can collide on one
+key).
+
+The bookkeeping is now mechanical rather than the receiver's memory:
+`MasterSeed::derive_subaddress(index)` derives a fresh `(scan key, spend key,
+address)` per index from the one 32-byte seed, so a wallet hands a different
+address to each payer and a restore reproduces every address it ever handed out.
+Nothing but the seed is stored (§9), which is what makes the hygiene the design
+depends on actually affordable.
 
 **Status after the transaction pass.** This section's requirement 2 is now
 implemented rather than specified: `LactTx` requires an ML-DSA-65 signature on
@@ -132,10 +140,11 @@ exists here.
 
 `version ‖ ek ‖ pk`. bech32m cannot encode it at all: BIP-173's limit is 1,023
 characters and this payload needs 5,031. The canonical form is binary, with a
-`mwpq<hex>` text form at 6,278 characters for copy-paste. The wallet pass has to
-choose: out-of-band delivery, an on-chain pointer, or a 32-byte registry
-commitment. This is the largest usability cost in the whole design and it is a
-direct consequence of FIPS 204's key size.
+`mwpq1<hex>` text form at 6,287 characters carrying a 4-byte `SHAKE256` checksum,
+so a mistyped address is an error rather than a different key. The wallet still
+has to choose a delivery channel — out-of-band, an on-chain pointer, or a 32-byte
+registry commitment. This is the largest usability cost in the whole design and
+it is a direct consequence of FIPS 204's key size.
 
 ## 4. Recovery, pruning and proofs kept intact
 
@@ -233,15 +242,40 @@ opening and the ML-DSA-65 one-time spend key; and once, the header.
   already, so a PQ output id fits beside a Pedersen commitment. What differs is
   the record size (31,568 bytes of coin against ~100 bytes of legacy output),
   which is a storage and weight decision, not a format collision.
-- **What the envelope deliberately does not check.** That an input is unspent,
-  that the `u` an input carries is the one the chain holds, and that a spend
-  authorisation is valid. LACT+ has no spent set, consensus should use its own
-  UTXO copy rather than the transaction's, and the ML-DSA slots are carried and
-  length-checked but return `Unsupported` until the quantum-spend pass verifies
-  them. A verifier that quietly accepted those slots would be worse than one
-  that refuses them.
-- **Weight is the open question.** A 1-in/2-out PQ transaction is 107,340 bytes
-  against roughly 4.6 KB of weight for a legacy payment, so `MAX_TX_WEIGHT`
-  cannot simply be reused: the credential has to be priced for its bytes, or a
-  block turns into a bandwidth problem. That belongs to the wallet and fee pass,
-  and the numbers are in `docs/LACT_BENCHMARKS.md`.
+- **What the envelope deliberately does not check, and who does.** The envelope
+  verifies the balance, every range proof and every ML-DSA signature, but it
+  cannot know that an input is unspent, that the `u` it carries is the one the
+  chain holds, or that the key it names is the key the output was paid to.
+  `core::lact::ledger` answers all three from the UTXO set (§9); an envelope that
+  guessed at them would be worse than one that is explicit about its boundary.
+- **Weight is the open question.** A 1-in/2-out PQ transaction with its
+  credentials populated is 115,837 bytes against roughly 4.6 KB of weight for a
+  legacy payment, so `MAX_TX_WEIGHT` cannot simply be reused: the credential has
+  to be priced for its bytes, or a block turns into a bandwidth problem. That
+  belongs to the fee and block pass, and the numbers are in
+  `docs/LACT_BENCHMARKS.md`.
+
+## 9. Wallet and ledger pass
+
+Two modules sit on top of the envelope, and the split between them is the split
+between "can I spend this" and "may the chain accept it".
+
+- **`core::lact::ledger`** holds `LactUtxoSet`, keyed by a 32-byte outpoint
+  derived as `SHAKE256(domain ‖ txid ‖ index)`. A record is the commitment rows,
+  the spend key and optional metadata — not the 31,568-byte coin, because the
+  range proof was checked at creation and is never needed again to spend.
+  `validate_and_apply` checks duplicate inputs, existence, commitment binding and
+  key binding, then runs the full envelope verifier, and only then mutates:
+  every check precedes the first write, so a rejection cannot half-apply. The key
+  binding is the check that closes the Pass 2B caveat — without it an attacker
+  substitutes their own key, signs over the new digest and verifies.
+- **`core::lact::wallet`** holds one 32-byte seed and derives everything from it.
+  `scan_tx` tries the watched subaddresses' scan keys against every output with
+  delivery slots and accepts a hit only when the decrypted opening also
+  reproduces the coin's commitment; `build_transfer` selects one or two coins,
+  creates the payment and change coins, seals them to their addresses and signs
+  each input with the subaddress key that owns it.
+- **The two-output limit decides the shape.** A fee is a public output, so an
+  exact spend can carry a fee and change cannot: payment + change fills both
+  slots. A fee plus change needs three and is refused with `Count` rather than
+  silently dropping one.

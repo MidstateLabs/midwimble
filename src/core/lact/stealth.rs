@@ -75,10 +75,23 @@
 //! crate (following BIP-173) caps an encoded string at 1,023 characters, while
 //! 3,137 bytes need 5,031. The chain's existing `mw1…` addresses are 97-byte
 //! payloads and fit comfortably; this one does not. So the canonical form here
-//! is binary, with `mwpq<hex>` as a 6,278-character copy-paste form, and the
-//! wallet pass has to pick between out-of-band delivery, an on-chain pointer, or
-//! a 32-byte registry commitment. Recorded here so it is a known constraint
-//! rather than a surprise at integration time.
+//! is binary, with `mwpq1<hex>` plus a 4-byte `SHAKE256` checksum as the
+//! 6,287-character copy-paste form; the wallet pass still has to pick between
+//! out-of-band delivery, an on-chain pointer, or a 32-byte registry commitment.
+//! Recorded here so it is a known constraint rather than a surprise at
+//! integration time.
+//!
+//! # Subaddresses, and why the seed is the only state
+//!
+//! The linkability of §"Linkability" is mitigated by not reusing an address, so
+//! [`MasterSeed::derive_subaddress`] derives `(scan key, spend key, address)` for
+//! any `index: u32` from the 32-byte seed under per-index domain separation.
+//! A wallet issues index 0 to nobody in particular, then a fresh index per
+//! payer, which is exactly the address hygiene the legacy wallet's subaddress
+//! machinery already provides — but here it costs no storage at all: a restore
+//! from the seed reproduces every address and every key it ever handed out,
+//! because there is nothing else to restore. Index 0 is the primary address and
+//! is what [`MasterSeed::address`] returns.
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key as AeadKey, KeyInit as AeadKeyInit, Nonce};
@@ -122,9 +135,6 @@ pub const MASTER_SEED_BYTES: usize = 32;
 /// Version byte in front of the address payload.
 pub const PQ_ADDRESS_VERSION: u8 = 1;
 
-/// Human-readable prefix of the address's text form.
-const PQ_ADDRESS_PREFIX: &str = "mwpq";
-
 /// Domain tag for the scan-key seed.
 const SCAN_DOMAIN: &[u8] = b"midwimble.lact.scan.v1";
 
@@ -133,6 +143,19 @@ const SPEND_DOMAIN: &[u8] = b"midwimble.lact.spend.v1";
 
 /// Domain tag for the payload key derivation.
 const PAYLOAD_DOMAIN: &[u8] = b"midwimble.lact.payload.v1";
+
+/// Domain tag for the address checksum.
+const ADDRESS_DOMAIN: &[u8] = b"midwimble.lact.address.v1";
+
+/// Bytes of checksum carried by the text form.
+const PQ_ADDRESS_CHECKSUM_BYTES: usize = 4;
+
+/// Human-readable prefix of the address's text form.
+const PQ_ADDRESS_PREFIX: &str = "mwpq1";
+
+/// Characters in the text form: `mwpq1` plus hex of body ‖ checksum.
+pub const PQ_ADDRESS_TEXT_LEN: usize =
+    PQ_ADDRESS_PREFIX.len() + 2 * (1 + MLKEM768_EK_BYTES + MLDSA65_PK_BYTES + PQ_ADDRESS_CHECKSUM_BYTES);
 
 /// A wallet's root secret. Every scan and spend key derives from it.
 ///
@@ -172,13 +195,17 @@ impl MasterSeed {
         MasterSeed { bytes }
     }
 
-    /// Derives the scan key: the ML-KEM-768 decapsulation key.
+    /// Derives the scan key of subaddress `index`: an ML-KEM-768 decapsulation
+    /// key.
     ///
     /// # Postconditions
-    /// - Deterministic in the seed and domain-separated from the spend key, so
-    ///   neither key can be derived from the other.
-    pub fn scan_key(&self) -> ScanKey {
-        let seed = derive(&[SCAN_DOMAIN, &self.bytes], 64);
+    /// - Deterministic in `(seed, index)` and domain-separated from every spend
+    ///   key, at every index, so neither half reveals the other.
+    /// - `index` 0 is the wallet's primary address; higher indices are the
+    ///   per-payer subaddresses described in the module docs.
+    pub fn scan_key_at(&self, index: u32) -> ScanKey {
+        let idx = index.to_le_bytes();
+        let seed = derive(&[SCAN_DOMAIN, &self.bytes, &idx], 64);
         let mut d = [0u8; 64];
         d.copy_from_slice(&seed);
         ScanKey {
@@ -186,12 +213,14 @@ impl MasterSeed {
         }
     }
 
-    /// Derives the spend key: the ML-DSA-65 signing key.
+    /// Derives the spend key of subaddress `index`: an ML-DSA-65 signing key.
     ///
     /// # Postconditions
-    /// - Deterministic in the seed and domain-separated from the scan key.
-    pub fn spend_key(&self) -> SpendKey {
-        let seed = derive(&[SPEND_DOMAIN, &self.bytes], 32);
+    /// - Deterministic in `(seed, index)` and domain-separated from every scan
+    ///   key, at every index.
+    pub fn spend_key_at(&self, index: u32) -> SpendKey {
+        let idx = index.to_le_bytes();
+        let seed = derive(&[SPEND_DOMAIN, &self.bytes, &idx], 32);
         let mut s = [0u8; 32];
         s.copy_from_slice(&seed);
         SpendKey {
@@ -199,17 +228,61 @@ impl MasterSeed {
         }
     }
 
-    /// The address this wallet publishes: scan key plus spend key.
+    /// The address published for subaddress `index`: `ek` plus `pk`.
     ///
     /// # Postconditions
-    /// - Deterministic in the seed.
-    pub fn address(&self) -> PqAddress {
-        let scan = self.scan_key();
-        let spend = self.spend_key();
+    /// - Deterministic in `(seed, index)`; distinct indices give distinct
+    ///   addresses in both halves.
+    pub fn address_at(&self, index: u32) -> PqAddress {
+        let scan = self.scan_key_at(index);
+        let spend = self.spend_key_at(index);
         PqAddress {
             ek: scan.encapsulation_key(),
             pk: spend.verifying_key(),
         }
+    }
+
+    /// Everything a wallet needs for one subaddress, derived in one pass.
+    ///
+    /// Exists because a wallet that scans or spends a subaddress needs both
+    /// halves and the address together, and deriving them separately runs key
+    /// generation three times over the same seed.
+    ///
+    /// # Postconditions
+    /// - `(scan_key_at(index), spend_key_at(index), address_at(index))`, all
+    ///   deterministic in the seed. No key material is stored anywhere: the
+    ///   whole hierarchy is recovered from the 32 bytes alone.
+    pub fn derive_subaddress(&self, index: u32) -> (ScanKey, SpendKey, PqAddress) {
+        let scan = self.scan_key_at(index);
+        let spend = self.spend_key_at(index);
+        let pk = spend.verifying_key();
+        let ek = scan.encapsulation_key();
+        (scan, spend, PqAddress { ek, pk })
+    }
+
+    /// Derives the scan key: the ML-KEM-768 decapsulation key of subaddress 0.
+    ///
+    /// # Postconditions
+    /// - Deterministic in the seed and domain-separated from the spend key, so
+    ///   neither key can be derived from the other.
+    pub fn scan_key(&self) -> ScanKey {
+        self.scan_key_at(0)
+    }
+
+    /// Derives the spend key: the ML-DSA-65 signing key of subaddress 0.
+    ///
+    /// # Postconditions
+    /// - Deterministic in the seed and domain-separated from the scan key.
+    pub fn spend_key(&self) -> SpendKey {
+        self.spend_key_at(0)
+    }
+
+    /// The address this wallet publishes: scan key plus spend key.
+    ///
+    /// # Postconditions
+    /// - Deterministic in the seed; equal to [`MasterSeed::address_at`]`(0)`.
+    pub fn address(&self) -> PqAddress {
+        self.address_at(0)
     }
 }
 
@@ -400,29 +473,50 @@ impl PqAddress {
         )
     }
 
-    /// Text form: `mwpq` followed by lowercase hex of the binary form.
+    /// Text form: `mwpq1` followed by lowercase hex of body ‖ checksum.
+    ///
+    /// The body is [`PqAddress::to_bytes`] (`version ‖ ek ‖ pk`, 3,137 bytes) and
+    /// the checksum is 4 bytes of `SHAKE256("midwimble.lact.address.v1" ‖ body)`.
+    /// Hex rather than bech32m because bech32m caps at 1,023 characters
+    /// (BIP-173) and this payload needs 5,031.
     ///
     /// # Postconditions
-    /// - Returns a 6,278-character string. It exists for copy-paste and
-    ///   debugging only — see the module docs on why a PQ address cannot be a
-    ///   QR code, and why bech32m is not an option here.
+    /// - Returns a [`PQ_ADDRESS_TEXT_LEN`]-character string, 6,287 here.
+    /// - [`PqAddress::decode`] inverts it exactly; a single altered character is
+    ///   caught by the checksum, not silently decoded into another address.
     pub fn encode(&self) -> String {
-        format!("{PQ_ADDRESS_PREFIX}{}", hex::encode(self.to_bytes()))
+        let body = self.to_bytes();
+        let mut framed = body.clone();
+        framed.extend_from_slice(&address_checksum(&body));
+        format!("{PQ_ADDRESS_PREFIX}{}", hex::encode(framed))
     }
 
     /// Decodes the text form.
     ///
     /// # Postconditions
-    /// - `Err(Range)` for a missing prefix, `Err(InvalidProof)` for
-    ///   non-hexadecimal body, and the errors [`PqAddress::from_bytes`] raises
-    ///   for a wrong length or an unknown version.
+    /// - `Err(Range)` for a missing `mwpq1` prefix.
+    /// - `Err(Length)` for a body that is not exactly
+    ///   `1 + 1,184 + 1,952 + 4` bytes once decoded, so a truncated or extended
+    ///   form is refused before any field is read.
+    /// - `Err(InvalidProof)` for non-hexadecimal text or a checksum that does
+    ///   not match, which is what turns a mistyped address into an error instead
+    ///   of into somebody else's key.
+    /// - Otherwise the errors [`PqAddress::from_bytes`] raises.
     pub fn decode(s: &str) -> Result<PqAddress, LactError> {
         let body = s
             .trim()
             .strip_prefix(PQ_ADDRESS_PREFIX)
             .ok_or(LactError::Range)?;
         let bytes = hex::decode(body).map_err(|_| LactError::InvalidProof)?;
-        PqAddress::from_bytes(&bytes)
+        const BODY: usize = 1 + MLKEM768_EK_BYTES + MLDSA65_PK_BYTES;
+        if bytes.len() != BODY + PQ_ADDRESS_CHECKSUM_BYTES {
+            return Err(LactError::Length);
+        }
+        let (payload, checksum) = bytes.split_at(BODY);
+        if checksum != address_checksum(payload) {
+            return Err(LactError::InvalidProof);
+        }
+        PqAddress::from_bytes(payload)
     }
 }
 
@@ -601,6 +695,17 @@ fn open_with_secret(
     Ok((value, Opening { value, mask }))
 }
 
+/// The 4-byte address checksum: `SHAKE256(domain ‖ body)` truncated.
+///
+/// # Postconditions
+/// - Deterministic in `body`; distinct bodies do not collide in practice.
+fn address_checksum(body: &[u8]) -> [u8; PQ_ADDRESS_CHECKSUM_BYTES] {
+    let digest = derive(&[ADDRESS_DOMAIN, body], PQ_ADDRESS_CHECKSUM_BYTES);
+    let mut out = [0u8; PQ_ADDRESS_CHECKSUM_BYTES];
+    out.copy_from_slice(&digest);
+    out
+}
+
 /// SHAKE256 over a domain tag and its parts, truncated to `len`.
 ///
 /// # Postconditions
@@ -671,8 +776,9 @@ mod tests {
         assert_eq!(back.to_bytes(), bytes);
 
         let text = addr.encode();
-        assert!(text.starts_with("mwpq01"), "{:.12}", &text[..12]);
-        assert_eq!(text.len(), 4 + 2 * bytes.len());
+        assert!(text.starts_with("mwpq1"), "{:.12}", &text[..12]);
+        assert_eq!(text.len(), PQ_ADDRESS_TEXT_LEN);
+        assert_eq!(text.len(), "mwpq1".len() + 2 * (bytes.len() + 4));
         assert_eq!(PqAddress::decode(&text).expect("text form").to_bytes(), bytes);
 
         let mut bad = bytes.clone();
@@ -684,7 +790,77 @@ mod tests {
         assert_eq!(PqAddress::from_bytes(&bad_version).err(), Some(LactError::Range));
         assert_eq!(PqAddress::from_bytes(&bytes[..100]).err(), Some(LactError::Length));
         assert_eq!(PqAddress::decode("mw1qqqq").err(), Some(LactError::Range));
-        assert_eq!(PqAddress::decode("mwpqzz").err(), Some(LactError::InvalidProof));
+        assert_eq!(PqAddress::decode("mwpq1zz").err(), Some(LactError::InvalidProof));
+    }
+
+    /// A single altered character is caught by the checksum, not decoded into a
+    /// different address; truncation and extension are length errors.
+    #[test]
+    fn address_checksum_rejects_corruption() {
+        let text = wallet(8).address().encode();
+        let body_start = "mwpq1".len();
+        let good = text.clone();
+
+        // One hex nibble changed in the payload.
+        let mut chars: Vec<char> = good.chars().collect();
+        let at = body_start + 40;
+        chars[at] = if chars[at] == 'a' { 'b' } else { 'a' };
+        let corrupted: String = chars.into_iter().collect();
+        assert_eq!(PqAddress::decode(&corrupted).err(), Some(LactError::InvalidProof));
+
+        // One nibble changed in the trailing checksum itself.
+        let mut chars: Vec<char> = good.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == 'f' { 'e' } else { 'f' };
+        let bad_sum: String = chars.into_iter().collect();
+        assert_eq!(PqAddress::decode(&bad_sum).err(), Some(LactError::InvalidProof));
+
+        // Dropping a byte, adding one, and an empty body.
+        assert_eq!(
+            PqAddress::decode(&good[..good.len() - 2]).err(),
+            Some(LactError::Length)
+        );
+        assert_eq!(PqAddress::decode(&format!("{good}00")).err(), Some(LactError::Length));
+        assert_eq!(PqAddress::decode("mwpq1").err(), Some(LactError::Length));
+
+        // Whitespace and uppercase hex are not accepted as the canonical form
+        // beyond trimming: uppercase decodes to the same bytes, which is fine,
+        // but the round trip must still return the original address.
+        assert_eq!(PqAddress::decode(&format!("  {good}\n")).expect("trimmed").to_bytes(), wallet(8).address().to_bytes());
+    }
+
+    /// Subaddresses are deterministic, distinct per index, and independent in
+    /// both halves.
+    #[test]
+    fn subaddresses_are_indexed_and_domain_separated() {
+        let seed = wallet(11);
+        let mut seen = Vec::new();
+        for index in 0..8u32 {
+            let (scan, spend, addr) = seed.derive_subaddress(index);
+            assert_eq!(addr.to_bytes(), seed.address_at(index).to_bytes());
+            assert_eq!(addr.to_bytes(), seed.derive_subaddress(index).2.to_bytes());
+            assert_eq!(&scan.encapsulation_key()[..], addr.ek());
+            assert_eq!(&spend.verifying_key()[..], addr.spend_pk());
+            assert_ne!(addr.ek(), addr.spend_pk());
+            seen.push(addr.to_bytes());
+        }
+        // No two indices collide, and index 0 is the primary address.
+        for i in 0..seen.len() {
+            for j in (i + 1)..seen.len() {
+                assert_ne!(seen[i], seen[j], "indices {i} and {j} collided");
+            }
+        }
+        assert_eq!(seed.address().to_bytes(), seen[0]);
+
+        // Different seeds differ at the same index.
+        assert_ne!(seed.address_at(3).to_bytes(), wallet(12).address_at(3).to_bytes());
+
+        // The encodings are index-aware.
+        assert_ne!(seed.address_at(1).encode(), seed.address_at(2).encode());
+        assert_eq!(
+            PqAddress::decode(&seed.address_at(9).encode()).expect("decode").to_bytes(),
+            seed.address_at(9).to_bytes()
+        );
     }
 
     /// The whole delivery: seal to an address, open with its scan key.

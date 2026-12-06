@@ -303,7 +303,35 @@ block of them.
 A `PqAddress` is `version ‖ ek ‖ pk` = **3,137 bytes**: 1,184 for ML-KEM-768 and
 1,952 for ML-DSA-65. bech32m cannot encode it — BIP-173 caps an encoded string at
 1,023 characters and this needs 5,031 — so the canonical form is binary with a
-6,278-character `mwpq<hex>` text form. Every QR-based flow in the wallet pass
-needs a different delivery mechanism (on-chain pointer or registry commitment).
-This is FIPS 204's key size expressing itself as a usability cost, not a design
-choice that can be tuned away.
+6,287-character `mwpq1<hex+checksum>` text form. Every QR-based flow in the
+wallet needs a different delivery mechanism (on-chain pointer or registry
+commitment). This is FIPS 204's key size expressing itself as a usability cost,
+not a design choice that can be tuned away.
+
+## Wallet and ledger pass (Pass 2C)
+
+No new primitives, so no new micro-benchmarks — the wallet and ledger are
+composed entirely of the operations above. These figures are measured on the
+same host with `cargo run --release --example wallet_timing` in `lact-shim` (15
+reps, median), not derived from the table above.
+
+| Operation | Median | Runs | Notes |
+| --- | --- | --- | --- |
+| Scan one output against one subaddress | **0.29 ms** | 0.28 – 0.30 | ML-KEM decapsulate + AEAD open + the `Coin::open` commitment check |
+| Derive 10 subaddresses | **8.0 ms** | 7.96 – 8.40 | 10 × (ML-KEM keygen + ML-DSA keygen); a wallet pays this once per gap at startup |
+| `LactWallet::build_transfer` (1-in/2-out, change) | **22.3 ms** | 21.78 – 22.33 | select, 2 × `Coin::create`, seal both, 1 ML-DSA sign, self-verify |
+| `LactUtxoSet::validate_and_apply` (1-in/2-out) | **9.3 ms** | 9.20 – 9.38 | `LactTx::verify` (5.76 ms) plus outpoint derivation and map writes |
+
+The asymmetry decides the wallet's shape: scanning an output costs 0.29 ms
+against a gap of *g*, so a wallet can afford to try every tracked subaddress
+against every output in a block, while *creating* one costs ~11 ms of
+`Coin::create`. That is why `build_transfer` solves for an exact spend before
+creating change instead of creating change and discovering it was not needed,
+and why a fee — which must be an exact spend, see `docs/LACT_ARCHITECTURE.md`
+§9 — is not charged when the coins cannot make one.
+
+Outpoints are derived, not stored: `SHAKE256(domain ‖ txid ‖ index)` costs one
+hash per output and removes an entire class of "the peer told me the wrong
+outpoint" bug. A `LactUtxo` record is 5,760 B of commitment plus 1,952 B of key,
+not the 31,568 B coin, because the range proof is checked once at creation and
+never again.
