@@ -335,3 +335,19 @@ hash per output and removes an entire class of "the peer told me the wrong
 outpoint" bug. A `LactUtxo` record is 5,760 B of commitment plus 1,952 B of key,
 not the 31,568 B coin, because the range proof is checked once at creation and
 never again.
+
+## Block budget with PQ payload (Pass 3A)
+
+A block's PQ payload is priced in bytes, separately from legacy weight, because
+the two units are not comparable: a 1-in/2-out PQ transaction is 115,837 B
+against ~4.6 KB of legacy weight for a payment.
+
+| Bound | Value | Consequence |
+| --- | ---: | --- |
+| Per PQ transaction | 200,000 B | the largest expressible shape is 150,610 B (2-in/2-out) |
+| PQ bytes per block | 400,000 B | 2 × 2-in/2-out, or 3 × 1-in/2-out, plus legacy 40,000 |
+| PQ transactions per block | 4 | bounds verification at 4 × ~9.3 ms |
+| Worst-case block | ~440 KB | 40,000 B legacy + 400,000 B PQ |
+
+The budget is checked before any PQ proof is computed, so a 400 KB payload costs
+a verifier the download and four length reads, not four seconds of proving.

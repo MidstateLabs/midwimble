@@ -27,8 +27,11 @@ pub mod walk;
 pub mod wots;
 pub mod wots_simd;
 
-pub use state::{apply_batch, apply_batch_skip_pow, apply_batch_trusted, choose_best_state};
-pub use types::{Batch, BatchHeader, Extension, State};
+pub use state::{
+    apply_batch, apply_batch_skip_pow, apply_batch_trusted, apply_lact_batch,
+    apply_lact_batch_skip_pow, choose_best_state, validate_lact_contents,
+};
+pub use types::{Batch, BatchHeader, Extension, LactBatch, State};
 
 #[cfg(all(test, not(feature = "fast-mining")))]
 mod bonded_tests;
@@ -36,3 +39,5 @@ mod bonded_tests;
 mod chain_tests;
 #[cfg(test)]
 mod golden;
+#[cfg(test)]
+mod lact_tests;

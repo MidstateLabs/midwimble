@@ -248,12 +248,11 @@ opening and the ML-DSA-65 one-time spend key; and once, the header.
   chain holds, or that the key it names is the key the output was paid to.
   `core::lact::ledger` answers all three from the UTXO set (§9); an envelope that
   guessed at them would be worse than one that is explicit about its boundary.
-- **Weight is the open question.** A 1-in/2-out PQ transaction with its
-  credentials populated is 115,837 bytes against roughly 4.6 KB of weight for a
-  legacy payment, so `MAX_TX_WEIGHT` cannot simply be reused: the credential has
-  to be priced for its bytes, or a block turns into a bandwidth problem. That
-  belongs to the fee and block pass, and the numbers are in
-  `docs/LACT_BENCHMARKS.md`.
+- **Weight is priced per byte, not per legacy weight unit.** A 1-in/2-out PQ
+  transaction with its credentials populated is 115,837 bytes against roughly
+  4.6 KB of weight for a legacy payment, so `MAX_TX_WEIGHT` cannot be reused; the
+  block pass gives PQ payload its own budget (§10) rather than pretending the two
+  units are comparable. The numbers are in `docs/LACT_BENCHMARKS.md`.
 
 ## 9. Wallet and ledger pass
 
@@ -279,3 +278,56 @@ between "can I spend this" and "may the chain accept it".
   exact spend can carry a fee and change cannot: payment + change fills both
   slots. A fee plus change needs three and is refused with `Count` rather than
   silently dropping one.
+
+## 10. Blocks carrying PQ transactions
+
+A block is a `Batch` plus, optionally, `Vec<LactTx>` — `LactBatch` in
+`core::types`. The wrapper exists for one reason: `Batch`'s bincode encoding is
+what the wire carries, and a new field would append eight bytes to every legacy
+block. `LactBatch::to_bytes` writes the legacy batch's own bytes first and then a
+`u32` count, so a block with no PQ transactions is the legacy encoding plus four
+zero bytes, and its midstate, header hash and proof of work are unchanged.
+
+**The commitment.** Each transaction is identified by `LactTx::id` (SHAKE256 over
+its canonical bytes); `lact_root` hashes the length and the ids under
+`midwimble.lact.blockroot.v1`; `fold_block_pq` concatenates that root into the
+post-transaction midstate *only when it is present*. The proof of work therefore
+commits to every PQ transaction in the block, and a block without them folds
+exactly as it always did — `legacy_blocks_carry_no_pq_overhead` pins both halves.
+
+**The budget.** PQ payload gets its own limits rather than borrowing
+`MAX_TX_WEIGHT = 10,000`, which no PQ transaction can meet:
+
+| Rule | Value | Why |
+| --- | --- | --- |
+| Per transaction | `MAX_LACT_TX_BYTES = 200,000` | the largest shape the envelope can express is a 2-in/2-out transfer at 150,610 B |
+| Per block, bytes | `MAX_LACT_BLOCK_BYTES = 400,000` | 10× the legacy block weight, so a worst-case block is 40 KB legacy + 400 KB PQ |
+| Per block, count | `MAX_LACT_TXS_PER_BLOCK = 4` | bounds the number of ~9 ms verifications, not the bytes |
+
+They are checked before any PQ proof is computed, so an oversized payload costs
+a verifier the bytes it already had to download and nothing more.
+
+**Atomicity.** `apply_lact_batch` runs the PQ transactions against a *clone* of
+`LactUtxoSet` — each through `validate_and_apply`, so the ledger's own binding
+checks (`input.spend_pk == utxo.spend_pk`, commitment equality) are the ones
+that decide — and only then applies the legacy block. If either half fails,
+neither the clone is committed nor is `State` touched (the legacy transition
+already commits only on success). A block with no PQ transactions takes the
+legacy path untouched.
+
+**Minting and fees, and what is not bridged yet.** A PQ transaction's fee is a
+public output inside the PQ set, and a PQ coinbase mints from the PQ mint
+account `H(binary(total))`; neither is connected to legacy `State::supply`, whose
+Pedersen audit covers only the MimbleWimble coins. For this pass:
+
+- A block may carry at most one PQ coinbase, and it must be the block's first PQ
+  transaction, minting no more than `block_reward(height)` — so PQ issuance is
+  bounded by the same schedule as the chain's, and cannot outrun it.
+- PQ fees accumulate in the PQ set and are spendable only by whoever can open
+  them; nothing converts them into a legacy coinbase claim. A miner claiming
+  legacy fees is unaffected, and a miner that mines PQ transactions is not yet
+  paid for doing so.
+- The legacy coinbase in the same block still claims the legacy subsidy, so a
+  block that carries both mints twice across the two domains. This is the
+  temporary separation the bridging pass must remove: the end state is one
+  coinbase, paying one pool, with the legacy audit extended over the PQ set.

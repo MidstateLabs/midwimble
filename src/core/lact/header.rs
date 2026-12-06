@@ -111,6 +111,7 @@ fn sig_row_bytes(additions: usize) -> usize {
 /// Field order mirrors the reference's `header_t` and the packed layout mirrors
 /// `lactx_pack.c`, so a header this engine encodes is byte-identical to one the
 /// reference packs.
+#[derive(Clone)]
 pub struct Header {
     /// Challenge signing `(pk, y)`.
     pub x0: [u8; SEED_LEN],

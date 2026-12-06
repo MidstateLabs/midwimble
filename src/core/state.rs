@@ -22,6 +22,8 @@
 //!   need to meet the target.
 
 use super::auxpow::verify_pow;
+use super::lact::ledger::LactUtxoSet;
+use super::lact::tx::{LactKind, LactTx};
 use super::mw::crypto::{compress, decompress, scalar_from_bytes};
 use super::mw::{Coinbase, Context, Output, Transaction};
 use super::types::*;
@@ -230,7 +232,7 @@ pub fn calculate_work(target: &[u8; 32]) -> u128 {
 
 /// Full validation, proof of work included.
 pub fn apply_batch(state: &mut State, batch: &Batch, previous_timestamps: &[u64]) -> Result<()> {
-    apply_batch_internal(state, batch, previous_timestamps, None, false)
+    apply_batch_internal(state, batch, previous_timestamps, None, false, None)
 }
 
 /// Skips recomputing the proof of work.
@@ -251,6 +253,7 @@ pub fn apply_batch_skip_pow(
         previous_timestamps,
         Some(verified_mining_hash),
         false,
+        None,
     )
 }
 
@@ -271,7 +274,138 @@ pub fn apply_batch_trusted(
         previous_timestamps,
         Some(verified_mining_hash),
         true,
+        None,
     )
+}
+
+// ── Post-quantum blocks ─────────────────────────────────────────────────────
+
+/// Stateless rules for the PQ transactions of a block at `height`.
+///
+/// These are the rules a peer can check before touching any state, and the ones
+/// that bound what an attacker can make a verifier do: count, per-transaction
+/// size, total size, and the one rule about minting that the PQ set cannot
+/// enforce by itself.
+///
+/// # Postconditions
+/// - `Ok(())` for at most [`MAX_LACT_TXS_PER_BLOCK`] transactions, each within
+///   [`MAX_LACT_TX_BYTES`], together within [`MAX_LACT_BLOCK_BYTES`], with no
+///   repeated transaction, and with at most one PQ coinbase, first in the list,
+///   minting no more than [`block_reward`] for this height.
+/// - `Err` otherwise, before any PQ proof is checked.
+pub fn validate_lact_contents(txs: &[LactTx], height: u64) -> Result<()> {
+    if txs.len() > MAX_LACT_TXS_PER_BLOCK {
+        bail!(
+            "block carries {} PQ transactions; at most {MAX_LACT_TXS_PER_BLOCK} are allowed",
+            txs.len()
+        );
+    }
+    let mut total = 0u64;
+    let mut ids = HashSet::new();
+    let mut coinbases = 0usize;
+    for (index, tx) in txs.iter().enumerate() {
+        let bytes = tx.wire_len() as u64;
+        if bytes > MAX_LACT_TX_BYTES {
+            bail!("PQ transaction {index} is {bytes} bytes, over {MAX_LACT_TX_BYTES}");
+        }
+        total = total.saturating_add(bytes);
+        if total > MAX_LACT_BLOCK_BYTES {
+            bail!("block carries {total} bytes of PQ transactions, over {MAX_LACT_BLOCK_BYTES}");
+        }
+        if !ids.insert(tx.id()?) {
+            bail!("PQ transaction {index} is repeated in one block");
+        }
+        if tx.kind == LactKind::Coinbase {
+            coinbases += 1;
+            if index != 0 {
+                bail!("a block's PQ coinbase must be its first PQ transaction");
+            }
+            let cap = block_reward(height);
+            if tx.header.v_in > cap {
+                bail!(
+                    "PQ coinbase mints {}, but block {height} pays at most {cap}",
+                    tx.header.v_in
+                );
+            }
+        }
+    }
+    if coinbases > 1 {
+        bail!("a block carries at most one PQ coinbase, this one carries {coinbases}");
+    }
+    Ok(())
+}
+
+/// Applies a block that may carry PQ transactions, mutating both the legacy
+/// state and the PQ UTXO set only if the whole block is valid.
+///
+/// # Postconditions
+/// - A block with no PQ transactions takes exactly the [`apply_batch`] path and
+///   produces an identical `State` and midstate.
+/// - On `Ok(())`, every PQ transaction has been applied to `lact`, and `state`
+///   reflects the legacy body, with the block's PQ commitment folded into the
+///   mined midstate.
+/// - On `Err`, neither `state` nor `lact` is modified: the PQ transactions are
+///   applied to a clone that is committed only after the legacy transition
+///   succeeds, and the legacy transition itself commits only on success.
+pub fn apply_lact_batch(
+    state: &mut State,
+    lact: &mut LactUtxoSet,
+    block: &LactBatch,
+    previous_timestamps: &[u64],
+) -> Result<()> {
+    apply_lact_batch_internal(state, lact, block, previous_timestamps, None)
+}
+
+/// [`apply_lact_batch`] without recomputing the proof of work.
+///
+/// # Safety
+/// `verified_mining_hash` must be the exact hash of [`LactBatch::header`] for
+/// this block at this height, already checked by the caller.
+pub fn apply_lact_batch_skip_pow(
+    state: &mut State,
+    lact: &mut LactUtxoSet,
+    block: &LactBatch,
+    previous_timestamps: &[u64],
+    verified_mining_hash: [u8; 32],
+) -> Result<()> {
+    apply_lact_batch_internal(state, lact, block, previous_timestamps, Some(verified_mining_hash))
+}
+
+fn apply_lact_batch_internal(
+    state: &mut State,
+    lact: &mut LactUtxoSet,
+    block: &LactBatch,
+    previous_timestamps: &[u64],
+    preverified_hash: Option<[u8; 32]>,
+) -> Result<()> {
+    if block.is_legacy() {
+        // No PQ payload: byte-for-byte the legacy path, including the midstate.
+        return apply_batch_internal(state, &block.batch, previous_timestamps, preverified_hash, false, None);
+    }
+
+    validate_lact_contents(&block.txs, state.height)?;
+    let root = block
+        .pq_root()?
+        .expect("a non-empty PQ payload has a root");
+
+    // Applied to a clone: the ledger's own `validate_and_apply` is atomic per
+    // transaction, and the clone is what makes the *block* atomic across them.
+    let mut next = lact.clone();
+    for (index, tx) in block.txs.iter().enumerate() {
+        next.validate_and_apply(tx)
+            .map_err(|e| anyhow!("PQ transaction {index} rejected: {e}"))?;
+    }
+
+    apply_batch_internal(
+        state,
+        &block.batch,
+        previous_timestamps,
+        preverified_hash,
+        false,
+        Some(root),
+    )?;
+    *lact = next;
+    Ok(())
 }
 
 /// The midstate height of the first midstate header `batch` relays, on the
@@ -539,6 +673,7 @@ fn apply_batch_internal(
     previous_timestamps: &[u64],
     preverified_hash: Option<[u8; 32]>,
     skip_crypto: bool,
+    pq_root: Option<[u8; 32]>,
 ) -> Result<()> {
     let height = state.height;
     let is_genesis = height == 0;
@@ -579,7 +714,7 @@ fn apply_batch_internal(
     //    every byte of the block (body, registrations and signature are folded
     //    into the midstate), so a block costs its sender real work before it
     //    can cost this node any.
-    let post_tx_midstate = super::types::fold_block(&state.mw_midstate, batch);
+    let post_tx_midstate = super::types::fold_block_pq(&state.mw_midstate, batch, pq_root);
     let candidate_header = BatchHeader {
         height,
         prev_header_hash: state.header_hash,

@@ -135,6 +135,11 @@ pub fn outpoints_of(tx: &LactTx) -> Result<Vec<[u8; 32]>, LactError> {
 /// Exists so that "is this transaction valid" and "should the chain accept it"
 /// have one answer each, from one place, without the envelope growing a
 /// dependency on state it was written to be independent of.
+///
+/// `Clone` is how a block applies its PQ transactions atomically: the block
+/// transition runs against a clone and commits it only if every transaction
+/// (and the legacy body) succeeded.
+#[derive(Clone)]
 pub struct LactUtxoSet {
     ctx: LactContext,
     utxos: BTreeMap<[u8; 32], LactUtxo>,

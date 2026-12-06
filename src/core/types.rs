@@ -20,6 +20,7 @@
 
 use super::auxpow::AuxPow;
 use super::bond::{BondEntry, BondRegistration, BondSet, MinerAuth};
+use super::lact::tx::LactTx;
 use super::mmr::{MerkleMountainRange, UtxoAccumulator};
 use super::mw::crypto::{self, Point32, Scalar32, IDENTITY};
 use super::mw::{Coinbase, Transaction};
@@ -1033,6 +1034,34 @@ pub fn fold_unsigned(prev_midstate: &[u8; 32], batch: &Batch) -> [u8; 32] {
 /// covers the result, so the proof of work commits to every byte of the
 /// block, signature included. Blocks with neither fold exactly as before.
 pub fn fold_block(prev_midstate: &[u8; 32], batch: &Batch) -> [u8; 32] {
+    fold_block_pq(prev_midstate, batch, None)
+}
+
+/// [`fold_block`] with an optional post-quantum transaction commitment.
+///
+/// The PQ commitment enters the mining hash only when a block actually carries
+/// PQ transactions, so every block that does not is folded exactly as before —
+/// byte-identical midstate, byte-identical header hash, no consensus change for
+/// the legacy chain.
+///
+/// # Postconditions
+/// - With `pq_root == None`, identical to [`fold_block`] before this pass.
+/// - With `Some(root)`, the midstate additionally covers `root`, so the block's
+///   proof of work commits to every PQ transaction in it.
+pub fn fold_block_pq(
+    prev_midstate: &[u8; 32],
+    batch: &Batch,
+    pq_root: Option<[u8; 32]>,
+) -> [u8; 32] {
+    let folded = fold_block_legacy(prev_midstate, batch);
+    match pq_root {
+        Some(root) => hash_concat(&folded, &root),
+        None => folded,
+    }
+}
+
+/// The legacy fold: [`fold_block`] before post-quantum transactions existed.
+fn fold_block_legacy(prev_midstate: &[u8; 32], batch: &Batch) -> [u8; 32] {
     let unsigned = fold_unsigned(prev_midstate, batch);
     match &batch.miner {
         Some(auth) => hash_concat(&unsigned, &auth.hash()),
@@ -1043,6 +1072,196 @@ pub fn fold_block(prev_midstate: &[u8; 32], batch: &Batch) -> [u8; 32] {
 pub fn registrations_hash(registrations: &[BondRegistration]) -> [u8; 32] {
     let bytes = bincode::serialize(registrations).expect("registrations serialize");
     hash_domain(b"midwimble.registrations.v1", &[&bytes])
+}
+
+// ── Post-quantum transactions in a block ────────────────────────────────────
+
+/// Domain tag for a block's post-quantum transaction commitment.
+pub const LACT_ROOT_DOMAIN: &[u8] = b"midwimble.lact.blockroot.v1";
+
+/// Most PQ transactions one block may carry.
+///
+/// Four is chosen against the weight budget below: four worst-case 2-in/2-out
+/// transfers (150,610 B) are 602,440 B, so the budget, not this count, is what
+/// usually binds — the count exists so a block of many tiny PQ transactions
+/// still costs a bounded number of proof verifications (~9 ms each).
+pub const MAX_LACT_TXS_PER_BLOCK: usize = 4;
+
+/// Largest single PQ transaction a block may carry, in bytes.
+///
+/// The envelope's shapes are already capped at two inputs and two outputs, so
+/// the largest transaction it can express is a 2-in/2-out transfer at 150,610 B;
+/// 200,000 leaves headroom for a future credential without leaving room for an
+/// unbounded payload. A transaction over this is refused before it is decoded
+/// further.
+pub const MAX_LACT_TX_BYTES: u64 = 200_000;
+
+/// Total bytes of PQ transactions one block may carry.
+///
+/// Ten times [`MAX_BLOCK_WEIGHT`], so a worst-case block is 40,000 B of legacy
+/// data plus 400,000 B of PQ data — a bound a verifier can enforce on the first
+/// byte of the payload rather than after doing the work.
+pub const MAX_LACT_BLOCK_BYTES: u64 = 400_000;
+
+/// Commitment to a block's PQ transactions, or `None` for none.
+///
+/// Each transaction is identified by [`LactTx::id`] — SHAKE256 over its
+/// canonical bytes — and the list is hashed with its length under
+/// [`LACT_ROOT_DOMAIN`], so neither reordering nor duplication can collide with
+/// another list.
+///
+/// # Postconditions
+/// - `Ok(None)` for an empty list, so a block without PQ transactions commits
+///   to nothing and folds exactly as it did before this pass.
+/// - `Err` if a transaction cannot be encoded, i.e. if it would be refused by
+///   the decoder anyway.
+pub fn lact_root(txs: &[LactTx]) -> anyhow::Result<Option<[u8; 32]>> {
+    if txs.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = Vec::with_capacity(8 + 32 * txs.len());
+    parts.extend_from_slice(&(txs.len() as u64).to_le_bytes());
+    for tx in txs {
+        parts.extend_from_slice(&tx.id()?);
+    }
+    Ok(Some(hash_domain(LACT_ROOT_DOMAIN, &[&parts])))
+}
+
+/// Reads a little-endian u32 at `*at`, advancing it.
+fn read_u32(bytes: &[u8], at: &mut usize) -> anyhow::Result<u32> {
+    if *at + 4 > bytes.len() {
+        anyhow::bail!("truncated u32 at {}", *at);
+    }
+    let mut raw = [0u8; 4];
+    raw.copy_from_slice(&bytes[*at..*at + 4]);
+    *at += 4;
+    Ok(u32::from_le_bytes(raw))
+}
+
+/// A block and the post-quantum transactions it carries.
+///
+/// Exists instead of a field on [`Batch`] because `Batch` is serialized with
+/// bincode for the wire and hashed field by field for the header: a new field
+/// would add eight bytes to every legacy block's encoding. Wrapping keeps
+/// `batch`'s bytes exactly as they were, puts the PQ payload beside them, and
+/// makes "this block has no PQ transactions" expressible as `txs.is_empty()`
+/// — which then folds nothing into the mining hash.
+#[derive(Clone, Debug)]
+pub struct LactBatch {
+    /// The legacy block, encoded exactly as it always was.
+    pub batch: Batch,
+    /// Post-quantum transactions, applied in order against the PQ UTXO set
+    /// before the legacy body is validated (the two sets do not yet share
+    /// value; see `core::state`).
+    pub txs: Vec<LactTx>,
+}
+
+impl LactBatch {
+    /// A block with no PQ transactions.
+    ///
+    /// # Postconditions
+    /// - Its mining hash, midstate fold and wire bytes are those of the `batch`
+    ///   alone.
+    pub fn legacy(batch: Batch) -> LactBatch {
+        LactBatch {
+            batch,
+            txs: Vec::new(),
+        }
+    }
+
+    /// Whether this block carries any PQ transaction.
+    pub fn is_legacy(&self) -> bool {
+        self.txs.is_empty()
+    }
+
+    /// Bytes of PQ payload this block carries.
+    ///
+    /// # Postconditions
+    /// - Zero for a legacy block.
+    pub fn pq_bytes(&self) -> u64 {
+        self.txs.iter().map(|t| t.wire_len() as u64).sum()
+    }
+
+    /// The commitment the mining hash folds in, or `None` for a legacy block.
+    ///
+    /// # Postconditions
+    /// - `Err` for a transaction that cannot be encoded.
+    pub fn pq_root(&self) -> anyhow::Result<Option<[u8; 32]>> {
+        lact_root(&self.txs)
+    }
+
+    /// The midstate this block produces from `prev_midstate`.
+    ///
+    /// # Postconditions
+    /// - Equal to [`fold_block`] for a legacy block.
+    pub fn post_tx_midstate(&self, prev_midstate: &[u8; 32]) -> anyhow::Result<[u8; 32]> {
+        Ok(fold_block_pq(prev_midstate, &self.batch, self.pq_root()?))
+    }
+
+    /// The wire form: the legacy block's own bincode bytes, then a u32 count
+    /// and each PQ transaction length-prefixed and canonically encoded.
+    ///
+    /// Exists because [`Batch`]'s encoding is consensus-adjacent: a block with
+    /// no PQ transactions encodes to exactly the bytes `bincode::serialize`
+    /// always produced for it, so an old node reading a legacy block sees no
+    /// difference, and a new node reading one sees the same block plus an
+    /// explicit zero count.
+    ///
+    /// # Postconditions
+    /// - For `txs.is_empty()`, the returned bytes are `bincode(&batch)` followed
+    ///   by four zero bytes.
+    pub fn to_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        let mut out = bincode::serialize(&self.batch)?;
+        out.extend_from_slice(&(self.txs.len() as u32).to_le_bytes());
+        for tx in &self.txs {
+            let bytes = tx.to_bytes()?;
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
+    }
+
+    /// Decodes [`LactBatch::to_bytes`].
+    ///
+    /// # Postconditions
+    /// - `Err` for a truncated or trailing-byte payload, a count or length that
+    ///   does not fit, or a PQ transaction the decoder refuses. Nothing is
+    ///   allocated from an unchecked length: each length is compared with the
+    ///   bytes that remain first.
+    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<LactBatch> {
+        let mut cursor = std::io::Cursor::new(bytes);
+        let batch: Batch = bincode::deserialize_from(&mut cursor)
+            .map_err(|_| anyhow::anyhow!("legacy block does not decode"))?;
+        let mut at = cursor.position() as usize;
+        let count = read_u32(bytes, &mut at)? as usize;
+        let mut txs = Vec::with_capacity(count.min(MAX_LACT_TXS_PER_BLOCK));
+        for _ in 0..count {
+            let len = read_u32(bytes, &mut at)? as usize;
+            if len > MAX_LACT_TX_BYTES as usize || at.saturating_add(len) > bytes.len() {
+                anyhow::bail!("PQ transaction length {len} does not fit the payload");
+            }
+            txs.push(LactTx::from_bytes(&bytes[at..at + len])?);
+            at += len;
+        }
+        if at != bytes.len() {
+            anyhow::bail!("PQ payload leaves {} trailing bytes", bytes.len() - at);
+        }
+        Ok(LactBatch { batch, txs })
+    }
+
+    /// The header a miner grinds on, with the PQ commitment folded in.
+    ///
+    /// Exists because [`Batch::header`] folds only the legacy parts: for a block
+    /// with PQ transactions this is the header whose hash the proof of work must
+    /// meet.
+    ///
+    /// # Postconditions
+    /// - Identical to `batch.header()` for a legacy block.
+    pub fn header(&self) -> anyhow::Result<BatchHeader> {
+        let mut header = self.batch.header();
+        header.post_tx_midstate = self.post_tx_midstate(&self.batch.prev_midstate)?;
+        Ok(header)
+    }
 }
 
 impl Batch {

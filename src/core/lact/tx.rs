@@ -235,6 +235,7 @@ pub struct PayRef<'a> {
 }
 
 /// One input on the wire.
+#[derive(Clone)]
 pub struct LactInput {
     /// The UTXO this input spends. The verifier does not use it; the ledger
     /// does, which is why it is in the envelope rather than implicit.
@@ -249,6 +250,7 @@ pub struct LactInput {
 }
 
 /// One output on the wire.
+#[derive(Clone)]
 pub struct LactOutput {
     /// The coin, range-proved and self-verifying.
     pub coin: Coin,
@@ -263,6 +265,7 @@ pub struct LactOutput {
 }
 
 /// A LACT+ transaction: the envelope that makes a header mean something.
+#[derive(Clone)]
 pub struct LactTx {
     /// Transfer or coinbase.
     pub kind: LactKind,
@@ -274,6 +277,21 @@ pub struct LactTx {
     pub outputs: Vec<LactOutput>,
     /// The balance header over exactly these commitments.
     pub header: Header,
+}
+
+impl core::fmt::Debug for LactTx {
+    /// Summary form: a transaction's full contents are megabytes of
+    /// polynomials, so `{:?}` reports what a log line needs — the shape and
+    /// the size — rather than every coefficient.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LactTx")
+            .field("kind", &self.kind)
+            .field("fee", &self.fee)
+            .field("inputs", &self.inputs.len())
+            .field("outputs", &self.outputs.len())
+            .field("bytes", &self.wire_len())
+            .finish()
+    }
 }
 
 /// Commitment rows of a public mint coin holding `value`.
