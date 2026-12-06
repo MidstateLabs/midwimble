@@ -41,6 +41,15 @@ extern "C" {
         v_in: *const u64,
     ) -> c_int;
     fn shim_header_verify(ctx: *mut c_void, header: *mut c_void) -> c_int;
+    fn shim_minted_header_create(
+        ctx: *mut c_void,
+        header: *mut c_void,
+        out_coins: *mut c_void,
+        out_mask: *mut u8,
+        v_out: u64,
+        in_coins: *mut c_void,
+        coinbase: u64,
+    ) -> c_int;
     fn shim_header_free(header: *mut c_void);
 
     fn shim_store_size() -> usize;
@@ -217,6 +226,23 @@ pub unsafe fn header_create(
 /// - Returns 1 if and only if every embedded proof verifies (1 is success).
 pub unsafe fn header_verify(ctx: *mut c_void, header: *mut c_void) -> c_int {
     shim_header_verify(ctx, header)
+}
+
+/// Creates a minted header (public amounts, one confidential output).
+///
+/// # Postconditions
+/// - Returns the reference's own verdict: 1 on success, 0 for an output above
+///   the mint total.
+pub unsafe fn minted_header_create(
+    ctx: *mut c_void,
+    header: *mut c_void,
+    out_coins: *mut c_void,
+    out_mask: *mut u8,
+    v_out: u64,
+    in_coins: *mut c_void,
+    coinbase: u64,
+) -> c_int {
+    shim_minted_header_create(ctx, header, out_coins, out_mask, v_out, in_coins, coinbase)
 }
 
 /// Frees the carry rows owned by a header.

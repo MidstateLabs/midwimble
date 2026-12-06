@@ -22,12 +22,20 @@
 //!   coins this engine produced, including that each side's mask bytes open the
 //!   other side's commitment.
 //!
-//! **Not implemented yet:** `Header` (carry proofs, balance signature, activity
-//! proof, native fee). It is the remaining cryptographic core and is
-//! deliberately absent rather than stubbed: a half-written proof system that
-//! compiles is worse than none, because it invites wiring. Nothing in this
-//! module may be connected to consensus until that exists and is cross-checked
-//! against the oracle.
+//! * [`header`] — the transaction half: `Header::create` for one- and two-coin
+//!   sides (the carry proof included), `Header::create_minted` for the coinbase
+//!   path, and `Header::verify` for both, with the packed form byte-identical to
+//!   the reference's packer. Cross-checked in **both** directions: the reference
+//!   accepts what this engine creates at 1-in/1-out, 2-in/1-out, 1-in/2-out,
+//!   2-in/2-out and minted, and this engine accepts what the reference creates.
+//!
+//! **Not implemented yet:** the activity proof and a native fee field, which
+//! the reference itself does not pack or check (its `delta` is create-only and
+//! unverified), and consensus wiring. Two limits are recorded rather than
+//! papered over: a minted header binds the carry *excess* of its two public
+//! amounts, not the amounts themselves (finding F-LACT-4, see
+//! [`header`]), so an integration must check `pk` against the coins; and
+//! nothing in this module may be connected to consensus before Pass 2 does.
 //!
 //! # Finding F-LACT-2 (resolved)
 //!

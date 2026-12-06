@@ -15,7 +15,7 @@ fn main() {
     let (v_in, v_out) = ([600_000u64, 400_000u64], [700_000u64, 300_000u64]);
     let mut in_coins = Vec::new();
     let mut in_masks = Vec::new();
-    for (i, v) in v_in.iter().enumerate() {
+    for v in v_in.iter() {
         let mut mask = vec![0u8; mask_bytes];
         in_coins.push(Coin::create(&ctx, *v, &mut mask).expect("input coin"));
         in_masks.push(mask);

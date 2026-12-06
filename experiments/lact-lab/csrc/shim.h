@@ -48,6 +48,26 @@ int shim_header_create(void *ctx,
 int shim_header_verify(void *ctx, void *header);
 void shim_header_free(void *header);
 
+/* Creates a minted header: one public coin holding `coinbase`, one
+ * confidential output of `v_out`, and a public change coin of
+ * `coinbase - v_out`. `out_coins` receives two records (the confidential output
+ * and the change), `in_coins` one (filled here by `lactx_mint_coin_create`), and
+ * `out_mask` is one coin's opening, overwritten by the reference's sampler.
+ *
+ * The header blob is zeroed first because the reference never writes the carry
+ * rows a minted header does not use, which would make a stored oracle vector
+ * differ on every run.
+ *
+ * Returns 1 on success (the reference's own convention for this call), 0 when
+ * `v_out > coinbase`, -1 on header-init failure, -2 on a null pointer. */
+int shim_minted_header_create(void *ctx,
+                              void *header,
+                              void *out_coins,
+                              uint8_t *out_mask,
+                              uint64_t v_out,
+                              void *in_coins,
+                              uint64_t coinbase);
+
 size_t shim_store_size(void);
 void shim_store_open(void *store, const uint8_t seed[48], const char *path);
 void shim_store_close(void *store);

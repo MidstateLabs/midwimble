@@ -475,6 +475,63 @@ impl Header {
         })
     }
 
+    /// Creates a minted header: a public amount paid into one confidential
+    /// output, with the remainder minted back as a public change coin.
+    ///
+    /// Mirrors `lactx_minted_header_create` (and `lactx_mint_tx_create`'s shape:
+    /// one input, two outputs). The input coin is a *public* coin holding
+    /// `coinbase` and is created inside the reference; only `out` has an opening.
+    ///
+    /// # Preconditions
+    /// - `out.mask.len() == mask_bytes()`, `out.v <= coinbase`, `coinbase > 0`.
+    ///
+    /// # Postconditions
+    /// - On `Ok`, `verify` succeeds and the header carries `v_in == coinbase`
+    ///   and `v_out == out.v` in the clear.
+    /// - On `Err`, the carry rows are freed before returning.
+    pub fn create_minted(ctx: &LactContext, coinbase: u64, out: &Payment<'_>) -> Result<Self, Error> {
+        if out.mask.len() != mask_bytes() {
+            return Err(Error::new(ErrorKind::Length, "mask length"));
+        }
+        if coinbase == 0 || out.v > coinbase {
+            return Err(Error::new(ErrorKind::Range, "mint above coinbase"));
+        }
+
+        let coin_words = ffi::coin_size().div_ceil(8);
+        // Two outputs: the confidential one, then the public change coin the
+        // reference fills in.
+        let mut out_coins = vec![0u64; coin_words * 2];
+        out.coin.copy_into(&mut out_coins[..coin_words]);
+        let mut in_coins = vec![0u64; coin_words];
+        let mut mask = out.mask.to_vec();
+
+        let mut blob = Blob::new(ffi::header_size());
+        // SAFETY: every buffer is live for the call, the mask is one coin's
+        // opening (the shim casts it to the row type the reference declares),
+        // and the coin arrays are contiguous records of `coin_size()` bytes.
+        let rc = unsafe {
+            ffi::minted_header_create(
+                ctx.as_ptr(),
+                blob.as_mut_ptr(),
+                out_coins.as_mut_ptr() as *mut c_void,
+                mask.as_mut_ptr(),
+                out.v,
+                in_coins.as_mut_ptr() as *mut c_void,
+                coinbase,
+            )
+        };
+        if rc != 1 {
+            // SAFETY: as in `create`; the shim zeroed the header before init.
+            unsafe { ffi::header_free(blob.as_mut_ptr()) };
+            return Err(Error::new(ErrorKind::Rejected, "minted header create"));
+        }
+        Ok(Header {
+            blob,
+            in_len: 1,
+            out_len: 2,
+        })
+    }
+
     /// Verifies the carry, balance and activity proofs.
     ///
     /// # Postconditions

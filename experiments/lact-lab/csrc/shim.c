@@ -102,6 +102,32 @@ int shim_header_verify(void *ctx, void *header) {
     return lactx_header_verify((context_t *)ctx, (header_t *)header);
 }
 
+int shim_minted_header_create(void *ctx,
+                              void *header,
+                              void *out_coins,
+                              uint8_t *out_mask,
+                              uint64_t v_out,
+                              void *in_coins,
+                              uint64_t coinbase) {
+    if (ctx == NULL || header == NULL || out_coins == NULL || out_mask == NULL ||
+        in_coins == NULL) {
+        return -2;
+    }
+    header_t *h = (header_t *)header;
+    /* Zero first: `lactx_header_init` only mallocs, and the minted prover never
+     * touches the rows it does not use (`z1`, `t1`, `t2_hints`), so without this
+     * the packed bytes carry heap garbage. */
+    memset(h, 0, sizeof *h);
+    if (lactx_header_init(h, 2, 1) != 1) {
+        return -1;
+    }
+    memset(h->z1, 0, (size_t)LACTX_L * get_carry_range(2) * sizeof(poly));
+    lactx_mint_coin_create((context_t *)ctx, &((coin_t *)in_coins)[0], coinbase);
+    return lactx_minted_header_create((context_t *)ctx, h, (coin_t *)out_coins,
+                                      (uint8_t(*)[r_BYTES])(void *)out_mask, v_out,
+                                      (coin_t *)in_coins, coinbase);
+}
+
 void shim_header_free(void *header) {
     if (header != NULL) {
         lactx_header_free((header_t *)header);

@@ -74,17 +74,23 @@ prints the medians from `coin::tests::timing_report`. Same host as above.
 | `Coin::create(v = 1)` | **2.82 ms** | 10 | one attempt |
 | `Coin::create(v = u32::MAX)` | **2.80 ms** | 5 | 32 set bits — same cost, see below |
 | `Coin::verify` | **1.63 ms** | 10 | norms, challenge recomputation, `t2` reconstruction |
-| `Header::verify` (2-in/2-out) | **3.62 ms** | 10 | both challenges, `H·s`, `y` and `t2` reconstruction with hints |
-| `Header::create` (1-in/1-out) | **0.50 ms** | 10 | balance signature only — no carry proof at this shape |
+| `Header::verify` (2-in/2-out) | **3.03 ms** | 15 | both challenges, `H·s`, `y` and `t2` reconstruction with hints |
+| `Header::create` (1-in/1-out) | **0.51 ms** | 15 | balance signature only — no carry proof at this shape |
+| `Header::create` (2-in/2-out) | **5.69 ms** (runs: 5.66 – 5.73) | 15 | carry proof + balance signature, one attempt |
+| `Header::create_minted` (public amounts, 1-in/2-out) | **0.87 ms** (runs: 0.86 – 0.87) | 15 | no carry proof: the amounts are public |
+| Minted `Header::verify` | **0.43 ms** | 15 | one signature check plus `u` re-derivation |
 
 Creation cost is now **flat in the value**: popcount 1 and popcount 32 differ by
-0.7 %, inside run-to-run noise.
+0.7 %, inside run-to-run noise. The carry proof costs about 5.2 ms over the
+1-in/1-out shape — it adds three matrix products, 64 carry responses and the
+second-pass `t2` reconciliation, and it is the only part of creation that a
+wallet pays for aggregation.
 
-`Header::verify` costs 3.62 ms against the reference's 2.86 ms for the same
+`Header::verify` costs 3.03 ms against the reference's 2.86 ms for the same
 shape, and the packed form is byte-identical to the reference's packer
-(58,864 bytes at 2-in/2-out). `Header::create` is implemented for balanced
-1-in/1-out transactions (0.50 ms) and the reference accepts what it produces;
-the multi-coin carry path is **gated** — see below.
+(58,864 bytes at 2-in/2-out). `Header::create` covers 1-in/1-out, 2-in/1-out,
+1-in/2-out and 2-in/2-out, `Header::create_minted` covers the coinbase path, and
+the reference accepts all of them — see the interop section below.
 
 ### Why it used to be exponential (finding F-LACT-2, fixed)
 
@@ -139,31 +145,51 @@ with the Rust mask.
 5. Timings moved by up to 40 % between runs depending on host load; treat any
    difference under 50 % as noise.
 
-## Header creation: what is and is not proven
+## Header creation: what is proven, and how
 
-`Header::create` covers balanced 1-in/1-out transactions end to end: `pk`, the
-`sigma` response, `y` and `y_hints`, `x0`, and the wire form. The reference
-verifies the result (`oracle-header-check` -> `ACCEPT`, repack identical), so the
-balance-signature half is interop-clean.
+Creation and verification are cross-checked in **both** directions; a stored
+reference vector only ever proved one.
 
-Two shapes are **not** implemented and return `LactError::Unsupported` rather
-than a witness:
+| Direction | Shape | Command | Result |
+| --- | --- | --- | --- |
+| C → Rust | 2-in/2-out | `lact-shim`: `header::tests::verifies_the_oracle_header` | accept, repack identical |
+| C → Rust | minted (partial, full) | `header::tests::verifies_the_minted_oracle_headers` | accept, repack identical |
+| Rust → C | 2-in/2-out | `header-gen-rust out.bin 2 2` then `oracle-header-check out.bin 2 2` | `ACCEPT`, `repack identical: true` |
+| Rust → C | 2-in/1-out, 1-in/2-out | same, `2 1` / `1 2` | `ACCEPT`, `repack identical: true` |
+| Rust → C | minted (partial, full) | `minted-gen out.bin 1000000 250000` then `oracle-header-check out.bin 1 2` | `ACCEPT`, `repack identical: true` |
 
-- **2-in/2-out and other multi-coin sides.** The carry proof (`set_carries`,
-  `carries_hat`, `d_hat`, `d_hat_p`, `z_hat`, `z_hat_p`, the `R` response and
-  the second-pass `t2` reconciliation) is written but does not reconcile: the
-  recomputed `t2` disagrees with the committed one by more than the hint
-  tolerance, so every attempt is rejected. Diagnosis is localised — 12 of 4,043
-  attempts died at the `R` bound, the rest at `t2_hints` — and
-  `shim_header_verify_trace` is the tool to finish it.
-- **Minted / coinbase headers** (`v_in` or `v_out` non-zero), which the
-  reference builds with a different construction (`lactx_minted_header_create`).
-  `Header::verify` returns `Unsupported` for them, pinned by
-  `wrong_fee_is_rejected`, so a coinbase header can never be mis-verified
-  through the plain path.
+### The multi-coin carry bug (fixed in Pass 1C-3)
 
-Both are honest errors, not silent acceptances. Note also that the carry path
-inherits the F-LACT-2 defect in a second place: the reference clamps a carry
-mask below `alpha - 1` only for zero carry bits, while the response adds a
-`+/-1` challenge term, so its own carry proof rejects with the same
-`0.65^popcount` law. This engine clamps to `alpha - 3` for both branches.
+The carry proof was written but never reconciled, and the handed-down diagnosis
+blamed `t2_hints`. It was not `t2`: the `sigma` half added `invntt` of the `u`
+blinding mask **taken from the normal domain**, while the reference inverts the
+transform it had already taken (`poly_inv_ntt(&s_u.vec[j+D])` where `s_u` is in
+the NTT domain). Inverting an untransformed mask yields a pseudo-random ring
+element, so `sigma` was uniform modulo `q` — measured max 8.79e12 against a bound
+of 261,904 — and every attempt died at the signature-norm check, an instrumented
+run showing `REJECT sigma bound` three times out of three.
+
+The fix is to keep the blinding rows in the domain the reference keeps them in
+(`CarryProof::u_masks`) and invert those. After it, 298 of 300 attempts at
+2-in/2-out succeed; the two rejections are the construction's own tolerance
+(`t2` hints over `CHI = 64`), and the nonce loop re-samples in 5.7 ms. The
+`R`-bound rejection rate expected from the arithmetic (~0.3 % per attempt) is
+well inside that.
+
+### Finding F-LACT-4: a minted header does not bind its plaintext totals
+
+`u` commits to `c_hat_p[j] = c[j] - 2c[j+1] = -(count_bit_j - bit_j(total))`, not
+to the totals. For `[250_000, 750_000]` the low sixteen digits of that quantity
+are all zero, so raising `v_in` by anything in `1..=15` leaves `u`, `x0` and the
+whole proof unchanged — `verify` accepts the tampered header, and so does the
+reference (checked both ways: `+1` accepted, `+16` rejected, `v_out + 1`
+rejected).
+
+What closes the hole in the reference is not the header but the transaction
+layer: the minted change coin is a *public* coin whose commitment is
+`H(binary(coinbase - v_out))`, and `lactx_tx_verify`'s `pk` check across the
+coins fails once the claimed total moves. **Any integration must reproduce that
+check.** `Header::verify` alone is not an amount check for minted headers; the
+limitation is pinned by `header::tests::minted_header_does_not_bind_the_exact_total`
+so it cannot be forgotten, and Pass 2 must bind `v_in` to the coinbase schedule
+and `v_out` to the outputs' commitments before this path goes near consensus.

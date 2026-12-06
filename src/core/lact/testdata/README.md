@@ -67,3 +67,57 @@ verification has no randomness.
 
 **Origami `delta` is not in this fixture** because it is not in the wire format:
 `shim_header_pack` never writes it and `lactx_header_verify` never reads it.
+
+## `oracle_minted.bin` / `oracle_minted_full.bin` (38,384 bytes, 1-in/2-out)
+
+Minted (coinbase) headers produced by the pinned C reference through
+`lactx_minted_header_create`, packed with `shim_header_pack`. Both carry
+`v_in = 1,000,000`; the first pays 250,000 out confidentially and mints the
+750,000 change back as a public coin, the second mints the whole coinbase
+account (`v_out == v_in`, change zero). Every minted header carries both amounts
+in the clear, so "coinbase" and "fee-paying" differ in the ratio, not in which
+field is non-zero.
+
+```sh
+cd experiments/lact-lab
+CARGO_TARGET_DIR=$HOME/.cargo-target-lab cargo run --release --bin minted-header-gen -- \
+  ../../src/core/lact/testdata/oracle_minted.bin 1000000 250000
+CARGO_TARGET_DIR=$HOME/.cargo-target-lab cargo run --release --bin minted-header-gen -- \
+  ../../src/core/lact/testdata/oracle_minted_full.bin 1000000 1000000
+```
+
+`shim_minted_header_create` zeroes the header before `lactx_header_init` because
+the minted prover never writes the carry rows it does not use (`z1`, `t1`,
+`t2_hints`): without that, the packed bytes would carry heap garbage and differ
+on every run. With it, the fixture is a function of the amounts and the masks
+alone — the record still is not reproducible byte for byte (the output coin's
+mask comes from `RAND_bytes`), and it stays valid because verification has no
+randomness.
+
+The other direction — the reference verifying a header **this** engine produced —
+is what closes interop, and is a separate command per direction:
+
+```sh
+# rust -> C, plain: 2-in/2-out and both mixed shapes
+cd ~/lact-shim
+CARGO_TARGET_DIR=$HOME/.cargo-target-shim cargo run --release --bin header-gen-rust -- /tmp/h22.bin 2 2
+CARGO_TARGET_DIR=$HOME/.cargo-target-shim cargo run --release --bin header-gen-rust -- /tmp/h21.bin 2 1
+cd ~/midwimble-base/experiments/lact-lab
+CARGO_TARGET_DIR=$HOME/.cargo-target-lab cargo run --release --bin oracle-header-check -- /tmp/h22.bin 2 2
+CARGO_TARGET_DIR=$HOME/.cargo-target-lab cargo run --release --bin oracle-header-check -- /tmp/h21.bin 2 1
+
+# rust -> C, minted
+cd ~/lact-shim
+CARGO_TARGET_DIR=$HOME/.cargo-target-shim cargo run --release --bin minted-gen -- /tmp/m.bin 1000000 250000
+cd ~/midwimble-base/experiments/lact-lab
+CARGO_TARGET_DIR=$HOME/.cargo-target-lab cargo run --release --bin oracle-header-check -- /tmp/m.bin 1 2
+
+# C -> rust (the stored fixtures above)
+cd ~/lact-shim
+CARGO_TARGET_DIR=$HOME/.cargo-target-shim cargo run --release --bin minted-check -- /tmp/c_minted.bin
+```
+
+All six commands print `ACCEPT` (or `reference verify: ACCEPT`) with
+`repack identical: true`. `oracle-header-check` takes the shape because the
+packed length depends on it: a minted header is `Header::packed_len(1, 2)`, the
+same 38,384 bytes as a plain 1-in/2-out header.
