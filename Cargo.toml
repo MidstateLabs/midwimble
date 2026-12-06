@@ -50,6 +50,14 @@ argon2 = "0.5"
 bip39 = "2"
 bech32 = "0.11"
 
+# ── LACT+ PQ credentials (FIPS 203 / FIPS 204) ──────────────────────────────
+# Pure Rust, no C, no build script, no `unsafe` in `core::lact`. Pinned to the
+# RustCrypto implementations of ML-KEM-768 and ML-DSA-65; default features are
+# off so the tree buys the algorithms and not an RNG stack this crate does not
+# use (key generation and signing are seeded deterministically instead).
+ml-kem = { version = "0.3", default-features = false }
+ml-dsa = { version = "0.1", default-features = false }
+
 # ── node (from midstate) ───────────────────────────────────────────────────
 libp2p = { version = "0.56", optional = true, features = [
     "tokio", "tcp", "quic", "noise", "yamux", "request-response", "kad",

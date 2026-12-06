@@ -37,12 +37,20 @@
 //!   folds them into `pk`, which the header signs. Strictly stronger than the
 //!   reference, whose transaction layer binds the coin set instead.
 //!
+//! * [`stealth`] — the delivery and authority layer: ML-KEM-768 encapsulation
+//!   keys and ML-DSA-65 spend keys derived from one master seed, a 3,137-byte
+//!   address, a 196-byte sealed opening, and the signature every spend carries.
+//!   It is where the design's hardest trade-off is recorded: ML-DSA has no
+//!   public-key rerandomisation, so a payer-computable one-time key would hand
+//!   the *payer* the spend key. Outputs therefore carry the address's static
+//!   spend key, which costs output linkability for a reused address and buys
+//!   recipient-only spending.
+//!
 //! **Not implemented yet:** the activity proof (the reference's `delta` is
-//! create-only and never verified), the quantum-spend verification for the
-//! ML-KEM/ML-DSA slots — populated slots return [`LactError::Unsupported`], not
-//! `Ok` — and block-body wiring. [`tx`] coexists with the legacy path as a
-//! parallel, versioned envelope; nothing in this module may be connected to
-//! consensus before the integration pass says so.
+//! create-only and never verified), block-body wiring, and wallet-side scanning.
+//! [`tx`] coexists with the legacy path as a parallel, versioned envelope;
+//! nothing in this module may be connected to consensus before the integration
+//! pass says so.
 //!
 //! # Finding F-LACT-2 (resolved)
 //!
@@ -67,6 +75,7 @@ pub mod ntt;
 pub mod pack;
 pub mod params;
 pub mod shake;
+pub mod stealth;
 pub mod tx;
 
 pub use coin::{Coin, LactContext};

@@ -216,7 +216,9 @@ and `v_out` to the outputs' commitments before this path goes near consensus.
 Those totals are pinned by tests (`transfer_with_a_fee_round_trips`,
 `two_in_two_out_transfer_verifies`, `coinbase_round_trips`) rather than computed
 in prose, so a change to the layout fails the suite instead of quietly inflating
-blocks.
+blocks. They are the *unpopulated* sizes: with the PQ credentials filled in the
+same transactions are 115,837 / 150,610 / 110,576 bytes — see *PQ credentials
+(Pass 2B)* below.
 
 Inputs are 5,796 bytes — 32-byte outpoint plus the 5,760-byte commitment — not a
 whole 31,568-byte coin, because the header only ever needs `u` from an input: the
@@ -253,3 +255,55 @@ account, `H(binary(v_in - v_out))` for the change — and folded into `pk`, whic
 is what `x0` signs. The reference instead takes the change commitment from the
 transaction's own records, so it binds the coin set, not the claimed totals.
 Ours is strictly stronger.
+
+## PQ credentials (Pass 2B)
+
+ML-KEM-768 and ML-DSA-65 are the RustCrypto `ml-kem 0.3` / `ml-dsa 0.1` crates,
+pure Rust, no build script, built with `default-features = false` (key
+generation and signing are seeded, so no RNG stack is linked). Same host, same
+method: `cargo test --release --lib tx::tests::timing_report -- --nocapture`,
+15 reps.
+
+| Operation | Median | Reps | Notes |
+| --- | --- | --- | --- |
+| ML-KEM-768 encapsulate + seal a 196-byte opening | **0.13 ms** | 15 | includes the SHAKE key/nonce derivation and ChaCha20-Poly1305 |
+| ML-KEM-768 decapsulate + open | **0.25 ms** | 15 | recipient side, including the AEAD tag check |
+| ML-DSA-65 sign (32-byte digest) | **0.90 ms** | 15 | deterministic, no rejection loop |
+| ML-DSA-65 verify | **0.38 ms** | 15 | |
+| Signed `LactTx::verify` (1-in/2-out, fee) | **5.76 ms** (runs 5.75 – 5.78) | 15 | 1 signature + 1 coin proof + both header challenges |
+| Signed `LactTx::verify` (2-in/2-out) | **9.30 ms** (runs 9.24 – 9.31) | 15 | 2 signatures + 2 coin proofs |
+| Coinbase `LactTx::verify` | **2.30 ms** (runs 2.30 – 2.30) | 15 | no input signature: the mint account is public |
+
+The credential layer is cheap against the proofs it authorises: ~0.4 ms of
+verification on a 5.7 ms transaction, and ~0.9 ms to sign against ~3.5 ms to
+prove. Key generation is the one expensive operation, at ~1 ms per ML-DSA key —
+which is why a wallet derives its address once and caches it rather than per
+transaction.
+
+### Wire sizes with the slots populated
+
+| Record | Bytes | Composition |
+| --- | ---: | --- |
+| 1-in/2-out transfer (payment + fee) | **115,837** | 12 + 38,384 header + 11,057 input + 34,810 payment + 20,574 fee coin |
+| 2-in/2-out transfer | **150,610** | 12 + 58,864 header + 2 × 11,057 + 2 × 34,810 |
+| coinbase | **110,576** | one delivery (3,236 B of slots) and one public change coin |
+
+An input grew from 5,796 to **11,057** bytes (commitment 5,760 + spend key 1,952
++ signature 3,309 + tags); a confidential output from 31,574 to **34,810**
+(ciphertext 1,088 + sealed opening 196 + spend key 1,952). A public output stays
+at 31,574: it has nothing to deliver.
+
+Against a legacy payment's ~4,600 weight, a 1-in/2-out PQ transaction is **~25×
+in bytes**, of which 8,497 are credentials. That is the number the fee model has
+to price; `MAX_TX_WEIGHT = 10,000` cannot cover one such transaction, let alone a
+block of them.
+
+### The address does not fit a QR code
+
+A `PqAddress` is `version ‖ ek ‖ pk` = **3,137 bytes**: 1,184 for ML-KEM-768 and
+1,952 for ML-DSA-65. bech32m cannot encode it — BIP-173 caps an encoded string at
+1,023 characters and this needs 5,031 — so the canonical form is binary with a
+6,278-character `mwpq<hex>` text form. Every QR-based flow in the wallet pass
+needs a different delivery mechanism (on-chain pointer or registry commitment).
+This is FIPS 204's key size expressing itself as a usability cost, not a design
+choice that can be tuned away.
