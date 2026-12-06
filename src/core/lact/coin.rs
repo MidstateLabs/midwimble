@@ -120,6 +120,7 @@ impl Drop for Opening {
 ///
 /// Exists as the unit of confidential value. Its fields mirror the reference's
 /// `coin_t`, which is what makes the packed form byte-compatible.
+#[derive(Clone)]
 pub struct Coin {
     /// Challenge `x2 = H(u, t1, t2)`, 48 bytes.
     pub x2: [u8; X2_LEN],

@@ -193,3 +193,63 @@ check.** `Header::verify` alone is not an amount check for minted headers; the
 limitation is pinned by `header::tests::minted_header_does_not_bind_the_exact_total`
 so it cannot be forgotten, and Pass 2 must bind `v_in` to the coinbase schedule
 and `v_out` to the outputs' commitments before this path goes near consensus.
+
+## The transaction envelope (Pass 2A)
+
+`core::lact::tx` ties a header to the coins it moves. Same host, same method:
+`cargo test --release --lib tx::tests::timing_report -- --nocapture`, 15 reps.
+
+| Operation | Median | Reps | Notes |
+| --- | --- | --- | --- |
+| `LactTx::transfer` (1-in/2-out, payment + fee) | **3.53 ms** | 15 | one-sided carry proof (two outputs), no re-verification |
+| `LactTx::verify` (same shape) | **3.80 ms** | 15 | two header challenges + one coin range proof + one public coin |
+| `LactTx::verify` (coinbase) | **2.30 ms** | 15 | minted path: signature check, `u` re-derivation, both derived commitments |
+| `LactTx::verify` (2-in/2-out, no fee) | **6.25 ms** | 15 | widest plain shape: two coin range proofs + both header challenges |
+
+### Wire size, and why the fee model cannot be reused
+
+| Record | Bytes | Composition |
+| --- | ---: | --- |
+| 1-in/2-out transfer (or a coinbase) | **107,340** | 12 prefix + 38,384 header + 5,796 input + 2 × 31,574 outputs |
+| 2-in/2-out transfer | **133,616** | 12 + 58,864 header + 2 × 5,796 inputs + 2 × 31,574 outputs |
+
+Those totals are pinned by tests (`transfer_with_a_fee_round_trips`,
+`two_in_two_out_transfer_verifies`, `coinbase_round_trips`) rather than computed
+in prose, so a change to the layout fails the suite instead of quietly inflating
+blocks.
+
+Inputs are 5,796 bytes — 32-byte outpoint plus the 5,760-byte commitment — not a
+whole 31,568-byte coin, because the header only ever needs `u` from an input: the
+range proof was checked when the coin was created. That is the one place this
+envelope is cheaper than the reference's transaction, which re-carries full coin
+records.
+
+`MAX_TX_WEIGHT` is 10,000 and an ordinary legacy payment is ~4,600 weight, so a
+107 KB PQ transaction is **~23× a legacy payment** in bytes. Reusing the legacy
+weight scale would let a max-weight block carry ~1 GB of coins. The credential
+needs its own per-byte weight, charged everywhere the total is computed (block
+limit, per-transaction limit, mempool budget, wallet estimate) — the same
+argument the ML-DSA size note makes, with bigger numbers.
+
+### Finding F-LACT-4, closed at the envelope
+
+The header-level gap (see above) is closed in `LactTx::verify`, and the tests say
+so in the strongest available form:
+
+- `f_lact4_inflated_mint_total_is_rejected` asserts that
+  `tx.header.verify(...)` **still succeeds** for `v_in + 1, +2, +15` — the
+  finding, demonstrated — while `tx.verify(...)` returns `InvalidProof`.
+- `f_lact4_rederived_envelope_is_rejected` covers an attacker who controls the
+  envelope and re-derives the account and change commitments from the inflated
+  total: `pk` still disagrees with the signed value, so the transaction fails.
+- `f_lact4_moved_output_amount_is_rejected` does the same for `v_out + 1` and
+  `v_out + 32`, where the second is the shift that the carry vector cannot see at
+  all.
+- `f_lact4_survives_a_wire_round_trip` moves `v_in` by one byte in the packed
+  envelope, decodes it, and gets the same refusal.
+
+The mechanism: both public commitments are *derived* — `H(binary(v_in))` for the
+account, `H(binary(v_in - v_out))` for the change — and folded into `pk`, which
+is what `x0` signs. The reference instead takes the change commitment from the
+transaction's own records, so it binds the coin set, not the claimed totals.
+Ours is strictly stronger.

@@ -619,7 +619,7 @@ fn shake_seed(input: &[u8]) -> [u8; SEED_LEN] {
 ///
 /// # Postconditions
 /// - Returns exactly `polys.len() * packed_len(bound)` bytes.
-fn pack_vec(polys: &[Poly], bound: usize) -> Result<Vec<u8>, LactError> {
+pub(crate) fn pack_vec(polys: &[Poly], bound: usize) -> Result<Vec<u8>, LactError> {
     let w = packed_len(bound);
     let mut out = vec![0u8; w * polys.len()];
     for (i, p) in polys.iter().enumerate() {

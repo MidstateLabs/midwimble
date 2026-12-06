@@ -1,0 +1,1347 @@
+//! LACT+ transaction envelope: coins in, coins out, one balance header.
+//!
+//! Exists because a header is not a transaction. [`Header`] proves that two
+//! sides of *some* coin set balance, non-negative and digit by digit, but it
+//! says nothing about which coins those are, what the fee was, or how the
+//! recipient is to find the output. This module ties the header to concrete
+//! commitments and carries the two slots the quantum-spend pass fills in: the
+//! ML-KEM-768 ciphertext that delivers an opening to its recipient, and the
+//! ML-DSA-65 key that authorises spending an output.
+//!
+//! # Where this sits, and how it coexists with legacy transactions
+//!
+//! Midwimble's legacy path is `mw::Transaction` inside a [`Batch`]: Pedersen
+//! commitments, Schnorr owner keys, kernel excess. Nothing here touches it —
+//! the legacy wire formats and golden vectors are unchanged by design, and the
+//! two paths never share a struct, a tag or a length.
+//!
+//! [`Batch`]: crate::core::types::Batch
+//!
+//! Coexistence is by **parallel envelope plus state-key compatibility**:
+//!
+//! - The UTXO map is already keyed by a 32-byte outpoint (`types::Point32`), so
+//!   a LACT+ output id fits beside a Pedersen commitment without re-keying the
+//!   accumulator. What a PQ output needs and a legacy one does not is its own
+//!   *record* (31,568 bytes of coin against 100-odd bytes of output), which is a
+//!   storage decision, not a format collision.
+//! - This envelope carries its own `version` byte and `kind` tag, so a decoder
+//!   can tell a PQ transaction from a legacy one before it parses anything else,
+//!   and a later version can add fields without re-reading old blocks.
+//! - A block body would carry `Vec<LactTx>` in a *new* batch version rather than
+//!   inside `TxBody`. That is deliberate: `…metadata.v1` hashes are consensus,
+//!   so retro-fitting a new output shape into them would re-hash history. The
+//!   block plumbing is a later pass; this pass proves the envelope and its
+//!   verifier on their own.
+//!
+//! # What `verify` proves, and what it deliberately does not
+//!
+//! `verify` is self-contained: it checks every output's range proof, both header
+//! challenges, and that the header's signed `pk` is exactly the sum of the
+//! commitments the transaction claims to move. It does **not** check, and must
+//! not be read as checking:
+//!
+//! - **That an input is unspent.** LACT+ keeps no spent set; the same commitment
+//!   twice in one header is arithmetically sound. The ledger rejects the replay,
+//!   which is why [`LactInput::outpoint`] is in the envelope.
+//! - **That an input's `u` is the commitment the chain holds.** The rows are
+//!   carried so the header verifies without state. Consensus must use its own
+//!   copy from the UTXO set — the same split the reference makes.
+//! - **That a spend authorisation is valid.** The ML-DSA-65 slots exist in the
+//!   wire format and are length-checked; verifying them is the quantum-spend
+//!   pass, so a non-empty slot returns [`LactError::Unsupported`] rather than a
+//!   false `Ok`.
+//!
+//! # Fees
+//!
+//! The construction balances exactly — the reference returns 0 when the two
+//! sides differ — so a fee cannot be implicit. It is a **public output**: the
+//! fee coin is `H(binary(fee))`, a mint coin whose value anyone can recompute.
+//! [`LactTx::fee`] is the plaintext amount and [`LactTx::verify`] checks the two
+//! agree, so the miner is paid exactly `fee` and no witness can redirect it.
+//!
+//! The cost is a shape limit worth stating plainly: a side holds at most
+//! [`MAX_ADDITIONS`] coins, so a fee consumes an output slot. A two-recipient
+//! payment therefore pays no fee in the same header; a wallet that must pay one
+//! folds the fee into an output or splits the transaction.
+//!
+//! # Minted transactions and finding F-LACT-4
+//!
+//! A minted header commits to `c_hat_p[j] = c_j - 2c_{j+1}`, the carry *excess*
+//! of its two plaintext amounts, which is invariant under moving up to `2^k - 1`
+//! between them when the low `k` bits of one are zero: on its own, the header
+//! accepts `v_in + 1 … + 15`. This envelope closes that by **deriving** both
+//! public commitments from the plaintext amounts — the account coin
+//! `H(binary(v_in))` and the change coin `H(binary(v_in - v_out))` — and folding
+//! *those* into `pk`. `pk` is what the header's signature covers, so a moved
+//! amount no longer matches and the transaction is refused. The reference does
+//! not do this: `lactx_tx_verify` takes the change coin's commitment from the
+//! transaction's own records, so it binds the coin *set* rather than the claimed
+//! totals. Ours is strictly stronger, and pinned by
+//! `f_lact4_*` in this module's tests.
+
+use crate::core::lact::coin::{unpack_vec, Coin, LactContext, Opening};
+use crate::core::lact::header::{pack_vec, CoinRef, Header, MAX_ADDITIONS};
+use crate::core::lact::ntt::{highbits, reduce_exact, roundup_poly, Poly};
+use crate::core::lact::params::{
+    D, M, MASK_ROW_BYTES, N, PACKED_COIN_BYTES, PACKED_U_BYTES, RANK, U_BOUND_BYTE, U_ERROR,
+};
+use crate::core::lact::shake::shake256;
+use crate::core::lact::{LactError, RngCore};
+
+/// Wire version of this envelope.
+///
+/// Exists so a decoder rejects a record it does not understand instead of
+/// guessing, and so a later pass can add fields under `2` while old blocks keep
+/// reading as `1`.
+pub const LACT_TX_VERSION: u8 = 1;
+
+/// Maximum inputs in one transaction — the header's [`MAX_ADDITIONS`].
+pub const MAX_TX_INPUTS: usize = MAX_ADDITIONS;
+
+/// Maximum outputs in one transaction.
+pub const MAX_TX_OUTPUTS: usize = MAX_ADDITIONS;
+
+/// ML-KEM-768 ciphertext length (FIPS 203).
+pub const MLKEM768_CT_BYTES: usize = 1_088;
+
+/// ML-DSA-65 public key length (FIPS 204).
+pub const MLDSA65_PK_BYTES: usize = 1_952;
+
+/// ML-DSA-65 signature length.
+pub const MLDSA65_SIG_BYTES: usize = 3_309;
+
+/// An opening as it travels to its recipient: nonce, sealed `value ‖ mask`, tag.
+///
+/// The plaintext is `8 + (M - D) * MASK_ROW_BYTES` bytes — 168 here — and the
+/// seal is AES-256-GCM-shaped: 12-byte nonce, ciphertext of the same length as
+/// the plaintext, 16-byte tag. The quantum-spend pass chooses the AEAD; the
+/// length is fixed here so the wire format does not move.
+pub const OPENING_PAYLOAD_BYTES: usize = 12 + (8 + (M - D) * MASK_ROW_BYTES) + 16;
+
+/// Largest opaque slot the decoder will accept, so every length is bounded
+/// before it is used.
+const MAX_SLOT_BYTES: usize = MLDSA65_SIG_BYTES;
+
+/// Bytes before the header in the envelope: version, kind, counts, fee.
+const PREFIX_BYTES: usize = 1 + 1 + 1 + 1 + 8;
+
+/// The outpoint naming the minted-coin account a coinbase input draws on.
+///
+/// A coinbase transaction spends from an account, not a UTXO: the account's
+/// commitment is `H(binary(total))`, derivable and therefore never stored.
+pub const COINBASE_ACCOUNT_OUTPOINT: [u8; 32] = [0u8; 32];
+
+/// An all-zero opening row set, used for public coins that have no mask.
+const NO_MASK: [[u8; MASK_ROW_BYTES]; M - D] = [[0u8; MASK_ROW_BYTES]; M - D];
+
+/// Which statement the envelope makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LactKind {
+    /// Inputs and outputs balance exactly; both totals stay hidden.
+    Transfer,
+    /// A public minted total pays one confidential output and returns the rest
+    /// as a public change coin; [`Header::v_in`] and [`Header::v_out`] carry
+    /// both amounts in the clear.
+    Coinbase,
+}
+
+impl LactKind {
+    /// The byte this kind occupies on the wire.
+    ///
+    /// # Postconditions
+    /// - Returns 0 for [`LactKind::Transfer`], 1 for [`LactKind::Coinbase`].
+    pub fn tag(self) -> u8 {
+        match self {
+            LactKind::Transfer => 0,
+            LactKind::Coinbase => 1,
+        }
+    }
+
+    /// Decodes the wire tag.
+    ///
+    /// # Postconditions
+    /// - `Err(Range)` for any byte that is not a defined kind.
+    fn from_tag(tag: u8) -> Result<LactKind, LactError> {
+        match tag {
+            0 => Ok(LactKind::Transfer),
+            1 => Ok(LactKind::Coinbase),
+            _ => Err(LactError::Range),
+        }
+    }
+}
+
+/// Human-readable name of a kind, for diagnostics and tests.
+impl core::fmt::Display for LactKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            LactKind::Transfer => "transfer",
+            LactKind::Coinbase => "coinbase",
+        })
+    }
+}
+
+/// A coin being spent: its outpoint, its commitment rows and its opening.
+///
+/// Exists instead of a whole [`Coin`] because the header only ever needs `u`
+/// from an input: the range proof was checked when the coin was created, and
+/// re-carrying 31,568 bytes to recompute one sum would be most of the
+/// transaction's weight.
+pub struct SpendRef<'a> {
+    /// Identifier of the UTXO in the ledger's view. Not used by the proof.
+    pub outpoint: [u8; 32],
+    /// Commitment rows, `RANK` polynomials.
+    pub u: &'a [Poly],
+    /// The amount this coin commits to.
+    pub value: u64,
+    /// The opening that makes `u` open to `value`.
+    pub mask: &'a [[u8; MASK_ROW_BYTES]; M - D],
+}
+
+/// An output being created: the coin and the opening the header signs over.
+pub struct PayRef<'a> {
+    /// The coin as it will sit in the UTXO set.
+    pub coin: &'a Coin,
+    /// Its opening, also the plaintext the quantum-spend pass seals for the
+    /// recipient.
+    pub opening: &'a Opening,
+}
+
+/// One input on the wire.
+pub struct LactInput {
+    /// The UTXO this input spends. The verifier does not use it; the ledger
+    /// does, which is why it is in the envelope rather than implicit.
+    pub outpoint: [u8; 32],
+    /// Commitment rows of the coin being spent (`RANK`), so the header's `pk`
+    /// can be recomputed without state.
+    pub u: Vec<Poly>,
+    /// ML-DSA-65 spend key; empty until the quantum-spend pass fills it.
+    pub spend_pk: Vec<u8>,
+    /// ML-DSA-65 signature over the transaction digest; empty until then.
+    pub spend_sig: Vec<u8>,
+}
+
+/// One output on the wire.
+pub struct LactOutput {
+    /// The coin, range-proved and self-verifying.
+    pub coin: Coin,
+    /// ML-KEM-768 ciphertext carrying the shared secret; empty until the
+    /// quantum-spend pass.
+    pub kem_ct: Vec<u8>,
+    /// Sealed opening for the recipient; empty until then.
+    pub payload: Vec<u8>,
+    /// ML-DSA-65 one-time spend key the recipient's stealth address commits to;
+    /// empty until then.
+    pub spend_pk: Vec<u8>,
+}
+
+/// A LACT+ transaction: the envelope that makes a header mean something.
+pub struct LactTx {
+    /// Transfer or coinbase.
+    pub kind: LactKind,
+    /// Public fee in base units; zero for [`LactKind::Coinbase`].
+    pub fee: u64,
+    /// Coins being spent.
+    pub inputs: Vec<LactInput>,
+    /// Coins being created.
+    pub outputs: Vec<LactOutput>,
+    /// The balance header over exactly these commitments.
+    pub header: Header,
+}
+
+/// Commitment rows of a public mint coin holding `value`.
+///
+/// # Postconditions
+/// - Returns `RANK` rows, the reference's `lactx_mint_coin_create`.
+fn mint_u(ctx: &LactContext, value: u64) -> Vec<Poly> {
+    Coin::mint(ctx, value).u
+}
+
+/// Folds `RANK` commitment rows into `acc` with `sign`, unreduced.
+///
+/// # Preconditions
+/// - `acc` and `rows` both hold `RANK` polynomials.
+fn add_rows(acc: &mut [Poly], rows: &[Poly], sign: i64) {
+    for (a, r) in acc.iter_mut().zip(rows.iter()) {
+        for i in 0..N {
+            a[i] += sign * r[i];
+        }
+    }
+}
+
+/// Rejects an opaque slot that is neither empty nor a canonical length.
+///
+/// # Postconditions
+/// - `Ok(())` when the slot is empty.
+/// - `Err(Unsupported)` when it is a canonical length: the slot is well formed,
+///   the verification for it is not implemented yet.
+/// - `Err(Length)` for any other length.
+fn check_slot(bytes: &[u8], canonical: &[usize]) -> Result<(), LactError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if canonical.contains(&bytes.len()) {
+        return Err(LactError::Unsupported);
+    }
+    Err(LactError::Length)
+}
+
+impl LactTx {
+    /// Builds a transfer: `spends` in, `pays` out, `fee` to the miner.
+    ///
+    /// Mirrors `lactx_header_create` plus the fee convention in the module
+    /// docs: the fee is a public output, so it occupies an output slot.
+    ///
+    /// # Preconditions
+    /// - One or two coins per side, and `sum(spends) == sum(pays) + fee`.
+    /// - `pays.len() + (fee > 0)` is at most [`MAX_TX_OUTPUTS`].
+    ///
+    /// # Postconditions
+    /// - On `Ok`, `verify` accepts the transaction and the pinned reference
+    ///   accepts its header.
+    /// - On `Err(Range)`, the two sides do not balance.
+    /// - On `Err(Count)`, the shape does not fit the construction.
+    pub fn transfer(
+        ctx: &LactContext,
+        spends: &[SpendRef<'_>],
+        pays: &[PayRef<'_>],
+        fee: u64,
+        rng: &mut impl RngCore,
+    ) -> Result<LactTx, LactError> {
+        if spends.is_empty() || spends.len() > MAX_TX_INPUTS || pays.is_empty() {
+            return Err(LactError::Count);
+        }
+        let out_len = pays.len() + usize::from(fee > 0);
+        if out_len > MAX_TX_OUTPUTS {
+            return Err(LactError::Count);
+        }
+        for s in spends {
+            if s.u.len() != RANK {
+                return Err(LactError::Length);
+            }
+        }
+        let total_in: u64 = spends.iter().map(|s| s.value).sum();
+        let total_out: u64 = pays
+            .iter()
+            .map(|p| p.opening.value)
+            .sum::<u64>()
+            .checked_add(fee)
+            .ok_or(LactError::Range)?;
+        if total_in != total_out {
+            return Err(LactError::Range);
+        }
+
+        // The fee coin is a real output: the header balances over it, so the
+        // miner's payment is proved rather than implied.
+        let fee_coin = if fee > 0 { Some(Coin::mint(ctx, fee)) } else { None };
+        let ins: Vec<CoinRef<'_>> = spends
+            .iter()
+            .map(|s| CoinRef { u: s.u, value: s.value, mask: s.mask })
+            .collect();
+        let mut outs: Vec<CoinRef<'_>> = pays
+            .iter()
+            .map(|p| CoinRef {
+                u: &p.coin.u,
+                value: p.opening.value,
+                mask: &p.opening.mask,
+            })
+            .collect();
+        if let Some(ref c) = fee_coin {
+            outs.push(CoinRef { u: &c.u, value: fee, mask: &NO_MASK });
+        }
+
+        let header = Header::create(ctx, &ins, &outs, rng)?;
+        drop(outs);
+
+        let mut outputs: Vec<LactOutput> = pays
+            .iter()
+            .map(|p| LactOutput {
+                coin: p.coin.clone(),
+                kem_ct: Vec::new(),
+                payload: Vec::new(),
+                spend_pk: Vec::new(),
+            })
+            .collect();
+        if let Some(c) = fee_coin {
+            outputs.push(LactOutput {
+                coin: c,
+                kem_ct: Vec::new(),
+                payload: Vec::new(),
+                spend_pk: Vec::new(),
+            });
+        }
+
+        Ok(LactTx {
+            kind: LactKind::Transfer,
+            fee,
+            inputs: spends
+                .iter()
+                .map(|s| LactInput {
+                    outpoint: s.outpoint,
+                    u: s.u.to_vec(),
+                    spend_pk: Vec::new(),
+                    spend_sig: Vec::new(),
+                })
+                .collect(),
+            outputs,
+            header,
+        })
+    }
+
+    /// Builds a coinbase transaction: `total` minted, one confidential output of
+    /// `pay.opening.value`, the rest returned as a public change coin.
+    ///
+    /// Mirrors `lactx_minted_header_create`. The change is public by
+    /// construction, which is what lets a verifier recompute `pk` from the
+    /// plaintext amounts and so refuse an inflated `v_in` — see the module docs.
+    ///
+    /// # Preconditions
+    /// - `total > 0` and `pay.opening.value <= total`.
+    ///
+    /// # Postconditions
+    /// - On `Ok`, `verify` accepts the transaction and the pinned reference
+    ///   accepts its header.
+    /// - On `Err(Range)`, the output exceeds the minted total.
+    pub fn coinbase(
+        ctx: &LactContext,
+        total: u64,
+        pay: &PayRef<'_>,
+        rng: &mut impl RngCore,
+    ) -> Result<LactTx, LactError> {
+        if pay.opening.value > total {
+            return Err(LactError::Range);
+        }
+        let out = CoinRef {
+            u: &pay.coin.u,
+            value: pay.opening.value,
+            mask: &pay.opening.mask,
+        };
+        let header = Header::create_minted(ctx, total, &out, rng)?;
+        let change = Coin::mint(ctx, total - pay.opening.value);
+
+        Ok(LactTx {
+            kind: LactKind::Coinbase,
+            fee: 0,
+            inputs: vec![LactInput {
+                outpoint: COINBASE_ACCOUNT_OUTPOINT,
+                u: mint_u(ctx, total),
+                spend_pk: Vec::new(),
+                spend_sig: Vec::new(),
+            }],
+            outputs: vec![
+                LactOutput {
+                    coin: pay.coin.clone(),
+                    kem_ct: Vec::new(),
+                    payload: Vec::new(),
+                    spend_pk: Vec::new(),
+                },
+                LactOutput {
+                    coin: change,
+                    kem_ct: Vec::new(),
+                    payload: Vec::new(),
+                    spend_pk: Vec::new(),
+                },
+            ],
+            header,
+        })
+    }
+
+    /// Verifies the transaction against the given parameters.
+    ///
+    /// # Preconditions
+    /// - The transaction came from `from_bytes` or a trusted constructor.
+    ///
+    /// # Postconditions
+    /// - `Ok(())` only if every output's range proof holds, the header verifies,
+    ///   and `pk` equals the sum of the commitments the envelope moves.
+    /// - `Err(InvalidProof)` for any proof-level failure, including a minted
+    ///   amount that does not match its derived commitments.
+    /// - `Err(Unsupported)` when a quantum-spend slot is populated: the slot is
+    ///   well formed but its signature is not checked yet.
+    pub fn verify(&self, ctx: &LactContext) -> Result<(), LactError> {
+        self.check_shape()?;
+        self.header.verify(ctx)?;
+        match self.kind {
+            LactKind::Transfer => self.verify_transfer(ctx),
+            LactKind::Coinbase => self.verify_coinbase(ctx),
+        }
+    }
+
+    /// Checks the envelope's internal consistency, before any proof work.
+    ///
+    /// # Postconditions
+    /// - `Ok(())` exactly when counts, tags and slot lengths agree with the
+    ///   header and with each other.
+    fn check_shape(&self) -> Result<(), LactError> {
+        if self.inputs.is_empty()
+            || self.inputs.len() > MAX_TX_INPUTS
+            || self.outputs.is_empty()
+            || self.outputs.len() > MAX_TX_OUTPUTS
+        {
+            return Err(LactError::Count);
+        }
+        if self.header.in_len != self.inputs.len() || self.header.out_len != self.outputs.len() {
+            return Err(LactError::Length);
+        }
+        for i in &self.inputs {
+            if i.u.len() != RANK {
+                return Err(LactError::Length);
+            }
+            check_slot(&i.spend_pk, &[MLDSA65_PK_BYTES])?;
+            check_slot(&i.spend_sig, &[MLDSA65_SIG_BYTES])?;
+        }
+        for o in &self.outputs {
+            check_slot(&o.kem_ct, &[MLKEM768_CT_BYTES])?;
+            check_slot(&o.payload, &[OPENING_PAYLOAD_BYTES])?;
+            check_slot(&o.spend_pk, &[MLDSA65_PK_BYTES])?;
+        }
+        match self.kind {
+            LactKind::Coinbase => {
+                if self.inputs.len() != 1 || self.outputs.len() != 2 {
+                    return Err(LactError::Count);
+                }
+                if self.fee != 0
+                    || self.header.v_in == 0
+                    || self.header.v_out == 0
+                    || self.header.v_out > self.header.v_in
+                {
+                    return Err(LactError::InvalidProof);
+                }
+            }
+            LactKind::Transfer => {
+                // A minted header proves a different statement; refusing it here
+                // keeps one envelope from meaning two things.
+                if self.header.v_in != 0 || self.header.v_out != 0 {
+                    return Err(LactError::InvalidProof);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Recomputes `pk` from the envelope's commitments and compares it with the
+    /// header's signed copy.
+    ///
+    /// # Preconditions
+    /// - `acc` holds `Σ out.u - Σ in.u` (plus `header.u` where the shape needs
+    ///   it), unreduced.
+    ///
+    /// # Postconditions
+    /// - `Ok(())` iff the rounded high bits equal `header.pk` row for row, the
+    ///   reference's `lactx_tx_verify` comparison.
+    fn check_pk(&self, acc: &mut [Poly]) -> Result<(), LactError> {
+        for row in acc.iter_mut() {
+            roundup_poly(row, U_ERROR);
+            reduce_exact(row);
+            for c in row.iter_mut() {
+                *c = highbits(*c, U_ERROR);
+            }
+        }
+        if acc.iter().zip(self.header.pk.iter()).all(|(a, b)| a == b) {
+            Ok(())
+        } else {
+            Err(LactError::InvalidProof)
+        }
+    }
+
+    /// The transfer statement: every output in range, the fee public and exact.
+    ///
+    /// # Postconditions
+    /// - `Ok(())` only if the fee coin is present exactly when charged and the
+    ///   header's `pk` covers precisely these commitments.
+    fn verify_transfer(&self, ctx: &LactContext) -> Result<(), LactError> {
+        let fee_u = if self.fee > 0 { Some(mint_u(ctx, self.fee)) } else { None };
+        let mut fee_seen = false;
+        for out in &self.outputs {
+            // A public output has no range proof to check: it is the fee coin,
+            // and its commitment must be exactly the one the plaintext fee
+            // implies.
+            if fee_u.as_ref().is_some_and(|u| &out.coin.u == u) {
+                if fee_seen {
+                    return Err(LactError::InvalidProof);
+                }
+                fee_seen = true;
+                continue;
+            }
+            out.coin.verify(ctx).map_err(|_| LactError::InvalidProof)?;
+        }
+        if fee_u.is_some() && !fee_seen {
+            return Err(LactError::InvalidProof);
+        }
+
+        let mut acc = vec![[0i64; N]; RANK];
+        for out in &self.outputs {
+            add_rows(&mut acc, &out.coin.u, 1);
+        }
+        for inp in &self.inputs {
+            add_rows(&mut acc, &inp.u, -1);
+        }
+        // The reference adds the carrier's `u` only when a side carries more
+        // than one coin; at 1-in/1-out it is structurally zero, so adding it
+        // would only let an envelope smuggle a commitment into `pk`.
+        if self.inputs.len() >= 2 || self.outputs.len() >= 2 {
+            add_rows(&mut acc, &self.header.u, 1);
+        }
+        self.check_pk(&mut acc)
+    }
+
+    /// The coinbase statement: both public commitments derived, then `pk`.
+    ///
+    /// # Postconditions
+    /// - `Ok(())` only if the account commitment is `H(binary(v_in))`, the change
+    ///   commitment is `H(binary(v_in - v_out))`, the paying output's range proof
+    ///   holds, and `pk` covers them. A `v_in` moved by even one unit changes
+    ///   both derived commitments and fails here (finding F-LACT-4).
+    fn verify_coinbase(&self, ctx: &LactContext) -> Result<(), LactError> {
+        let v_in = self.header.v_in;
+        let v_out = self.header.v_out;
+        let u_account = mint_u(ctx, v_in);
+        let u_change = mint_u(ctx, v_in - v_out);
+
+        if self.inputs[0].u != u_account {
+            return Err(LactError::InvalidProof);
+        }
+        if self.outputs[1].coin.u != u_change {
+            return Err(LactError::InvalidProof);
+        }
+        self.outputs[0]
+            .coin
+            .verify(ctx)
+            .map_err(|_| LactError::InvalidProof)?;
+
+        let mut acc = vec![[0i64; N]; RANK];
+        add_rows(&mut acc, &self.outputs[0].coin.u, 1);
+        add_rows(&mut acc, &u_change, 1);
+        add_rows(&mut acc, &u_account, -1);
+        add_rows(&mut acc, &self.header.u, 1);
+        self.check_pk(&mut acc)
+    }
+
+    /// The inputs' outpoints, in order.
+    ///
+    /// # Postconditions
+    /// - One entry per input; a duplicate means two inputs name the same UTXO,
+    ///   which this verifier cannot refuse (LACT+ keeps no spent set) and the
+    ///   ledger must.
+    pub fn input_outpoints(&self) -> Vec<[u8; 32]> {
+        self.inputs.iter().map(|i| i.outpoint).collect()
+    }
+
+    /// Number of bytes [`LactTx::to_bytes`] will write.
+    ///
+    /// # Postconditions
+    /// - Returns the exact packed length for a shape [`LactTx::to_bytes`]
+    ///   accepts. The value is unspecified for a shape it would reject, which is
+    ///   why `to_bytes` validates before writing.
+    pub fn wire_len(&self) -> usize {
+        let in_len = self.inputs.len().clamp(1, MAX_TX_INPUTS);
+        let out_len = self.outputs.len().clamp(1, MAX_TX_OUTPUTS);
+        let mut total = PREFIX_BYTES + Header::packed_len(in_len, out_len);
+        for i in &self.inputs {
+            total += 32 + PACKED_U_BYTES + 2 + i.spend_pk.len() + 2 + i.spend_sig.len();
+        }
+        for o in &self.outputs {
+            total += PACKED_COIN_BYTES
+                + 2
+                + o.kem_ct.len()
+                + 2
+                + o.payload.len()
+                + 2
+                + o.spend_pk.len();
+        }
+        total
+    }
+
+    /// Encodes the transaction in the canonical form described in the module
+    /// docs.
+    ///
+    /// # Postconditions
+    /// - Returns `version ‖ kind ‖ in_len ‖ out_len ‖ fee ‖ header ‖ inputs ‖
+    ///   outputs`, each record at its own fixed width apart from the length-
+    ///   prefixed authorisation slots.
+    /// - `Err` for any shape the decoder would refuse, so nothing unround-
+    ///   trippable is ever written.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, LactError> {
+        self.check_shape()?;
+        let mut out = Vec::with_capacity(self.wire_len());
+        out.push(LACT_TX_VERSION);
+        out.push(self.kind.tag());
+        out.push(self.inputs.len() as u8);
+        out.push(self.outputs.len() as u8);
+        out.extend_from_slice(&self.fee.to_le_bytes());
+        out.extend_from_slice(&self.header.to_bytes()?);
+        for i in &self.inputs {
+            out.extend_from_slice(&i.outpoint);
+            out.extend_from_slice(&pack_vec(&i.u, U_BOUND_BYTE)?);
+            push_slot(&mut out, &i.spend_pk)?;
+            push_slot(&mut out, &i.spend_sig)?;
+        }
+        for o in &self.outputs {
+            out.extend_from_slice(&o.coin.to_bytes()?);
+            push_slot(&mut out, &o.kem_ct)?;
+            push_slot(&mut out, &o.payload)?;
+            push_slot(&mut out, &o.spend_pk)?;
+        }
+        Ok(out)
+    }
+
+    /// Decodes a transaction from its canonical form.
+    ///
+    /// # Preconditions
+    /// - `bytes` is a whole envelope, as written by [`LactTx::to_bytes`].
+    ///
+    /// # Postconditions
+    /// - On `Ok`, every field is canonical and `verify` is meaningful.
+    /// - On `Err`, nothing is allocated from an unchecked length: every slot is
+    ///   bounded against the remaining input first.
+    /// - `Err(Unsupported)` for a version this build does not know.
+    pub fn from_bytes(bytes: &[u8]) -> Result<LactTx, LactError> {
+        if bytes.len() < PREFIX_BYTES {
+            return Err(LactError::Length);
+        }
+        if bytes[0] != LACT_TX_VERSION {
+            return Err(LactError::Unsupported);
+        }
+        let kind = LactKind::from_tag(bytes[1])?;
+        let in_len = bytes[2] as usize;
+        let out_len = bytes[3] as usize;
+        if in_len == 0 || in_len > MAX_TX_INPUTS || out_len == 0 || out_len > MAX_TX_OUTPUTS {
+            return Err(LactError::Count);
+        }
+        let mut at = 4usize;
+        let mut fee = [0u8; 8];
+        fee.copy_from_slice(take(bytes, &mut at, 8)?);
+        let fee = u64::from_le_bytes(fee);
+
+        let header_len = Header::packed_len(in_len, out_len);
+        let header = Header::from_bytes(take(bytes, &mut at, header_len)?, in_len, out_len)?;
+
+        let mut inputs = Vec::with_capacity(in_len);
+        for _ in 0..in_len {
+            let mut outpoint = [0u8; 32];
+            outpoint.copy_from_slice(take(bytes, &mut at, 32)?);
+            let u = unpack_vec(take(bytes, &mut at, PACKED_U_BYTES)?, RANK, U_BOUND_BYTE)?;
+            let spend_pk = read_slot(bytes, &mut at)?;
+            let spend_sig = read_slot(bytes, &mut at)?;
+            inputs.push(LactInput {
+                outpoint,
+                u,
+                spend_pk,
+                spend_sig,
+            });
+        }
+        let mut outputs = Vec::with_capacity(out_len);
+        for _ in 0..out_len {
+            let coin = Coin::from_bytes(take(bytes, &mut at, PACKED_COIN_BYTES)?)?;
+            let kem_ct = read_slot(bytes, &mut at)?;
+            let payload = read_slot(bytes, &mut at)?;
+            let spend_pk = read_slot(bytes, &mut at)?;
+            outputs.push(LactOutput {
+                coin,
+                kem_ct,
+                payload,
+                spend_pk,
+            });
+        }
+        if at != bytes.len() {
+            return Err(LactError::Length);
+        }
+
+        Ok(LactTx {
+            kind,
+            fee,
+            inputs,
+            outputs,
+            header,
+        })
+    }
+
+    /// Identifier of this transaction: `SHAKE256` over its canonical bytes.
+    ///
+    /// # Postconditions
+    /// - Returns a 32-byte id, stable across a wire round trip.
+    pub fn id(&self) -> Result<[u8; 32], LactError> {
+        let bytes = self.to_bytes()?;
+        let digest = shake256(&bytes, 32);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        Ok(out)
+    }
+}
+
+/// Slices `n` bytes at `*at`, advancing it.
+///
+/// # Postconditions
+/// - `Err(Length)` rather than a panic when the slice would run past the end.
+fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], LactError> {
+    let end = at.checked_add(n).ok_or(LactError::Length)?;
+    if end > bytes.len() {
+        return Err(LactError::Length);
+    }
+    let slice = &bytes[*at..end];
+    *at = end;
+    Ok(slice)
+}
+
+/// Writes one length-prefixed slot.
+///
+/// # Postconditions
+/// - `Err(Length)` if the slot exceeds [`MAX_SLOT_BYTES`].
+fn push_slot(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), LactError> {
+    if bytes.len() > MAX_SLOT_BYTES {
+        return Err(LactError::Length);
+    }
+    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Reads one length-prefixed slot, bounded before it is allocated.
+///
+/// # Postconditions
+/// - `Err(Length)` if the length exceeds [`MAX_SLOT_BYTES`] or the payload runs
+///   past the end of the input.
+fn read_slot(bytes: &[u8], at: &mut usize) -> Result<Vec<u8>, LactError> {
+    let mut len = [0u8; 2];
+    len.copy_from_slice(take(bytes, at, 2)?);
+    let len = u16::from_le_bytes(len) as usize;
+    if len > MAX_SLOT_BYTES {
+        return Err(LactError::Length);
+    }
+    Ok(take(bytes, at, len)?.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SplitMix64, for reproducible proofs.
+    struct TestRng {
+        state: u64,
+    }
+
+    impl RngCore for TestRng {
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            for chunk in dst.chunks_mut(8) {
+                self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let b = z.to_le_bytes();
+                chunk.copy_from_slice(&b[..chunk.len()]);
+            }
+        }
+    }
+
+    /// A created coin plus its opening.
+    fn coin(ctx: &LactContext, value: u64, rng: &mut TestRng) -> (Coin, Opening) {
+        Coin::create(ctx, value, rng).expect("coin")
+    }
+
+    /// A spendable reference over a coin.
+    fn spend<'a>(outpoint: u8, c: &'a Coin, o: &'a Opening) -> SpendRef<'a> {
+        SpendRef {
+            outpoint: [outpoint; 32],
+            u: &c.u,
+            value: o.value,
+            mask: &o.mask,
+        }
+    }
+
+    /// An output reference over a coin.
+    fn pay<'a>(c: &'a Coin, o: &'a Opening) -> PayRef<'a> {
+        PayRef { coin: c, opening: o }
+    }
+
+    /// One input, one payment and a fee: the shape a fee forces.
+    #[test]
+    fn transfer_with_a_fee_round_trips() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_001 };
+        let (in0, o0) = coin(&ctx, 1_000_000, &mut rng);
+        let (p0, po0) = coin(&ctx, 690_000, &mut rng);
+
+        let tx = LactTx::transfer(
+            &ctx,
+            &[spend(1, &in0, &o0)],
+            &[pay(&p0, &po0)],
+            310_000,
+            &mut rng,
+        )
+        .expect("transfer");
+
+        assert_eq!(tx.kind, LactKind::Transfer);
+        assert_eq!(tx.fee, 310_000);
+        assert_eq!(tx.header.v_in, 0);
+        tx.verify(&ctx).expect("created transfer must verify");
+
+        let bytes = tx.to_bytes().expect("encode");
+        assert_eq!(bytes.len(), tx.wire_len());
+        // Golden weight: 12 prefix + 38,384 header + 5,796 input + 2 x 31,574
+        // outputs. A legacy transaction is four figures, so the fee model has to
+        // price this credential, not treat it as a Schnorr signature.
+        assert_eq!(bytes.len(), 107_340);
+        let back = LactTx::from_bytes(&bytes).expect("decode");
+        assert_eq!(back.to_bytes().expect("re-encode"), bytes);
+        back.verify(&ctx).expect("round-tripped transfer must verify");
+        assert_eq!(back.id().expect("id"), tx.id().expect("id"));
+        assert_eq!(tx.outputs.len(), 2, "payment coin plus the fee coin");
+    }
+
+    /// Two inputs and two confidential outputs, no fee.
+    #[test]
+    fn two_in_two_out_transfer_verifies() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_002 };
+        let (a, oa) = coin(&ctx, 600_000, &mut rng);
+        let (b, ob) = coin(&ctx, 400_000, &mut rng);
+        let (c, oc) = coin(&ctx, 700_000, &mut rng);
+        let (d, od) = coin(&ctx, 300_000, &mut rng);
+
+        let tx = LactTx::transfer(
+            &ctx,
+            &[spend(2, &a, &oa), spend(3, &b, &ob)],
+            &[pay(&c, &oc), pay(&d, &od)],
+            0,
+            &mut rng,
+        )
+        .expect("transfer");
+        tx.verify(&ctx).expect("plain transfer must verify");
+        // 12 + 58,864 header + 2 x 5,796 inputs + 2 x 31,574 outputs.
+        assert_eq!(tx.to_bytes().expect("encode").len(), 133_616);
+        let back = LactTx::from_bytes(&tx.to_bytes().expect("encode")).expect("decode");
+        back.verify(&ctx).expect("round-tripped transfer must verify");
+    }
+
+    /// Two inputs swept into one payment and a fee: the wallet's "sweep and
+    /// pay" shape, which is the widest one that can still charge a fee.
+    #[test]
+    fn sweep_pays_one_recipient_and_a_fee() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_015 };
+        let (a, oa) = coin(&ctx, 600_000, &mut rng);
+        let (b, ob) = coin(&ctx, 400_000, &mut rng);
+        let (p, po) = coin(&ctx, 950_000, &mut rng);
+
+        let tx = LactTx::transfer(
+            &ctx,
+            &[spend(7, &a, &oa), spend(8, &b, &ob)],
+            &[pay(&p, &po)],
+            50_000,
+            &mut rng,
+        )
+        .expect("sweep");
+        assert_eq!(tx.inputs.len(), 2);
+        assert_eq!(tx.outputs.len(), 2, "payment plus the fee coin");
+        tx.verify(&ctx).expect("sweep must verify");
+
+        // A fee needs an output slot, and a side holds at most two.
+        let (p2, po2) = coin(&ctx, 100_000, &mut rng);
+        assert_eq!(
+            LactTx::transfer(
+                &ctx,
+                &[spend(7, &a, &oa), spend(8, &b, &ob)],
+                &[pay(&p, &po), pay(&p2, &po2)],
+                50_000,
+                &mut rng,
+            )
+            .err(),
+            Some(LactError::Count)
+        );
+    }
+
+    /// A coinbase transaction, end to end.
+    #[test]
+    fn coinbase_round_trips() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_003 };
+        let (p, po) = coin(&ctx, 250_000, &mut rng);
+
+        let tx = LactTx::coinbase(&ctx, 1_000_000, &pay(&p, &po), &mut rng).expect("coinbase");
+        assert_eq!(tx.kind, LactKind::Coinbase);
+        assert_eq!(tx.header.v_in, 1_000_000);
+        assert_eq!(tx.header.v_out, 250_000);
+        assert_eq!(tx.outputs.len(), 2);
+        tx.verify(&ctx).expect("coinbase must verify");
+
+        let bytes = tx.to_bytes().expect("encode");
+        // A coinbase transaction is the same size as a 1-in/2-out transfer.
+        assert_eq!(bytes.len(), 107_340);
+        let back = LactTx::from_bytes(&bytes).expect("decode");
+        assert_eq!(back.to_bytes().expect("re-encode"), bytes);
+        back.verify(&ctx).expect("round-tripped coinbase must verify");
+    }
+
+    /// F-LACT-4: a minted total moved by one unit is now refused.
+    ///
+    /// The header alone accepts `v_in + 1 … + 15` because it commits to the
+    /// carry excess rather than the amount; deriving the account and change
+    /// commitments from the plaintext totals is what closes it.
+    #[test]
+    fn f_lact4_inflated_mint_total_is_rejected() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_004 };
+        let (p, po) = coin(&ctx, 250_000, &mut rng);
+        let base = LactTx::coinbase(&ctx, 1_000_000, &pay(&p, &po), &mut rng).expect("coinbase");
+        base.verify(&ctx).expect("baseline");
+
+        // The header on its own cannot see these: `c_hat_p` is unchanged, so
+        // even its minted `u` check passes. That is the finding.
+        for extra in [1u64, 2, 15] {
+            let mut tx = LactTx::coinbase(&ctx, 1_000_000, &pay(&p, &po), &mut rng).expect("coinbase");
+            tx.header.v_in = 1_000_000 + extra;
+            tx.header
+                .verify(&ctx)
+                .expect("the header alone must accept it — that is F-LACT-4");
+            assert_eq!(
+                tx.verify(&ctx),
+                Err(LactError::InvalidProof),
+                "v_in +{extra} verified"
+            );
+        }
+
+        // A larger move changes the carries, so even the header refuses it.
+        let mut visible = LactTx::coinbase(&ctx, 1_000_000, &pay(&p, &po), &mut rng)
+            .expect("coinbase");
+        visible.header.v_in = 1_000_016;
+        assert!(visible.header.verify(&ctx).is_err());
+        assert_eq!(visible.verify(&ctx), Err(LactError::InvalidProof));
+    }
+
+    /// F-LACT-4, strongest form: an attacker who controls the *envelope* and
+    /// re-derives every commitment from the inflated total still fails, because
+    /// `pk` is what the header's signature covers.
+    #[test]
+    fn f_lact4_rederived_envelope_is_rejected() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_014 };
+        let (p, po) = coin(&ctx, 250_000, &mut rng);
+        let mut tx = LactTx::coinbase(&ctx, 1_000_000, &pay(&p, &po), &mut rng)
+            .expect("coinbase");
+        tx.header.v_in += 1;
+        tx.inputs[0].u = mint_u(&ctx, tx.header.v_in);
+        tx.outputs[1].coin = Coin::mint(&ctx, tx.header.v_in - tx.header.v_out);
+        assert_eq!(tx.verify(&ctx), Err(LactError::InvalidProof));
+    }
+
+    /// F-LACT-4: the output side is bound too, including the carry-invariant
+    /// `+32` that the header alone cannot see.
+    #[test]
+    fn f_lact4_moved_output_amount_is_rejected() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_005 };
+        let (p, po) = coin(&ctx, 250_000, &mut rng);
+        for extra in [1u64, 32] {
+            let mut tx = LactTx::coinbase(&ctx, 1_000_000, &pay(&p, &po), &mut rng).expect("coinbase");
+            tx.header.v_out = 250_000 + extra;
+            assert_eq!(
+                tx.verify(&ctx),
+                Err(LactError::InvalidProof),
+                "v_out +{extra} verified"
+            );
+        }
+    }
+
+    /// The same attack through the wire: the field survives the round trip and
+    /// the verifier still refuses it.
+    #[test]
+    fn f_lact4_survives_a_wire_round_trip() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_006 };
+        let (p, po) = coin(&ctx, 250_000, &mut rng);
+        let tx = LactTx::coinbase(&ctx, 1_000_000, &pay(&p, &po), &mut rng).expect("coinbase");
+        let bytes = tx.to_bytes().expect("encode");
+
+        // `v_in` sits 16 bytes before the hints, i.e. just past the header's
+        // fixed fields; locate it from the header's own packing.
+        let v_at = PREFIX_BYTES + Header::packed_len(1, 2) - 768 - 16;
+        let mut tampered = bytes.clone();
+        tampered[v_at..v_at + 8].copy_from_slice(&1_000_001u64.to_le_bytes());
+        let back = LactTx::from_bytes(&tampered).expect("decode");
+        assert_eq!(back.header.v_in, 1_000_001);
+        assert_eq!(back.verify(&ctx), Err(LactError::InvalidProof));
+    }
+
+    /// A fee nobody can be paid, and a fee that does not balance.
+    #[test]
+    fn wrong_fees_are_rejected() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_007 };
+        let (in0, o0) = coin(&ctx, 1_000_000, &mut rng);
+        let (p0, po0) = coin(&ctx, 690_000, &mut rng);
+        let tx = LactTx::transfer(
+            &ctx,
+            &[spend(1, &in0, &o0)],
+            &[pay(&p0, &po0)],
+            310_000,
+            &mut rng,
+        )
+        .expect("transfer");
+
+        // Claim a different fee than the coin in the transaction carries.
+        let mut raised = LactTx::from_bytes(&tx.to_bytes().expect("encode")).expect("decode");
+        raised.fee += 1;
+        assert_eq!(raised.verify(&ctx), Err(LactError::InvalidProof));
+        let mut lowered = LactTx::from_bytes(&tx.to_bytes().expect("encode")).expect("decode");
+        lowered.fee = 0;
+        assert_eq!(lowered.verify(&ctx), Err(LactError::InvalidProof));
+
+        // The two sides must balance at creation.
+        assert_eq!(
+            LactTx::transfer(
+                &ctx,
+                &[spend(1, &in0, &o0)],
+                &[pay(&p0, &po0)],
+                310_001,
+                &mut rng
+            )
+            .err(),
+            Some(LactError::Range)
+        );
+    }
+
+    /// A corrupted coin is a rejected transaction, not a parse error.
+    #[test]
+    fn corrupted_output_coin_is_rejected() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_008 };
+        let (in0, o0) = coin(&ctx, 1_000_000, &mut rng);
+        let (p0, po0) = coin(&ctx, 500_000, &mut rng);
+        let tx = LactTx::transfer(
+            &ctx,
+            &[spend(1, &in0, &o0)],
+            &[pay(&p0, &po0)],
+            500_000,
+            &mut rng,
+        )
+        .expect("transfer");
+
+        let mut bytes = tx.to_bytes().expect("encode");
+        let coin_at = PREFIX_BYTES + Header::packed_len(1, 2) + 32 + PACKED_U_BYTES + 4;
+        bytes[coin_at] ^= 0x01; // the coin's `x2` challenge
+        let back = LactTx::from_bytes(&bytes).expect("decode");
+        assert_eq!(back.verify(&ctx), Err(LactError::InvalidProof));
+    }
+
+    /// Substituting a commitment changes `pk`, so the header refuses it.
+    #[test]
+    fn substituted_commitment_is_rejected() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_009 };
+        let (a, oa) = coin(&ctx, 600_000, &mut rng);
+        let (b, ob) = coin(&ctx, 400_000, &mut rng);
+        let (c, oc) = coin(&ctx, 700_000, &mut rng);
+        let (d, od) = coin(&ctx, 300_000, &mut rng);
+        let tx = LactTx::transfer(
+            &ctx,
+            &[spend(2, &a, &oa), spend(3, &b, &ob)],
+            &[pay(&c, &oc), pay(&d, &od)],
+            0,
+            &mut rng,
+        )
+        .expect("transfer");
+
+        let mut swapped = LactTx::from_bytes(&tx.to_bytes().expect("encode")).expect("decode");
+        swapped.outputs[0].coin.u = swapped.outputs[1].coin.u.clone();
+        assert_eq!(swapped.verify(&ctx), Err(LactError::InvalidProof));
+
+        let mut moved = LactTx::from_bytes(&tx.to_bytes().expect("encode")).expect("decode");
+        moved.inputs[0].u = moved.inputs[1].u.clone();
+        assert_eq!(moved.verify(&ctx), Err(LactError::InvalidProof));
+    }
+
+    /// Quantum-spend slots are present, length-checked and not yet verified.
+    #[test]
+    fn populated_spend_slots_are_gated() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_010 };
+        let (in0, o0) = coin(&ctx, 1_000_000, &mut rng);
+        let (p0, po0) = coin(&ctx, 500_000, &mut rng);
+        let mut tx = LactTx::transfer(
+            &ctx,
+            &[spend(1, &in0, &o0)],
+            &[pay(&p0, &po0)],
+            500_000,
+            &mut rng,
+        )
+        .expect("transfer");
+
+        tx.inputs[0].spend_sig = vec![0xAB; MLDSA65_SIG_BYTES];
+        assert_eq!(tx.verify(&ctx), Err(LactError::Unsupported));
+        assert_eq!(tx.to_bytes().err(), Some(LactError::Unsupported));
+
+        tx.inputs[0].spend_sig = vec![0xAB; 7];
+        assert_eq!(tx.verify(&ctx), Err(LactError::Length));
+    }
+
+    /// LACT+ has no spent set: a duplicated input passes the proof layer.
+    ///
+    /// This is a property of the construction, not a bug in the port, and the
+    /// ledger — not this verifier — is what must reject the replay. Pinned so
+    /// nobody "fixes" it by comparing commitments in the proof layer.
+    #[test]
+    fn duplicate_inputs_pass_the_proof_layer() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_011 };
+        let (a, oa) = coin(&ctx, 500_000, &mut rng);
+        let (out, oo) = coin(&ctx, 1_000_000, &mut rng);
+        let tx = LactTx::transfer(
+            &ctx,
+            &[spend(4, &a, &oa), spend(4, &a, &oa)],
+            &[pay(&out, &oo)],
+            0,
+            &mut rng,
+        )
+        .expect("transfer");
+        assert_eq!(tx.input_outpoints(), vec![[4u8; 32]; 2]);
+        tx.verify(&ctx)
+            .expect("the proof layer cannot see the duplicate; the ledger must");
+    }
+
+    /// Median timings on this host, printed for `docs/LACT_BENCHMARKS.md`.
+    ///
+    /// Not an assertion: the host swaps, so a threshold would be a flaky test.
+    /// Run with `cargo test --release --lib tx::tests::timing_report -- --nocapture`.
+    #[test]
+    fn timing_report() {
+        use std::time::Instant;
+        let ctx = LactContext::lab();
+        let reps = 15;
+        let median = |mut ms: Vec<f64>| {
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            ms[reps / 2]
+        };
+        let mut rng = TestRng { state: 7_001 };
+
+        let (in0, o0) = coin(&ctx, 1_000_000, &mut rng);
+        let (p0, po0) = coin(&ctx, 690_000, &mut rng);
+        let mut ms = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let start = Instant::now();
+            let tx = LactTx::transfer(
+                &ctx,
+                &[spend(1, &in0, &o0)],
+                &[pay(&p0, &po0)],
+                310_000,
+                &mut rng,
+            )
+            .expect("transfer");
+            ms.push(start.elapsed().as_secs_f64() * 1e3);
+            assert!(tx.verify(&ctx).is_ok());
+        }
+        println!("lact tx create (1-in/2-out with fee): {:.2} ms", median(ms));
+
+        let tx = LactTx::transfer(
+            &ctx,
+            &[spend(1, &in0, &o0)],
+            &[pay(&p0, &po0)],
+            310_000,
+            &mut rng,
+        )
+        .expect("transfer");
+        let mut ms = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let start = Instant::now();
+            tx.verify(&ctx).expect("verify");
+            ms.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("lact tx verify (1-in/2-out with fee): {:.2} ms", median(ms));
+
+        // Two inputs, two confidential outputs: the widest plain shape.
+        let (i1, io1) = coin(&ctx, 600_000, &mut rng);
+        let (i2, io2) = coin(&ctx, 400_000, &mut rng);
+        let (o1, oo1) = coin(&ctx, 700_000, &mut rng);
+        let (o2, oo2) = coin(&ctx, 300_000, &mut rng);
+        let wide = LactTx::transfer(
+            &ctx,
+            &[spend(5, &i1, &io1), spend(6, &i2, &io2)],
+            &[pay(&o1, &oo1), pay(&o2, &oo2)],
+            0,
+            &mut rng,
+        )
+        .expect("2-in/2-out");
+        let mut ms = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let start = Instant::now();
+            wide.verify(&ctx).expect("verify");
+            ms.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("lact tx verify (2-in/2-out, no fee): {:.2} ms", median(ms));
+        println!("wire 2-in/2-out: {} B", wide.wire_len());
+
+        let (cp, cpo) = coin(&ctx, 250_000, &mut rng);
+        let cb = LactTx::coinbase(&ctx, 1_000_000, &pay(&cp, &cpo), &mut rng).expect("coinbase");
+        let mut ms = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let start = Instant::now();
+            cb.verify(&ctx).expect("verify");
+            ms.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("lact coinbase tx verify: {:.2} ms", median(ms));
+        println!("wire: transfer {} B, coinbase {} B", tx.wire_len(), cb.wire_len());
+    }
+
+    /// Malformed envelopes are refused before anything is allocated.
+    #[test]
+    fn wire_defects_are_rejected() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_012 };
+        let (in0, o0) = coin(&ctx, 1_000_000, &mut rng);
+        let (p0, po0) = coin(&ctx, 500_000, &mut rng);
+        let tx = LactTx::transfer(
+            &ctx,
+            &[spend(1, &in0, &o0)],
+            &[pay(&p0, &po0)],
+            500_000,
+            &mut rng,
+        )
+        .expect("transfer");
+        let bytes = tx.to_bytes().expect("encode");
+
+        assert_eq!(LactTx::from_bytes(&bytes[..bytes.len() - 1]).err(), Some(LactError::Length));
+        assert_eq!(LactTx::from_bytes(&bytes[..11]).err(), Some(LactError::Length));
+
+        let mut version = bytes.clone();
+        version[0] = 2;
+        assert_eq!(LactTx::from_bytes(&version).err(), Some(LactError::Unsupported));
+
+        let mut kind = bytes.clone();
+        kind[1] = 9;
+        assert_eq!(LactTx::from_bytes(&kind).err(), Some(LactError::Range));
+
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(LactTx::from_bytes(&trailing).err(), Some(LactError::Length));
+
+        let mut counts = bytes.clone();
+        counts[2] = 3;
+        assert_eq!(LactTx::from_bytes(&counts).err(), Some(LactError::Count));
+    }
+
+    /// The envelope's counts must agree with the header's, both ways round.
+    #[test]
+    fn shape_mismatch_is_rejected() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 1_013 };
+        let (in0, o0) = coin(&ctx, 1_000_000, &mut rng);
+        let (p0, po0) = coin(&ctx, 500_000, &mut rng);
+        let mut tx = LactTx::transfer(
+            &ctx,
+            &[spend(1, &in0, &o0)],
+            &[pay(&p0, &po0)],
+            500_000,
+            &mut rng,
+        )
+        .expect("transfer");
+
+        tx.header.in_len = 2;
+        assert_eq!(tx.verify(&ctx), Err(LactError::Length));
+        assert_eq!(tx.to_bytes().err(), Some(LactError::Length));
+
+        // A minted header must not pass as a transfer.
+        let (p1, po1) = coin(&ctx, 100_000, &mut rng);
+        let mut minted = LactTx::coinbase(&ctx, 1_000_000, &pay(&p1, &po1), &mut rng).expect("cb");
+        minted.kind = LactKind::Transfer;
+        assert_eq!(minted.verify(&ctx), Err(LactError::InvalidProof));
+    }
+}

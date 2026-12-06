@@ -29,13 +29,20 @@
 //!   accepts what this engine creates at 1-in/1-out, 2-in/1-out, 1-in/2-out,
 //!   2-in/2-out and minted, and this engine accepts what the reference creates.
 //!
-//! **Not implemented yet:** the activity proof and a native fee field, which
-//! the reference itself does not pack or check (its `delta` is create-only and
-//! unverified), and consensus wiring. Two limits are recorded rather than
-//! papered over: a minted header binds the carry *excess* of its two public
-//! amounts, not the amounts themselves (finding F-LACT-4, see
-//! [`header`]), so an integration must check `pk` against the coins; and
-//! nothing in this module may be connected to consensus before Pass 2 does.
+//! * [`tx`] — the transaction envelope: which commitments a header is over, the
+//!   public fee, and the ciphertext/signature slots the quantum-spend pass fills
+//!   in. It is where finding **F-LACT-4** is closed: a minted header commits to
+//!   the carry *excess* of its two plaintext amounts rather than the amounts, so
+//!   [`tx::LactTx::verify`] derives both public commitments from the amounts and
+//!   folds them into `pk`, which the header signs. Strictly stronger than the
+//!   reference, whose transaction layer binds the coin set instead.
+//!
+//! **Not implemented yet:** the activity proof (the reference's `delta` is
+//! create-only and never verified), the quantum-spend verification for the
+//! ML-KEM/ML-DSA slots — populated slots return [`LactError::Unsupported`], not
+//! `Ok` — and block-body wiring. [`tx`] coexists with the legacy path as a
+//! parallel, versioned envelope; nothing in this module may be connected to
+//! consensus before the integration pass says so.
 //!
 //! # Finding F-LACT-2 (resolved)
 //!
@@ -60,6 +67,7 @@ pub mod ntt;
 pub mod pack;
 pub mod params;
 pub mod shake;
+pub mod tx;
 
 pub use coin::{Coin, LactContext};
 pub use header::Header;

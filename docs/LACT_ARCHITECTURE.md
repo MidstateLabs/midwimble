@@ -129,12 +129,24 @@ them.
 These are properties of the pinned reference implementation that matter for any
 adoption decision. They were found by running it, not by reading the paper.
 
-- **There is no fee field.** `lactx_header_create` returns 0 unless
-  `sum(v_in) == sum(v_out)` exactly. Every transaction built by this demonstrator
-  is therefore zero-fee, and the directive's fee cases are not tested: inventing
-  a fee mechanism here would be inventing protocol, not measuring it. Any
-  Midwimble adoption must decide separately how fees are represented, and that
-  decision is out of scope for this iteration.
+- **There is no fee field, and the balance is exact.** `lactx_header_create`
+  returns 0 unless `sum(v_in) == sum(v_out)` exactly. A fee therefore cannot be
+  implicit: the envelope in `core::lact::tx` makes it a **public output**, the
+  mint coin `H(binary(fee))`, and checks that the plaintext `fee` and that
+  commitment agree. This is a design decision taken here, not something the
+  reference provides, and it costs an output slot — with at most two coins per
+  side, a two-recipient payment pays no fee in the same header.
+- **A minted header does not bind its plaintext totals (F-LACT-4).** Its `u`
+  commits to `c_hat_p[j] = c_j - 2c_{j+1}`, the carry *excess* of the two public
+  amounts, which is unchanged when value moves between them inside the low
+  digits: with `[250_000, 750_000]`, `v_in + 1 … + 15` all verify, in the
+  reference and in a faithful port. The reference's transaction layer does not
+  close this either — it takes the change coin's commitment from the
+  transaction's own records — so it binds the coin *set*, not the claimed
+  totals. `core::lact::tx` closes it by deriving the account and change
+  commitments from the plaintext amounts and folding those into `pk`, which the
+  header's signature covers. Strictly stronger than the reference, and pinned by
+  the `f_lact4_*` tests.
 - **Return codes are inconsistent.** `lactx_coin_create` returns 0 on success;
   `lactx_coin_verify`, `lactx_coin_open`, `lactx_header_init`,
   `lactx_header_create` and `lactx_header_verify` return 1. The shim maps each
@@ -158,3 +170,34 @@ is the authors' implementation, not our transcription of their paper), keeps the
 licence boundary sharp (GPL-3.0 stays in the experiment), and defers the
 question of whether a from-scratch Rust implementation is even worth writing
 until the accounting model has been shown to fit Midwimble at all.
+
+## 8. Transaction envelope, and coexisting with legacy transactions
+
+`core::lact::tx` is the first part of the design that is not a proof: it ties a
+header to the coins it moves. It carries, per input, the spent commitment rows
+and the outpoint; per output, the coin plus the ML-KEM-768 ciphertext and sealed
+opening and the ML-DSA-65 one-time spend key; and once, the header.
+
+- **Coexistence is parallel, not merged.** The legacy path (`mw::Transaction`
+  inside a `Batch`) keeps its format, its metadata hashes and its golden
+  vectors. A PQ transaction is a separate envelope with its own version byte and
+  kind tag, so a decoder can dispatch before parsing further. A block body would
+  carry `Vec<LactTx>` in a *new* batch version; retro-fitting a PQ output into
+  `…metadata.v1` would re-hash history, which is the one thing a
+  consensus-adjacent change must not do.
+- **The UTXO set does not need re-keying.** It is keyed by a 32-byte outpoint
+  already, so a PQ output id fits beside a Pedersen commitment. What differs is
+  the record size (31,568 bytes of coin against ~100 bytes of legacy output),
+  which is a storage and weight decision, not a format collision.
+- **What the envelope deliberately does not check.** That an input is unspent,
+  that the `u` an input carries is the one the chain holds, and that a spend
+  authorisation is valid. LACT+ has no spent set, consensus should use its own
+  UTXO copy rather than the transaction's, and the ML-DSA slots are carried and
+  length-checked but return `Unsupported` until the quantum-spend pass verifies
+  them. A verifier that quietly accepted those slots would be worse than one
+  that refuses them.
+- **Weight is the open question.** A 1-in/2-out PQ transaction is 107,340 bytes
+  against roughly 4.6 KB of weight for a legacy payment, so `MAX_TX_WEIGHT`
+  cannot simply be reused: the credential has to be priced for its bytes, or a
+  block turns into a bandwidth problem. That belongs to the wallet and fee pass,
+  and the numbers are in `docs/LACT_BENCHMARKS.md`.
