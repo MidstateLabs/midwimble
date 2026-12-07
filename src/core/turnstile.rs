@@ -42,9 +42,10 @@ use super::types::{block_reward, issued_before, Batch, COIN};
 
 /// The height at which the legacy pool becomes exit-only and rewards are PQ-only.
 ///
-/// Chosen as a round height past every chain this software has ever run on, so no
-/// historical block falls in the gated phase and `core::golden` cannot move.
-pub const H_PQ: u64 = 1_200_000;
+/// Announced ahead of time so every operator can upgrade before it: the pool
+/// becomes exit-only here, rewards are PQ-only from here, and a node still
+/// running the old rules stops following the chain at this height.
+pub const H_PQ: u64 = 80_000;
 
 /// How long the exit stays open after [`H_PQ`], in blocks: 30 days of 60-second
 /// blocks. Long enough for a wallet that exists to move a balance, short enough

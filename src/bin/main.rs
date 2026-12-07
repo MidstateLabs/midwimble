@@ -1071,6 +1071,27 @@ fn print_params() {
     out!("                     {BITCOIN_BLOCK_HASH}");
     out!("midstate anchor      height {MIDSTATE_BLOCK_HEIGHT}");
     out!("                     {MIDSTATE_BLOCK_HASH}");
+    // The post-quantum schedule: when the legacy pool becomes exit-only, when it
+    // is sealed, and how much one block may move out of it.
+    use midwimble::core::turnstile::{
+        H_PQ, H_SUNSET, MAX_TURNSTILE_BURN_PER_BLOCK, PQ_SUNSET_BLOCKS,
+    };
+    out!("");
+    out!("post-quantum (LACT+)");
+    out!(
+        "  activation         height {H_PQ} ({})",
+        utc(GENESIS_TIMESTAMP + H_PQ * TARGET_BLOCK_TIME)
+    );
+    out!(
+        "  sunset             height {H_SUNSET} ({}, {PQ_SUNSET_BLOCKS} blocks later)",
+        utc(GENESIS_TIMESTAMP + H_SUNSET * TARGET_BLOCK_TIME)
+    );
+    out!(
+        "  turnstile cap      {} per block ({})",
+        format_amount(MAX_TURNSTILE_BURN_PER_BLOCK),
+        MAX_TURNSTILE_BURN_PER_BLOCK
+    );
+    out!("");
     out!(
         "genesis time         {} ({GENESIS_TIMESTAMP})",
         utc(GENESIS_TIMESTAMP)
