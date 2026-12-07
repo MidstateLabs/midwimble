@@ -60,6 +60,11 @@ pub enum LactMessage {
     Tx(Vec<u8>),
     /// A block carrying PQ transactions, in [`LactBatch::to_bytes`] form.
     Block(Vec<u8>),
+    /// A migration's two halves, in [`MigrationBundle::to_bytes`] form.
+    ///
+    /// Gossiped as one object because a peer that received half of it could only
+    /// discard it: a burn alone destroys value and a mint alone is refused.
+    Migration(Vec<u8>),
     /// Ask what the peer holds.
     GetState,
     /// What the peer holds: its tip, and how much PQ state it has.
@@ -90,6 +95,11 @@ impl LactMessage {
     /// (in which case it could never be applied either).
     pub fn tx(tx: &LactTx) -> Option<LactMessage> {
         tx.to_bytes().ok().map(LactMessage::Tx)
+    }
+
+    /// A migration message, or `None` if the pair cannot be encoded.
+    pub fn migration(bundle: &crate::core::lact::migration::MigrationBundle) -> Option<LactMessage> {
+        bundle.to_bytes().ok().map(LactMessage::Migration)
     }
 
     /// A block message, or `None` if the block cannot be encoded.
@@ -249,6 +259,10 @@ impl LactRate {
     pub fn cost(msg: &LactMessage) -> u32 {
         match msg {
             LactMessage::Tx(_) => LACT_TX_COST,
+            // A bundle is two transactions of work in one message: the legacy
+            // spend will be validated against the legacy set as well, so it costs
+            // a little more than the PQ transaction it carries.
+            LactMessage::Migration(_) => LACT_TX_COST + 2,
             LactMessage::Block(_) | LactMessage::Blocks { .. } | LactMessage::GetBlocks { .. } => {
                 LACT_BLOCK_COST
             }
@@ -482,6 +496,31 @@ mod tests {
             .as_tx()
             .expect("a transaction");
         assert_eq!(back.id().expect("id"), tx.id().expect("id"));
+    }
+
+    /// A migration bundle rides the PQ lane as one message, priced above a
+    /// transaction and below a block, and refused before decode when it is over
+    /// the wire cap.
+    #[test]
+    fn a_migration_message_round_trips_and_is_priced_in_between() {
+        let msg = LactMessage::Migration(vec![7u8; 4_096]);
+        let back = LactMessage::deserialize_bin(&msg.serialize_bin()).expect("decodes");
+        match back {
+            LactMessage::Migration(bytes) => assert_eq!(bytes.len(), 4_096),
+            other => panic!("a migration came back as {other:?}"),
+        }
+        // Two halves of work: more than the PQ transaction alone, nowhere near a
+        // whole block.
+        assert!(LactRate::cost(&msg) > LACT_TX_COST);
+        assert!(LactRate::cost(&msg) < LACT_BLOCK_COST);
+
+        // The wire cap is the block budget plus headroom, so a bundle — a legacy
+        // transaction plus one PQ transaction — always fits under it; anything
+        // longer is refused by the codec before a byte is decoded.
+        assert!(
+            MAX_LACT_MSG_SIZE > MAX_LACT_BLOCK_BYTES as usize,
+            "a full PQ payload and its legacy half both fit"
+        );
     }
 
     /// One peer cannot spend more than a window's budget on PQ traffic, and the

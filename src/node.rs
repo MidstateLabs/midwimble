@@ -1670,19 +1670,7 @@ impl Node {
             }
             Command::SubmitMigration { burn, mint, reply } => {
                 let bundle = crate::core::lact::migration::MigrationBundle { burn, mint };
-                let admitted = self.migration_pool.insert(
-                    bundle,
-                    &self.state,
-                    &crate::core::turnstile::Turnstile::default(),
-                );
-                match &admitted {
-                    Ok(burn) => tracing::info!(
-                        "queued migration of {} (burn {})",
-                        hex::encode(&burn[..8]),
-                        ""
-                    ),
-                    Err(e) => tracing::debug!("migration refused: {e:#}"),
-                }
+                let admitted = self.admit_migration(bundle, None);
                 let _ = reply.send(admitted);
             }
             Command::LactBlocks {
@@ -2901,6 +2889,37 @@ impl Node {
         self.refresh_mining();
     }
 
+    /// Queues a migration pair and passes it on, whichever door it came through.
+    ///
+    /// # Postconditions
+    /// - `Ok(burn)` once the pool has checked and queued the pair, and it has
+    ///   been gossiped to every PQ peer except `from`.
+    /// - `Err` with the reason if the pool refused it; nothing is relayed, so a
+    ///   bad pair cannot be spread by this node.
+    /// - A pair already queued is not an error worth relaying again: the pool
+    ///   refuses it by name and no second message goes out.
+    fn admit_migration(
+        &mut self,
+        bundle: crate::core::lact::migration::MigrationBundle,
+        from: Option<PeerId>,
+    ) -> Result<[u8; 32]> {
+        // Encode before the pool takes ownership, so the relayed bytes are the
+        // bytes that were admitted.
+        let payload = bundle
+            .to_bytes()
+            .map_err(|e| anyhow!("the migration pair does not encode: {e:#}"))?;
+        let burn = self.migration_pool.insert(
+            bundle,
+            &self.state,
+            &crate::core::turnstile::Turnstile::default(),
+        )?;
+        tracing::info!("queued migration (burn {})", hex::encode(&burn[..8]));
+        // No peers is a no-op, so there is nothing to check first.
+        self.network
+            .lact_broadcast_except(from, LactMessage::Migration(payload));
+        Ok(burn)
+    }
+
     /// Takes a PQ transaction: validates it against the confirmed set off the
     /// event loop, then queues it and gossips it to peers that speak PQ.
     fn on_lact_tx(&mut self, tx: LactTx, from: Option<PeerId>) {
@@ -2990,6 +3009,14 @@ impl Node {
         request: Option<OutboundRequestId>,
     ) {
         match message {
+            LactMessage::Migration(bytes) => match crate::core::lact::migration::MigrationBundle::from_bytes(&bytes) {
+                Ok(bundle) => {
+                    if let Err(e) = self.admit_migration(bundle, Some(peer)) {
+                        tracing::debug!("migration from {peer} refused: {e:#}");
+                    }
+                }
+                Err(e) => tracing::debug!("migration from {peer} does not decode: {e:#}"),
+            },
             LactMessage::Tx(bytes) => match LactTx::from_bytes(&bytes) {
                 Ok(tx) => self.on_lact_tx(tx, Some(peer)),
                 Err(e) => tracing::debug!("PQ transaction from {} does not decode: {e}", peer),

@@ -88,6 +88,46 @@ impl MigrationBundle {
     pub fn mint_id(&self) -> Result<[u8; 32]> {
         self.mint.id().map_err(|e| anyhow!("mint id: {e}"))
     }
+
+    /// The pair as one message body: `u32 len ‖ bincode(burn) ‖ mint bytes`.
+    ///
+    /// The legacy half uses the encoding `Batch` already uses for a body, and the
+    /// PQ half its own canonical form, so a bundle on the wire is the two things
+    /// a block will hold, byte for byte — nothing is re-derived on the way.
+    ///
+    /// # Postconditions
+    /// - `Ok(bytes)` that [`MigrationBundle::from_bytes`] reads back to the same
+    ///   pair.
+    /// - `Err` if the mint cannot be encoded (it could not be applied either).
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let burn = bincode::serialize(&self.burn).map_err(|e| anyhow!("burn: {e}"))?;
+        let mint = self.mint.to_bytes().map_err(|e| anyhow!("mint: {e}"))?;
+        let mut out = Vec::with_capacity(4 + burn.len() + mint.len());
+        out.extend_from_slice(&(burn.len() as u32).to_le_bytes());
+        out.extend_from_slice(&burn);
+        out.extend_from_slice(&mint);
+        Ok(out)
+    }
+
+    /// Parses [`MigrationBundle::to_bytes`].
+    ///
+    /// # Postconditions
+    /// - `Ok(bundle)` from the exact bytes `to_bytes` wrote; nothing else is
+    ///   accepted, and a truncated or padded body is an error rather than a
+    ///   half-read pair.
+    pub fn from_bytes(bytes: &[u8]) -> Result<MigrationBundle> {
+        if bytes.len() < 4 {
+            bail!("a migration bundle needs at least its length prefix");
+        }
+        let len = u32::from_le_bytes(bytes[..4].try_into().expect("checked")) as usize;
+        if bytes.len() < 4 + len || len == 0 {
+            bail!("a migration bundle's burn length does not fit its body");
+        }
+        let burn: Transaction =
+            bincode::deserialize(&bytes[4..4 + len]).map_err(|e| anyhow!("burn: {e}"))?;
+        let mint = LactTx::from_bytes(&bytes[4 + len..]).map_err(|e| anyhow!("mint: {e}"))?;
+        Ok(MigrationBundle { burn, mint })
+    }
 }
 
 /// Checks a bundle against the chain it wants to land on.
@@ -432,6 +472,30 @@ mod tests {
         )
         .expect("mint");
         MigrationBundle { burn, mint }
+    }
+
+    /// A bundle survives its own wire form, and a body that is not one is
+    /// refused rather than half-read.
+    #[test]
+    fn a_bundle_round_trips_through_its_wire_form() {
+        let (_, coin, to) = fixture(120_000);
+        let mut rng = TestRng { state: 10 };
+        let pair = bundle(&coin, &to, &mut rng);
+        let bytes = pair.to_bytes().expect("encode");
+        let back = MigrationBundle::from_bytes(&bytes).expect("decode");
+        assert_eq!(
+            back.burn_commitment().expect("burn"),
+            pair.burn_commitment().expect("burn"),
+            "the same burn"
+        );
+        assert_eq!(back.mint_id().expect("id"), pair.mint_id().expect("id"));
+        assert_eq!(back.value().expect("value"), 120_000);
+        // Truncated, padded and empty bodies are all refused.
+        assert!(MigrationBundle::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut padded = bytes.clone();
+        padded.push(0);
+        assert!(MigrationBundle::from_bytes(&padded).is_err());
+        assert!(MigrationBundle::from_bytes(&[]).is_err());
     }
 
     /// A well-formed pair is admitted, named by its burn, and selected.

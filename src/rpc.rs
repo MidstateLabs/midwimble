@@ -113,6 +113,7 @@ pub fn router_with(node: NodeHandle, options: &RpcOptions, index: SharedIndex) -
         .route("/lact/tx", post(lact_submit_tx))
         .route("/lact/utxo/{outpoint}", get(lact_utxo))
         .route("/lact/block/{height}", get(lact_block))
+        .route("/lact/migrate", post(lact_migrate))
         .route("/lact/template", post(lact_template))
         .route("/lact/submit", post(lact_submit_block))
         .route("/co-bonds", get(co_bonds_list).post(co_bonds_add))
@@ -1047,6 +1048,29 @@ async fn lact_submit_tx(
     Ok(Json(json!({ "accepted": true, "tx_id": hex::encode(id) })))
 }
 
+/// A migration pair: `{"bundle_hex"}` from [`MigrationBundle::to_bytes`].
+///
+/// Budgeted before decode, like `/lact/tx`: a hex body large enough to be a
+/// bundle is checked against the same bound the wire enforces, so a client cannot
+/// make this node allocate for something the consensus rules would refuse.
+async fn lact_migrate(
+    AxState(node): AxState<NodeHandle>,
+    Json(body): Json<MigrationBody>,
+) -> ApiResult {
+    if body.bundle_hex.len() > MAX_LACT_MIGRATION_HEX {
+        return Err(bad(format!(
+            "a migration body is at most {MAX_LACT_MIGRATION_HEX} hex characters"
+        )));
+    }
+    let bytes = hex::decode(body.bundle_hex.trim()).map_err(|_| bad("the bundle is not hex"))?;
+    let bundle = crate::core::lact::migration::MigrationBundle::from_bytes(&bytes).map_err(bad)?;
+    let burn = node.submit_migration(bundle.burn, bundle.mint).await.map_err(bad)?;
+    Ok(Json(json!({
+        "accepted": true,
+        "burn": hex::encode(burn),
+    })))
+}
+
 async fn lact_utxo(AxState(node): AxState<NodeHandle>, Path(outpoint): Path<String>) -> ApiResult {
     let op = hex32_of(&outpoint)?;
     let view = node.lact_view();
@@ -1094,6 +1118,15 @@ async fn lact_template(
         "lact_root": envelope.pq_root().map_err(bad)?.map(hex::encode),
         "orphans": orphans,
     })))
+}
+
+/// Largest `/lact/migrate` body this node will decode: a PQ mint's canonical
+/// bytes plus a legacy transaction, in hex, with room to spare and a hard stop.
+const MAX_LACT_MIGRATION_HEX: usize = 2 * (MAX_LACT_BLOCK_BYTES as usize + 200_000);
+
+#[derive(Deserialize)]
+struct MigrationBody {
+    bundle_hex: String,
 }
 
 #[derive(Deserialize)]
