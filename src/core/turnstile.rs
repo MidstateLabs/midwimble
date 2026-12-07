@@ -46,10 +46,11 @@ use super::types::{block_reward, issued_before, Batch, COIN};
 /// historical block falls in the gated phase and `core::golden` cannot move.
 pub const H_PQ: u64 = 1_200_000;
 
-/// How long the exit stays open after [`H_PQ`], in blocks: one year of 60-second
-/// blocks. Long enough for every holder to migrate with a wallet that exists, and
-/// short enough that "someday" is a date.
-pub const PQ_SUNSET_BLOCKS: u64 = 525_600;
+/// How long the exit stays open after [`H_PQ`], in blocks: 30 days of 60-second
+/// blocks. Long enough for a wallet that exists to move a balance, short enough
+/// that the legacy half stops being a standing target for a curve break: the
+/// window is the attack surface, so it is measured in days rather than seasons.
+pub const PQ_SUNSET_BLOCKS: u64 = 43_200;
 
 /// The height at which the legacy pool is sealed.
 pub const H_SUNSET: u64 = H_PQ + PQ_SUNSET_BLOCKS;
@@ -258,6 +259,17 @@ mod tests {
         assert_eq!(t.burn_budget(20), 0, "a sealed pool has no budget");
         assert_eq!(t.pool_at_activation(), issued_before(10));
         assert!(t.pool_at_activation() > 0, "the schedule issued something");
+    }
+
+    /// The exit window is 30 days of 60-second blocks, and the sunset sits
+    /// exactly there. Pinned as a test because the window is the size of the
+    /// attack surface, not a scheduling preference.
+    #[test]
+    fn the_exit_window_is_thirty_days() {
+        assert_eq!(PQ_SUNSET_BLOCKS, 43_200);
+        assert_eq!(H_SUNSET, H_PQ + PQ_SUNSET_BLOCKS);
+        assert_eq!((H_SUNSET - H_PQ) / 1_440, 30, "1,440 blocks a day");
+        assert!(H_PQ > 0, "activation is a height, not genesis");
     }
 
     /// The velocity cap and the pool cap are each enforced, and the pool cap
