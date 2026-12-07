@@ -468,6 +468,25 @@ publish the explorer, serve it on a listener of its own, which has nothing on
 it that changes the node: `--explorer 0.0.0.0:9435`. Never publish the RPC
 port: anyone who can reach it can redirect the node's mining rewards.
 
+Post-quantum wallet (v2.0.0+):
+
+```bash
+# the wallet's mwpq1… receive address (same phrase, same address as the desktop)
+midwimble wallet pq-address --wallet ~/.midwimble/wallet.mww --rpc 127.0.0.1:9434
+
+# scan the PQ set and print the balance
+midwimble wallet pq-balance --wallet ~/.midwimble/wallet.mww --rpc 127.0.0.1:9434
+
+# pay a mwpq1… address
+midwimble wallet pq-send mwpq1… 0.25 --wallet ~/.midwimble/wallet.mww
+
+# sweep every spendable legacy coin into this wallet's PQ address (one-way)
+midwimble wallet migrate --yes --wallet ~/.midwimble/wallet.mww
+```
+
+`midwimble params` prints the schedule these commands operate under: activation
+and sunset heights, the migration window, and the per-block turnstile cap.
+
 ## Upstream bug found in midstate
 
 `mss::keygen` resumes from `mss_h{height}.checkpoint` whatever seed wrote it.
@@ -475,6 +494,30 @@ If a generation is interrupted and a different seed later generates a key of
 the same height in that directory, the new key loads the old leaves. Its tree
 then no longer matches its seed, and signatures from those leaves fail to
 verify. The vendored copy keys the file by a seed fingerprint.
+
+## Post-quantum (LACT+)
+
+A lattice-based confidential transaction layer runs *beside* the legacy chain
+rather than inside it: `LactBatch` wraps a block with its PQ payload, `lact_root`
+folds that payload into the midstate, and the proof of work therefore covers it.
+A block with no PQ transactions encodes and hashes exactly as before, which is
+what keeps every existing vector, encoding and stored block valid
+(`docs/LACT_ARCHITECTURE.md`).
+
+Value moves into it through a **one-way turnstile**: a legacy transaction pays
+whole coins into an output nobody can spend — its owner key is a point with no
+known discrete log — and a `LactKind::Mint` in the same block receives them at a
+`mwpq1…` address. The pair is submitted, gossiped and mined as one indivisible
+`MigrationBundle`, so neither half can land alone.
+
+From **block 87,000** the legacy pool becomes exit-only: no legacy payments, no
+legacy change, no legacy coinbase, and rewards are PQ-only. From **block 130,200**
+(30 days later) it is sealed: no legacy spend of any kind is valid. A per-block
+velocity cap of **100 MDW** bounds how much one block may burn, on top of a hard
+supply cap, so a curve break cannot drain the pool in a block.
+
+The wallet speaks PQ directly — `midwimble wallet pq-address`, `pq-balance`,
+`pq-send` and `migrate [--yes]` — and `midwimble params` prints the schedule.
 
 ## Launch and upcoming consensus
 
@@ -492,6 +535,13 @@ Upcoming:
   v1.4.1-DIMEBAG or later (`docs/OVER_CAP_INVALID.md`).
 - **30 November 2026, 00:00 UTC:** new bond registrations follow the
   retarget described under **Bond retarget** above.
+- **Block 87,000 (`H_PQ`, expected mid-December 2026 UTC):** the legacy pool
+  becomes exit-only and rewards are PQ-only. **Every node and miner must run
+  v2.0.0 before this height**: an older node rejects every block from here on
+  (legacy coinbases and legacy outputs), so it leaves the network rather than
+  warning (`docs/releases/v2.0.0.md`).
+- **Block 130,200 (`H_SUNSET`), 30 days later:** the legacy pool is sealed for
+  good. Any legacy value not migrated by then is unspendable.
 
 Still open: a cryptographic review of the ownership scheme, the
 merged-mining proof, and the recovery commitments.
