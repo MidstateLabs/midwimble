@@ -1,19 +1,25 @@
 # midwimble
 
-A privacy chain built from midstate's networking and consensus plus 
+A privacy chain built from midstate's networking and consensus plus
 MimbleWimble transactions, with receiver-only spend authority. It is
-merge-mineable with midstate, and anchored to midstate for post-quantum
+merge-mineable with midstate, and anchored to midstate for finality and
 disaster recovery.
+
+**It is post-quantum, and it shipped that way rather than promising it.** Beside
+the MimbleWimble chain runs a lattice-based confidential transaction layer
+(LACT+): hidden amounts, no elliptic curves anywhere in a PQ output, and its
+payload folded into the block's midstate so the proof of work covers it. From
+block **87,000** new value enters that layer and the legacy pool becomes
+exit-only; from block **130,200** the legacy pool is sealed. What is left of the
+old chain has a dormant hash-based recovery claim under it either way.
 
 **Status:** Mainnet since 31 October 2026. Not audited.
 
-The current release is **v1.4.1-DIMEBAG**. From height **50,000** (around
-18 November 2026 UTC), a signed block over its bond's cap is invalid, a
-bond's signature leaves its window a day after its block, and the cap is
-shared among the bonds in use. **Every node** must
-run v1.4.1-DIMEBAG or later before then; v1.4.0-DIMEBAG is not enough. Notes:
-`docs/releases/v1.4.1-DIMEBAG.md`. `midwimble --version` prints the release;
-`midwimble params` prints the height.
+The current release is **v2.0.0**. **Every node and miner must run it before
+block 87,000** (expected mid-December 2026 UTC, depending on block times): from
+that height an older node rejects every block the new rules accept and leaves the
+network. Notes: `docs/releases/v2.0.0.md`. `midwimble --version` prints the
+release; `midwimble params` prints the schedule.
 
 About 62,000 lines of Rust. The public explorer is
 [mw.cypherpunk.gold](https://mw.cypherpunk.gold/), the browser wallet
@@ -548,7 +554,10 @@ merged-mining proof, and the recovery commitments.
 
 ## Known limitations
 
-- **Not post-quantum in normal operation.** Anchoring plus recovery
+- **Legacy outputs are still elliptic-curve.** The LACT+ layer is lattice
+  based and carries new value from block 87,000, but coins that stay in the
+  legacy pool are Curve25519 until they are migrated, and after block 130,200
+  they cannot move at all. Anchoring plus recovery
   commitments make a *recovery* possible after a curve break, but the recovery
   epoch is a future hard fork and is not wired into the node.
 - **Recovery commitments are written by senders.** Wallets flag bad ones

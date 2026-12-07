@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#07070a">
   <title>Midwimble: a MimbleWimble privacy chain merge-mined with Midstate</title>
-  <meta name="description" content="Midwimble is a MimbleWimble privacy chain merge-mined with and anchored to Midstate. Hidden amounts, no addresses on chain, view keys, a fixed 1,000,000 coin supply and dormant post-quantum recovery. Mainnet 31 October 2026.">
+  <meta name="description" content="Midwimble is a MimbleWimble privacy chain with post-quantum confidential transactions (LACT+), merge-mined with and anchored to Midstate. Hidden amounts, no addresses on chain, view keys, a fixed 1,000,000 coin supply. Mainnet 31 October 2026.">
   <link rel="canonical" href="https://ciphernom.github.io/midwimble/">
   <meta name="robots" content="index,follow">
 
@@ -13,7 +13,7 @@
   <meta property="og:site_name" content="Midwimble">
   <meta property="og:url" content="https://ciphernom.github.io/midwimble/">
   <meta property="og:title" content="Midwimble: private money with a place to return to">
-  <meta property="og:description" content="A MimbleWimble privacy chain merge-mined with and anchored to Midstate. Hidden amounts, view keys, 1,000,000 coin cap, dormant post-quantum recovery. Mainnet 31 Oct 2026.">
+  <meta property="og:description" content="A MimbleWimble privacy chain with post-quantum confidential transactions. Hidden amounts, view keys, 1,000,000 coin cap. Mainnet 31 Oct 2026.">
   <meta property="og:image" content="https://ciphernom.github.io/midwimble/assets/midwimble-logo.png">
   <meta property="og:image:alt" content="Midwimble logo">
 
@@ -240,7 +240,7 @@
       {"@type": "Question", "name": "What is a view key for?",
        "acceptedAnswer": {"@type": "Answer", "text": "It lets someone see the payments to your address and their amounts without being able to spend anything, for example an accountant, an auditor or your mining pool."}},
       {"@type": "Question", "name": "Is Midwimble quantum-safe?",
-       "acceptedAnswer": {"@type": "Answer", "text": "Not in normal operation. Every output carries a dormant hash-based recovery claim and checkpoints are anchored in post-quantum Midstate, so coins could be recovered after a break through a future hard fork."}},
+       "acceptedAnswer": {"@type": "Answer", "text": "Yes, for value held in the post-quantum layer. Since v2.0.0, LACT+ carries lattice-based confidential transactions with no elliptic curves, and from block 87,000 new value enters it while the legacy pool becomes exit-only. Value left on the legacy chain keeps a dormant hash-based recovery claim anchored in Midstate but should be migrated before block 130,200."}},
       {"@type": "Question", "name": "What does release on a pending payment do?",
        "acceptedAnswer": {"@type": "Answer", "text": "It stops your wallet waiting on that payment and makes the coins spendable again in the wallet. It does not cancel anything on the network: if the transaction was broadcast it can still confirm."}},
       {"@type": "Question", "name": "Can I speed up or cancel a payment?",
@@ -280,12 +280,13 @@
     <section class="hero">
       <div class="hero-copy">
         <div class="eyebrow">PRIVATE STATE · DURABLE ANCHOR</div>
-        <h1>Private money<br><span>with a place to return to.</span></h1>
+        <h1>Private money<br><span>that's already post-quantum.</span></h1>
         <p class="lede">
           Midwimble is a MimbleWimble privacy chain, merge-mined with and
           anchored to <strong>Midstate</strong>. Amounts are hidden, there are
-          no addresses on chain, and every coin carries a dormant hash-based
-          claim that could recover it if elliptic curves are ever broken.
+          no addresses on chain &mdash; and since v2.0.0 a lattice-based layer
+          carries transactions the day elliptic curves stop being enough.
+          <strong>No curve, no waiting for a hard fork.</strong>
         </p>
 
         <div class="actions">
@@ -296,7 +297,7 @@
 
         <div class="status-line">
           <span class="dot"></span>
-          <span>Mainnet 31 Oct 2026, 00:00 UTC · GPL-3.0 · experimental, not audited</span>
+          <span>Mainnet 31 Oct 2026, 00:00 UTC · v2.0.0 · GPL-3.0 · experimental, not audited</span>
         </div>
       </div>
 
@@ -408,8 +409,8 @@
         </article>
         <article>
           <span class="num">03</span>
-          <h3>Dormant recovery</h3>
-          <p>Every output carries a hidden hash-based recovery commitment that stays unused unless elliptic curves are ever broken.</p>
+          <h3>Post-quantum by default</h3>
+          <p>From block 87,000 new value moves through lattice-based transactions, not elliptic curves. Legacy outputs keep a hidden hash-based recovery claim as well.</p>
         </article>
         <article>
           <span class="num">04</span>
@@ -459,7 +460,7 @@
             <tr><th scope="row">Block / tx limit</th><td>40,000 / 10,000 weight units</td></tr>
             <tr><th scope="row">Finality</th><td>100 blocks after a checkpoint anchored with 1,000 Midstate confirmations</td></tr>
             <tr><th scope="row">Anchoring</th><td>About every 10,000 blocks (about a week)</td></tr>
-            <tr><th scope="row">Post-quantum</th><td>Dormant hash-based (MSS) recovery commitment on every output</td></tr>
+            <tr><th scope="row">Post-quantum</th><td>LACT+ lattice-based confidential transactions from block 87,000; dormant hash-based (MSS) recovery commitment on every legacy output</td></tr>
             <tr><th scope="row">Genesis</th><td>16 Oct 2026, 03:41 UTC. Anchored to Bitcoin block 971,656 and Midstate block 334,607.</td></tr>
             <tr><th scope="row">Genesis block</th><td><code>7c45a2ef9d2f76134fe35f6016ef7df0dfef8d4f29dd5d02d4ae8144a10139b5</code></td></tr>
             <tr><th scope="row">Network magic</th><td><code>MIDWIMBLE_TESTNET_V3</code> <small>(kept for good on mainnet)</small></td></tr>
@@ -666,14 +667,15 @@ finality   1,000 midstate confs + 100 blocks</code></pre>
     <section class="sec" style="padding-top:20px">
       <div class="grid2">
         <div class="card">
-          <span class="tag" style="color:var(--purple2)">DORMANT POST-QUANTUM RECOVERY</span>
-          <p>Midwimble's everyday cryptography uses elliptic curves, like most privacy coins, and a large enough quantum computer would break it. So every output also carries a hidden recovery commitment tied to the recipient's hash-based (MSS) key, which is part of every v1 address.</p>
+          <span class="tag" style="color:var(--purple2)">POST-QUANTUM, NOW</span>
+          <p><strong>v2.0.0 makes this a post-quantum chain, not a chain with a plan.</strong> A lattice-based layer (LACT+) carries confidential transactions whose payload is committed into the block's midstate, so the proof of work covers it. From block 87,000 new value enters it and the legacy pool becomes exit-only; from block 130,200 legacy spends are sealed. Nothing about the old chain is discarded: legacy blocks stay byte-for-byte what they were.</p>
+          <p>For coins still on the legacy side, and for the records of everything before the turnstile, every output carries a hidden recovery commitment tied to the recipient's hash-based (MSS) key, part of every v1 address.</p>
           <p>If curves are ever broken, a future hard fork can activate a recovery epoch at an anchored checkpoint from before the break. Owners reclaim their coins with hash-based signatures. Elliptic-curve keys aren't consulted, so an attacker holding every curve secret still can't claim them, and total claims are capped at the checkpoint's supply.</p>
         </div>
         <div class="card">
           <span class="tag" style="color:var(--green)">WHAT THIS ISN'T</span>
           <ul>
-            <li>Midwimble is not post-quantum in normal operation.</li>
+            <li>Legacy outputs are elliptic-curve until you migrate them &mdash; and after block 130,200 they cannot move at all.</li>
             <li>The recovery path is designed and tested, but activating it is a hard fork, and it isn't wired into the node today.</li>
             <li>Recovery commitments are written by senders and consensus can't check them. Wallets flag bad ones.</li>
             <li>Your wallet builds its recovery key once, when it's created. It takes from a few seconds to a minute.</li>
@@ -845,7 +847,7 @@ midwimble wallet view-key</code></pre></div>
         <span class="tag" style="color:var(--purple2)">KNOWN LIMITATIONS</span>
         <div class="grid2" style="gap:0 40px">
           <ul>
-            <li>Not post-quantum day to day; recovery after a curve break needs a future hard fork.</li>
+            <li>Legacy outputs stay elliptic-curve until migrated, and cannot be spent at all after block 130,200.</li>
             <li>Recovery commitments are written by senders and can't be checked by consensus; wallets flag bad ones.</li>
             <li>Anchor verification is SPV-level.</li>
             <li>Conflicting anchors stop finalization rather than resolving automatically.</li>
