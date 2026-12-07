@@ -300,6 +300,14 @@ pub enum Command {
     SubmitLactTx(LactTx, oneshot::Sender<Result<[u8; 32]>>),
     /// A solved block carrying PQ transactions.
     SubmitLactBlock(LactBatch, oneshot::Sender<Result<()>>),
+    /// The PQ payloads stored for a range of heights, for a wallet syncing its
+    /// own coin set. `None` where the block carried no payload, or is not
+    /// stored.
+    LactBlocks {
+        start: u64,
+        count: u32,
+        reply: oneshot::Sender<Result<Vec<Option<LactBatch>>>>,
+    },
     /// The pool's PQ transactions with these ids (any that left it are left
     /// out), for a wallet scanning before a block confirms them.
     LactTxs(Vec<[u8; 32]>, oneshot::Sender<Vec<LactTx>>),
@@ -383,6 +391,13 @@ impl Default for LactView {
     }
 }
 
+/// Most PQ block payloads one [`NodeHandle::lact_blocks`] call may ask for.
+///
+/// Payloads are up to 400 KB each, so 32 of them is ~12.8 MB: enough for a
+/// wallet to sync in reasonable steps, and small enough that one call cannot ask
+/// a node to hold the whole chain's payloads at once.
+pub const MAX_LACT_BLOCKS_PER_QUERY: u32 = 32;
+
 #[derive(Clone)]
 pub struct NodeHandle {
     info: Arc<RwLock<NodeInfo>>,
@@ -456,6 +471,40 @@ impl NodeHandle {
         let (back, rx) = oneshot::channel();
         self.commands
             .send(Command::SubmitLactTx(tx, back))
+            .map_err(|_| anyhow!("node stopped"))?;
+        rx.await.map_err(|_| anyhow!("node stopped"))?
+    }
+
+    /// The PQ payloads of a range of heights, oldest first.
+    ///
+    /// This is what a wallet syncs its own coins from: a PQ output says nothing
+    /// about who it pays until its sealed opening is tried, so a wallet has to
+    /// see the payloads themselves rather than the UTXO set.
+    ///
+    /// # Postconditions
+    /// - `Ok(blocks)` with exactly `count` entries, `blocks[0]` for
+    ///   `start`: `Some(payload)` where a stored block carried PQ transactions,
+    ///   `None` where it carried none or is not stored (a height above the tip,
+    ///   or one pruned from the window).
+    /// - `Err` for `count == 0` or a count over
+    ///   [`MAX_LACT_BLOCKS_PER_QUERY`], so one call cannot ask for the whole
+    ///   chain's payloads and the memory to hold them.
+    pub async fn lact_blocks(&self, start: u64, count: u32) -> Result<Vec<Option<LactBatch>>> {
+        if count == 0 {
+            bail!("ask for at least one block");
+        }
+        if count > MAX_LACT_BLOCKS_PER_QUERY {
+            bail!(
+                "ask for at most {MAX_LACT_BLOCKS_PER_QUERY} blocks at a time, not {count}"
+            );
+        }
+        let (back, rx) = oneshot::channel();
+        self.commands
+            .send(Command::LactBlocks {
+                start,
+                count,
+                reply: back,
+            })
             .map_err(|_| anyhow!("node stopped"))?;
         rx.await.map_err(|_| anyhow!("node stopped"))?
     }
@@ -1588,6 +1637,27 @@ impl Node {
                 // a refusal rather than a timeout.
                 self.lact_tx_replies.insert(id, reply);
                 self.on_lact_tx(tx, None);
+            }
+            Command::LactBlocks {
+                start,
+                count,
+                reply,
+            } => {
+                // Storage reads only: the set in memory holds the same payloads,
+                // but a wallet wants them as they were *stored*, which is what
+                // another node would have committed to.
+                let mut out = Vec::with_capacity(count as usize);
+                for height in start..start.saturating_add(count as u64) {
+                    match self.storage.load_lact_batch(height) {
+                        Ok(Some(block)) if !block.is_legacy() => out.push(Some(block)),
+                        Ok(_) => out.push(None),
+                        Err(e) => {
+                            let _ = reply.send(Err(anyhow!("PQ payload at {height}: {e:#}")));
+                            return;
+                        }
+                    }
+                }
+                let _ = reply.send(Ok(out));
             }
             Command::SubmitLactBlock(block, reply) => {
                 let hash = block.batch.extension.final_hash;
