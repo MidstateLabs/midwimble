@@ -510,3 +510,246 @@ fn the_node_commit_sequence_persists_and_rewinds() {
         "the rewind removes exactly what the block made"
     );
 }
+
+// ── Pass 3B-3: forks, sync chunks and the built-in miner ─────────────────
+
+/// A PQ block replaced by a legacy block at the same height: the set comes back
+/// to where the fork left it, and the replaced payload is no longer the one the
+/// chain holds.
+#[cfg(feature = "node")]
+#[test]
+fn a_pq_block_on_a_fork_is_rewound_to_the_fork_point() {
+    use crate::storage::{LactUndo, Storage};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Storage::open(dir.path()).expect("storage");
+    let mut rng = TestRng { state: 6_001 };
+    let ctx = LactContext::lab();
+    let mut lact = LactUtxoSet::new(ctx.clone());
+    let (mut state, mut ts) = chain();
+    // Genesis, committed the way the node does it at startup.
+    storage
+        .commit_chain(
+            0,
+            std::slice::from_ref(&Batch::genesis().clone()),
+            std::slice::from_ref(&state.effects),
+            &state,
+        )
+        .expect("genesis commits");
+    let (alice, _) = wallet(1);
+
+    // Height 1: a legacy block, committed.
+    let first = state.height;
+    let b1 = next_block(&state, &ts);
+    apply(&mut state, &mut lact, &b1, &mut ts).expect("b1");
+    storage
+        .commit_chain_lact(
+            first,
+            std::slice::from_ref(&b1),
+            &[state.effects.clone()],
+            &state,
+        )
+        .expect("commit b1");
+    let set_after_1 = lact.clone();
+    let state_after_1 = state.clone();
+    let ts_after_1 = ts.clone();
+
+    // Height 2: a PQ coinbase, committed with its payload and its undo.
+    let second = state.height;
+    let total = block_reward(second).min(1_000_000);
+    let (coinbase, _, _) = pq_coinbase(&ctx, total, &alice, &mut rng);
+    let mut b2 = next_block(&state, &ts);
+    b2.txs = vec![coinbase];
+    let undo = LactUndo::record(&set_after_1, &b2.txs).expect("undo");
+    apply(&mut state, &mut lact, &b2, &mut ts).expect("b2");
+    storage
+        .commit_chain_lact(
+            second,
+            std::slice::from_ref(&b2),
+            &[state.effects.clone()],
+            &state,
+        )
+        .expect("commit b2");
+    storage.save_lact_batch(second, &b2).expect("payload");
+    storage.attach_lact_undo(second, undo).expect("undo");
+    let set_after_2 = lact.clone();
+    assert!(
+        set_after_2.len() > set_after_1.len(),
+        "the PQ coinbase minted into the set"
+    );
+
+    // A competing legacy block at the same height replaces it. The set at the
+    // fork point is taken *before* the commit, which is the only order that
+    // works: the commit rewrites the undo record the rewind would read.
+    let base = storage
+        .lact_at(&set_after_2, state.height, second)
+        .expect("set at the fork point");
+    assert_eq!(base.len(), set_after_1.len(), "the fork point is before the coinbase");
+    let mut fork_state = state_after_1.clone();
+    let mut fork_ts = ts_after_1.clone();
+    let mut fork_lact = set_after_1.clone();
+    let alt = next_block(&state_after_1, &fork_ts);
+    apply(&mut fork_state, &mut fork_lact, &alt, &mut fork_ts).expect("alt");
+    storage
+        .commit_chain_lact(
+            second,
+            std::slice::from_ref(&alt),
+            &[fork_state.effects.clone()],
+            &fork_state,
+        )
+        .expect("replace");
+    // What the node does after a replacement: the replaced payload's row goes.
+    storage
+        .save_lact_batch(second, &LactBatch::legacy(alt.batch.clone()))
+        .expect("clear");
+    storage
+        .attach_lact_undo(second, crate::storage::LactUndo::default())
+        .expect("clear undo");
+
+    // The branch is replayed: the replaced payload is undone, the winner's own
+    // (there is none) applied.
+    let after = crate::node::lact_replay_branch(&storage, base, second, fork_state.height)
+        .expect("replay");
+    assert_eq!(
+        after.len(),
+        fork_lact.len(),
+        "the PQ set ends where the winning branch leaves it"
+    );
+    let mut got: Vec<[u8; 32]> = after.iter().map(|(outpoint, _)| *outpoint).collect();
+    let mut want: Vec<[u8; 32]> = fork_lact.iter().map(|(outpoint, _)| *outpoint).collect();
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(got, want, "coin for coin");
+    assert!(
+        storage
+            .load_lact_batch(second)
+            .expect("load")
+            .map(|b| b.txs.is_empty())
+            .unwrap_or(true),
+        "the replaced payload is gone from storage"
+    );
+}
+
+/// A chunk of blocks says which of them carry a PQ payload: a legacy block's
+/// header midstate is the fold of its body, a PQ block's is not.
+#[cfg(feature = "node")]
+#[test]
+fn a_sync_chunk_tells_pq_blocks_from_legacy_ones() {
+    use crate::node::lact_payload_needed;
+
+    let mut rng = TestRng { state: 8_008 };
+    let ctx = LactContext::lab();
+    let (state, ts) = chain();
+    let (alice, _) = wallet(1);
+
+    let legacy = next_block(&state, &ts);
+    let mut header = legacy.header().expect("header");
+    header.height = state.height;
+    header.prev_midstate = state.mw_midstate;
+    assert!(
+        !lact_payload_needed(&legacy.batch, &header),
+        "a legacy block needs no payload"
+    );
+
+    let total = block_reward(state.height).min(1_000_000);
+    let mut pq = next_block(&state, &ts);
+    pq.txs = vec![pq_coinbase(&ctx, total, &alice, &mut rng).0];
+    let mut header = pq.header().expect("header");
+    header.height = state.height;
+    header.prev_midstate = state.mw_midstate;
+    assert!(
+        lact_payload_needed(&pq.batch, &header),
+        "a PQ block has to be asked for its payload"
+    );
+    // And the detector agrees with the midstate the template committed to.
+    assert_ne!(
+        header.post_tx_midstate,
+        fold_block(&state.mw_midstate, &pq.batch)
+    );
+}
+
+/// What the pool selects, sealed into a template, is a block that applies: the
+/// payload the template commits to is the payload the ledger needs.
+#[test]
+fn the_pools_selection_seals_into_a_block_that_applies() {
+    use super::lact::ledger::output_outpoint;
+    use super::lact::mempool::LactMempool;
+
+    let mut rng = TestRng { state: 3_311 };
+    let ctx = LactContext::lab();
+    let mut lact = LactUtxoSet::new(ctx.clone());
+    let (mut state, mut ts) = chain();
+    let (alice, alice_key) = wallet(1);
+    let (bob, _) = wallet(2);
+
+    // Block 1 mints a coin to Alice.
+    let total = block_reward(state.height).min(1_000_000);
+    let (coinbase, coin, opening) = pq_coinbase(&ctx, total, &alice, &mut rng);
+    let mut b1 = next_block(&state, &ts);
+    b1.txs = vec![coinbase];
+    apply(&mut state, &mut lact, &b1, &mut ts).expect("b1");
+
+    // She spends it, and the pool takes the transaction.
+    let coinbase_id = b1.txs[0].id().expect("id");
+    let outpoint = output_outpoint(&coinbase_id, 0);
+    let tx = pq_transfer(
+        &ctx,
+        outpoint,
+        &coin,
+        &opening,
+        &alice_key,
+        &bob,
+        opening.value,
+        &mut rng,
+    );
+    let mut pool = LactMempool::with_limits(ctx.clone(), 8, 4_000_000);
+    pool.insert(&tx, &lact).expect("admitted");
+    assert_eq!(pool.len(), 1);
+
+    // The miner's template carries what the pool selected, and commits to it.
+    let selected = pool.select_for_block(MAX_LACT_TXS_PER_BLOCK, MAX_LACT_BLOCK_BYTES);
+    assert_eq!(selected.len(), 1, "the pool offers its one transaction");
+    let payout = WalletKeys::random().address();
+    let stamp = ts.last().copied().expect("timestamps") + 60;
+    let (template, _) = build_template_relayed(
+        &state,
+        &ts,
+        &[],
+        &[(payout, 1)],
+        [0u8; 32],
+        Some(stamp),
+        None,
+        None,
+    )
+    .expect("template");
+    let template = template.with_lact(selected).expect("payload accepted");
+    let prev = state.mw_midstate;
+    let block = LactBatch {
+        batch: template.batch.clone(),
+        txs: template.lact_txs.clone(),
+    };
+    let header = block.header().expect("header");
+    assert_eq!(
+        header.post_tx_midstate,
+        fold_block_pq(
+            &prev,
+            &template.batch,
+            template.pq_root().expect("root")
+        ),
+        "the template folds its payload"
+    );
+    assert_ne!(
+        header.post_tx_midstate,
+        fold_block(&prev, &template.batch),
+        "the template's hash commits to the payload"
+    );
+
+    // The block it describes applies, and the pool drops it as confirmed.
+    apply(&mut state, &mut lact, &block, &mut ts).expect("the pool's block applies");
+    assert_eq!(
+        pool.remove_confirmed(&block.txs),
+        1,
+        "the confirmed transaction leaves the pool"
+    );
+    assert_eq!(pool.len(), 0);
+}

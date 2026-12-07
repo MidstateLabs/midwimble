@@ -49,7 +49,10 @@ use crate::core::orphan::{
 };
 use crate::core::relay::{MidstateHeaders, RelayFeed};
 use crate::core::snapshot::Snapshot;
-use crate::core::state::{apply_batch, apply_batch_skip_pow, apply_lact_batch, choose_best_state};
+use crate::core::state::{
+    apply_batch, apply_batch_skip_pow, apply_lact_batch, apply_lact_batch_skip_pow,
+    choose_best_state,
+};
 use crate::core::template::{select_transactions, transaction_budget};
 use crate::core::types::{
     compute_header_hash, utxo_leaf, Batch, BatchHeader, LactBatch, State, DIFFICULTY_LOOKBACK,
@@ -676,6 +679,13 @@ enum Internal {
         applied: Vec<Batch>,
         /// What each applied block changed (`State::effects`), for storage.
         effects: Vec<Arc<crate::core::types::BlockEffects>>,
+        /// The PQ payload of each applied block, when it carried one.
+        payloads: Vec<Option<LactBatch>>,
+        /// The PQ undo each payload needs to be rolled back, captured against
+        /// the set as it stood before that block.
+        undos: Vec<Option<crate::storage::LactUndo>>,
+        /// The PQ set after the chunk.
+        lact: LactUtxoSet,
         error: Option<String>,
     },
     AnchorsChecked {
@@ -712,6 +722,85 @@ enum Internal {
         pool: Option<Box<LactMempool>>,
         result: std::result::Result<[u8; 32], String>,
     },
+    /// A PQ block checked on the state and PQ set at an earlier parent.
+    LactForkChecked {
+        parent: u64,
+        block: Box<LactBatch>,
+        from: Option<PeerId>,
+        result: std::result::Result<(State, Vec<u64>, LactUtxoSet, LactUtxoSet), String>,
+    },
+}
+
+/// Whether a block's PQ transactions must be applied with it, given the header
+/// the peer sent.
+///
+/// A block with no payload is the legacy fold of its body: its header's
+/// `post_tx_midstate` **is** what `fold_block` computes. A block carrying PQ
+/// transactions commits to `lact_root` on top of that, so the two differ — and
+/// that difference is the only signal a syncing node has, since the payload is
+/// not in `Message::Batch`. It costs one hash per block and decides whether
+/// this node has to ask for something over the PQ lane before it can apply the
+/// chunk.
+pub(crate) fn lact_payload_needed(batch: &Batch, header: &BatchHeader) -> bool {
+    header.post_tx_midstate != crate::core::types::fold_block(&header.prev_midstate, batch)
+}
+
+/// Checks a PQ block on the state and PQ set at `parent`, and returns what
+/// taking it would leave.
+///
+/// Exists as a function so the fork path can be tested without a swarm: it is
+/// exactly the `state_at` + `lact_at` + `apply_lact_batch` the node runs on a
+/// worker, in that order, so a bug in any of the three fails here first.
+///
+/// # Postconditions
+/// - `Ok((state, timestamps, before, after))` for a block that applies on its
+///   parent; `after` is the PQ set the block leaves.
+/// - `Err` if the parent's state or PQ set cannot be derived, or the block does
+///   not apply (work first, then proofs).
+fn check_lact_fork(
+    storage: &Storage,
+    tip: &State,
+    tip_set: &LactUtxoSet,
+    parent: u64,
+    block: &LactBatch,
+) -> Result<(State, Vec<u64>, LactUtxoSet, LactUtxoSet)> {
+    let (mut state, timestamps) = derive_state_after(storage, tip, parent)?;
+    let mut set = storage.lact_at(tip_set, tip.height, parent + 1)?;
+    let before = set.clone();
+    apply_lact_batch(&mut state, &mut set, block, &timestamps)?;
+    Ok((state, timestamps, before, set))
+}
+
+/// The PQ set a branch leaves: `base` (the set at the fork point) with every
+/// payload in `fork..new_height` applied in order.
+///
+/// `base` has to be taken **before** the blocks are committed. A commit
+/// rewrites the undo record at each replaced height, and the PQ section of a
+/// replaced block is what `lact_at` needs to undo it — so a rewind derived
+/// after the commit would see the new branch's undos and silently keep the old
+/// branch's coins.
+///
+/// # Postconditions
+/// - `Ok(set)` with every block in `fork..new_height` that carried a payload
+///   applied in order.
+/// - `Err` if a payload no longer applies.
+pub(crate) fn lact_replay_branch(
+    storage: &Storage,
+    base: LactUtxoSet,
+    fork: u64,
+    new_height: u64,
+) -> Result<LactUtxoSet> {
+    let mut set = base;
+    for h in fork..new_height {
+        let Some(block) = storage.load_lact_batch(h)? else {
+            break;
+        };
+        for tx in &block.txs {
+            set.validate_and_apply(tx)
+                .map_err(|e| anyhow!("PQ transaction at height {h} no longer applies: {e}"))?;
+        }
+    }
+    Ok(set)
 }
 
 struct OrphanPool {
@@ -829,6 +918,12 @@ pub struct Node {
     lact_error: Option<String>,
     /// Wallets waiting to hear whether their PQ transaction was queued.
     lact_tx_replies: HashMap<[u8; 32], oneshot::Sender<Result<[u8; 32]>>>,
+    /// The PQ payload the current mining template commits to (empty for a
+    /// legacy template), kept so the mined block can be handed back with it.
+    mining_lact: Vec<LactTx>,
+    /// PQ payload requests in flight, by the height asked for, so a response
+    /// that arrives during sync is stored where the chunk will look.
+    lact_requests: HashMap<OutboundRequestId, u64>,
     reorg_cache: ReorgCache,
     stem_pool: HashMap<[u8; 32], (Transaction, Instant)>,
     seen_txs: HashSet<[u8; 32]>,
@@ -1064,6 +1159,8 @@ impl Node {
             lact_view,
             lact_error: None,
             lact_tx_replies: HashMap::new(),
+            mining_lact: Vec::new(),
+            lact_requests: HashMap::new(),
             reorg_cache: ReorgCache::default(),
             stem_pool: HashMap::new(),
             seen_txs: HashSet::new(),
@@ -1165,7 +1262,17 @@ impl Node {
                     if mined.job == self.miner.current_job() {
                         self.miner.stop();
                         tracing::info!("Mined block at height {}", self.state.height);
-                        self.handle_new_batch(mined.batch, None);
+                        if self.mining_lact.is_empty() {
+                            self.handle_new_batch(mined.batch, None);
+                        } else {
+                            // The template committed to these transactions, so
+                            // the block is meaningless without them.
+                            let block = LactBatch {
+                                batch: mined.batch,
+                                txs: std::mem::take(&mut self.mining_lact),
+                            };
+                            self.on_lact_block(block, None);
+                        }
                     }
                 }
                 Some(msg) = self.internal_rx.recv() => self.handle_internal(msg),
@@ -1177,6 +1284,10 @@ impl Node {
                 _ = fast.tick() => {
                     self.flush_stem_pool();
                     self.check_sync_timeouts();
+                    // A chunk held for a PQ payload is retried as soon as the
+                    // payload lands; this is what picks it up when nothing else
+                    // arrives to trigger it.
+                    self.try_apply_next();
                     if self.config.mine_to.is_some() && !self.miner.is_running() && !self.chain_syncing() {
                         self.refresh_mining();
                     }
@@ -1525,10 +1636,7 @@ impl Node {
                 message,
                 channel,
                 request,
-            } => {
-                let _ = request;
-                self.handle_lact_message(peer, message, channel)
-            }
+            } => self.handle_lact_message(peer, message, channel, request),
             NetworkEvent::LightRequest {
                 peer,
                 request,
@@ -1766,6 +1874,12 @@ impl Node {
                 pool,
                 result,
             } => self.on_lact_tx_checked(tx, from, pool, result),
+            Internal::LactForkChecked {
+                parent,
+                block,
+                from,
+                result,
+            } => self.on_lact_fork_checked(parent, block, from, result),
             Internal::AnchorsChecked {
                 source,
                 digests,
@@ -1829,9 +1943,13 @@ impl Node {
                 timestamps,
                 applied,
                 effects,
+                payloads,
+                undos,
+                lact,
                 error,
             } => self.on_batches_applied(
-                session, source, candidate, timestamps, applied, effects, error,
+                session, source, candidate, timestamps, applied, effects, payloads, undos, lact,
+                error,
             ),
         }
     }
@@ -2203,6 +2321,10 @@ impl Node {
             return;
         }
         let first = parent + 1;
+        // The PQ set at the fork point has to be taken before the commit
+        // replaces the undo records a rewind reads; a legacy block carries no
+        // payload of its own, so this is also the set the new branch leaves.
+        let lact_base = self.storage.lact_at(&self.lact, self.state.height, first).ok();
         if let Err(e) = self.storage.commit_chain(
             first,
             std::slice::from_ref(&batch),
@@ -2213,6 +2335,11 @@ impl Node {
             self.resolve_block(&hash, Err(format!("storage error: {e:#}")));
             return;
         }
+        // A block at the same height may have carried PQ transactions; those
+        // rows belong to the branch this one replaces.
+        if let Err(e) = self.clear_replaced_payload(first, &batch) {
+            tracing::error!("PQ payload at {} did not clear: {:#}", first, e);
+        }
         tracing::warn!(
             "REORG: block {} at height {} outweighs the {} block(s) it replaces{}",
             hex::encode(&hash[..8]),
@@ -2220,12 +2347,13 @@ impl Node {
             self.state.height - first,
             if from.is_none() { " (ours)" } else { "" },
         );
-        self.adopt_chain(
+        self.adopt_chain_lact(
             candidate,
             timestamps.into(),
             first,
             std::slice::from_ref(&batch),
             true,
+            lact_base,
         );
         self.publish_info();
         self.resolve_block(&hash, Ok(()));
@@ -2257,13 +2385,19 @@ impl Node {
     }
 
     /// Adopts a state reached by applying `blocks` from `first`.
-    fn adopt_chain(
+    ///
+    /// `lact` is the PQ set the caller worked out — a sync or a fork check has
+    /// it in hand, having applied the payloads itself. `None` means no caller
+    /// did: the set is rewound here when blocks were replaced, which is the
+    /// only remaining way it can follow the chain.
+    fn adopt_chain_lact(
         &mut self,
         state: State,
         timestamps: VecDeque<u64>,
         first: u64,
         blocks: &[Batch],
         reorg: bool,
+        lact: Option<LactUtxoSet>,
     ) {
         let old_height = self.state.height;
         let restored = if reorg {
@@ -2281,13 +2415,18 @@ impl Node {
             self.reorg_cache.record(first + i as u64, mined);
         }
         self.mempool.revalidate(&self.state);
-        // The PQ set follows the same fork: rewound when blocks were replaced,
-        // and every payload these blocks carried leaves the pool.
-        if reorg {
-            if let Err(e) = self.rewind_lact(first, old_height, self.state.height) {
-                tracing::error!("PQ set failed to rewind after a reorg: {e:#}");
-                self.lact_error = Some(format!("PQ set did not rewind after a reorg: {e:#}"));
+        // The PQ set follows the same fork: handed over by a caller that
+        // applied the payloads, or rewound here when blocks were replaced.
+        match lact {
+            Some(set) => self.lact = Arc::new(set),
+            None if reorg => {
+                if let Err(e) = self.rewind_lact(first, old_height, self.state.height) {
+                    tracing::error!("PQ set failed to rewind after a reorg: {e:#}");
+                    self.lact_error =
+                        Some(format!("PQ set did not rewind after a reorg: {e:#}"));
+                }
             }
+            None => {}
         }
         let mut confirmed = 0;
         for (i, _) in blocks.iter().enumerate() {
@@ -2365,9 +2504,7 @@ impl Node {
         if block.batch.prev_header_hash != self.state.header_hash
             || block.batch.prev_midstate != self.state.mw_midstate
         {
-            // A PQ block on an earlier parent needs the same fork machinery a
-            // legacy block gets; until that pass, say so rather than guess.
-            self.resolve_block(&hash, Err("PQ block does not extend the tip".into()));
+            self.on_lact_fork_block(block, from);
             return;
         }
         if block.batch.target != self.state.target {
@@ -2489,6 +2626,159 @@ impl Node {
         self.refresh_mining();
     }
 
+    /// Takes a PQ block on an earlier parent: checks it on that parent's state
+    /// and PQ set, and takes it only if the branch it makes is the better one.
+    ///
+    /// The legacy fork path is `check_fork_block`; this is its PQ twin, and it
+    /// differs in exactly one way — the PQ set has to be rewound to the parent
+    /// before the block can be checked, because a PQ transaction is validated
+    /// against the set as it stood there.
+    fn on_lact_fork_block(&mut self, block: LactBatch, from: Option<PeerId>) {
+        let hash = block.batch.extension.final_hash;
+        if let Some(why) = self.lact_ready() {
+            self.resolve_block(&hash, Err(why));
+            return;
+        }
+        if self.chain_syncing() {
+            self.resolve_block(&hash, Err("node is syncing".into()));
+            return;
+        }
+        let Some(parent) = self.fork_parent(&block.batch.prev_header_hash) else {
+            self.resolve_block(&hash, Err("PQ block builds on an unknown parent".into()));
+            return;
+        };
+        if self.block_validation.is_some() {
+            self.resolve_block(&hash, Err("node busy".into()));
+            return;
+        }
+        self.block_validation = Some(hash);
+        let tip = self.state.clone();
+        let tip_set = self.lact.clone();
+        let storage = self.storage.clone();
+        let checked = block.clone();
+        let tx = self.internal_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = check_lact_fork(&storage, &tip, &tip_set, parent, &checked)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::LactForkChecked {
+                parent,
+                block: Box::new(checked),
+                from,
+                result,
+            });
+        });
+    }
+
+    fn on_lact_fork_checked(
+        &mut self,
+        parent: u64,
+        block: Box<LactBatch>,
+        from: Option<PeerId>,
+        result: std::result::Result<(State, Vec<u64>, LactUtxoSet, LactUtxoSet), String>,
+    ) {
+        self.block_validation = None;
+        let block = *block;
+        let hash = block.batch.extension.final_hash;
+        let (state, timestamps, before, after) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.resolve_block(&hash, Err(e.clone()));
+                if let Some(peer) = from {
+                    self.ban_peer(peer, "invalid PQ block on a fork");
+                }
+                return;
+            }
+        };
+        // The same fork choice the legacy path makes: only a strictly better
+        // branch is taken, and `choose_best_state` is the one judge of that.
+        if choose_best_state(&self.state, &state).header_hash != state.header_hash {
+            self.resolve_block(&hash, Err("fork is not the better chain".into()));
+            return;
+        }
+        let undo = match crate::storage::LactUndo::record(&before, &block.txs) {
+            Ok(u) => u,
+            Err(e) => {
+                self.resolve_block(&hash, Err(format!("PQ undo could not be recorded: {e:#}")));
+                return;
+            }
+        };
+        let first = parent + 1;
+        let old_tip = self.state.height;
+        // The set at the fork point, taken before the commit replaces the undo
+        // records a rewind would have to read.
+        let base = match self.storage.lact_at(&self.lact, old_tip, first) {
+            Ok(set) => set,
+            Err(e) => {
+                self.resolve_block(
+                    &hash,
+                    Err(format!("PQ set at the fork point is unavailable: {e:#}")),
+                );
+                return;
+            }
+        };
+        if let Err(e) = self.storage.commit_chain_lact(
+            first,
+            std::slice::from_ref(&block),
+            std::slice::from_ref(&state.effects),
+            &state,
+        ) {
+            tracing::error!("Failed to persist a PQ fork block at {}: {:#}", first, e);
+            self.resolve_block(&hash, Err(format!("storage error: {e:#}")));
+            return;
+        }
+        // The new branch's payloads, in order: this block's own, and any the
+        // branch inherits from blocks the reorg did not replace.
+        let persisted = self
+            .storage
+            .save_lact_batch(first, &block)
+            .and_then(|()| self.storage.attach_lact_undo(first, undo))
+            .and_then(|()| {
+                let rebuilt = lact_replay_branch(&self.storage, base, first, state.height)?;
+                self.storage.save_lact_utxos(&rebuilt)?;
+                Ok(rebuilt)
+            });
+        let rebuilt = match persisted {
+            Ok(set) => set,
+            Err(e) => {
+                tracing::error!("Failed to persist PQ state for a fork: {:#}", e);
+                self.lact_error = Some(format!("PQ state for a fork did not persist: {e:#}"));
+                self.publish_lact();
+                self.resolve_block(&hash, Err(format!("storage error: {e:#}")));
+                return;
+            }
+        };
+        // `after` is the set this block leaves on its parent; the rebuilt one
+        // is what the whole branch leaves, and they must agree at the tip.
+        if rebuilt.len() != after.len() {
+            tracing::warn!(
+                "PQ set after the reorg has {} outputs, the fork check said {}",
+                rebuilt.len(),
+                after.len()
+            );
+        }
+        self.resolve_block(&hash, Ok(()));
+        let ts: std::collections::VecDeque<u64> = timestamps.into();
+        self.adopt_chain_lact(
+            state,
+            ts,
+            first,
+            std::slice::from_ref(&block.batch),
+            true,
+            Some(rebuilt),
+        );
+        self.network
+            .broadcast_except(from, Message::Batch(block.batch.clone()));
+        if let Some(msg) = LactMessage::block(&block) {
+            self.network.lact_broadcast_except(from, msg);
+        }
+        tracing::info!(
+            "PQ fork block at height {} replaced {} block(s)",
+            first,
+            old_tip.saturating_sub(first)
+        );
+        self.refresh_mining();
+    }
+
     /// Takes a PQ transaction: validates it against the confirmed set off the
     /// event loop, then queues it and gossips it to peers that speak PQ.
     fn on_lact_tx(&mut self, tx: LactTx, from: Option<PeerId>) {
@@ -2575,6 +2865,7 @@ impl Node {
         peer: PeerId,
         message: LactMessage,
         channel: Option<ResponseChannel<LactMessage>>,
+        request: Option<OutboundRequestId>,
     ) {
         match message {
             LactMessage::Tx(bytes) => match LactTx::from_bytes(&bytes) {
@@ -2582,7 +2873,17 @@ impl Node {
                 Err(e) => tracing::debug!("PQ transaction from {} does not decode: {e}", peer),
             },
             LactMessage::Block(bytes) => match LactBatch::from_bytes(&bytes) {
-                Ok(block) => self.on_lact_block(block, Some(peer)),
+                Ok(block) => match request.and_then(|id| self.lact_requests.remove(&id)) {
+                    // A payload this node asked for to go with a sync chunk:
+                    // store it where the chunk looks, then try the chunk again.
+                    Some(height) => match self.storage.save_lact_batch(height, &block) {
+                        Ok(()) => self.try_apply_next(),
+                        Err(e) => {
+                            tracing::warn!("PQ payload for {} did not persist: {e:#}", height)
+                        }
+                    },
+                    None => self.on_lact_block(block, Some(peer)),
+                },
                 Err(e) => tracing::debug!("PQ block from {} does not decode: {e}", peer),
             },
             LactMessage::GetState => {
@@ -3806,16 +4107,62 @@ impl Node {
         chunk.batches.drain(..skip);
         chunk.headers.drain(..skip);
 
+        let source = chunk.source;
+        // PQ payloads this chunk needs. A block whose header midstate is not
+        // the legacy fold of its body carried PQ transactions, and they have to
+        // be applied with it. When this node does not hold one, the chunk is
+        // kept and the payload is fetched over the PQ lane: a legacy peer can
+        // serve the block and a PQ peer the payload, and the chunk goes through
+        // once both are here.
+        let mut payloads: Vec<Option<LactBatch>> = Vec::with_capacity(chunk.batches.len());
+        let mut missing: Vec<u64> = Vec::new();
+        for (batch, header) in chunk.batches.iter().zip(chunk.headers.iter()) {
+            if lact_payload_needed(batch, header) {
+                match self.storage.load_lact_batch(header.height) {
+                    Ok(Some(block)) if !block.txs.is_empty() => payloads.push(Some(block)),
+                    _ => {
+                        payloads.push(None);
+                        missing.push(header.height);
+                    }
+                }
+            } else {
+                payloads.push(None);
+            }
+        }
+        if !missing.is_empty() {
+            let asked = missing.len();
+            for height in missing {
+                let id = self.network.lact_request(source, LactMessage::GetBlock { height });
+                self.lact_requests.insert(id, height);
+            }
+            tracing::info!(
+                "{asked} PQ payload(s) missing from {source} for the chunk at {k}: asked the PQ lane, chunk kept"
+            );
+            b.applying = false;
+            b.buffered_bytes += chunk.bytes;
+            b.buffer.insert(k, chunk);
+            return;
+        }
+
         let mut state = b.candidate.take().expect("checked above");
         let mut ts = b.timestamps.clone();
+        // The PQ set these blocks apply to: the tip's, or the one the staged
+        // blocks already left.
+        let mut lact = b
+            .staged_lact
+            .clone()
+            .unwrap_or_else(|| (*self.lact).clone());
         b.applying = true;
         let tx = self.internal_tx.clone();
-        let source = chunk.source;
         tokio::task::spawn_blocking(move || {
             let mut applied = Vec::new();
             let mut effects = Vec::new();
+            let mut applied_payloads: Vec<Option<LactBatch>> = Vec::new();
+            let mut undos: Vec<Option<crate::storage::LactUndo>> = Vec::new();
             let mut error = None;
-            for (batch, header) in chunk.batches.into_iter().zip(chunk.headers) {
+            for ((batch, header), payload) in
+                chunk.batches.into_iter().zip(chunk.headers).zip(payloads)
+            {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     error = Some("sync session ended".into());
                     break;
@@ -3829,12 +4176,33 @@ impl Node {
                     ));
                     break;
                 }
-                if let Err(e) = apply_batch_skip_pow(
-                    &mut state,
-                    &batch,
-                    ts.make_contiguous(),
-                    compute_header_hash(&header),
-                ) {
+                // What the block removes from the set, captured before it is
+                // applied so a reorg can put it back.
+                let undo = match &payload {
+                    Some(block) => match crate::storage::LactUndo::record(&lact, &block.txs) {
+                        Ok(u) => Some(u),
+                        Err(e) => {
+                            error = Some(format!(
+                                "PQ undo for block {} cannot be recorded: {e:#}",
+                                header.height
+                            ));
+                            break;
+                        }
+                    },
+                    None => None,
+                };
+                let hash = compute_header_hash(&header);
+                let result = match &payload {
+                    Some(block) => apply_lact_batch_skip_pow(
+                        &mut state,
+                        &mut lact,
+                        block,
+                        ts.make_contiguous(),
+                        hash,
+                    ),
+                    None => apply_batch_skip_pow(&mut state, &batch, ts.make_contiguous(), hash),
+                };
+                if let Err(e) = result {
                     error = Some(format!("block {} invalid: {e:#}", header.height));
                     break;
                 }
@@ -3844,6 +4212,8 @@ impl Node {
                 }
                 applied.push(batch);
                 effects.push(state.effects.clone());
+                applied_payloads.push(payload);
+                undos.push(undo);
             }
             let _ = tx.send(Internal::BatchesApplied {
                 session: id,
@@ -3852,6 +4222,9 @@ impl Node {
                 timestamps: ts,
                 applied,
                 effects,
+                payloads: applied_payloads,
+                undos,
+                lact,
                 error,
             });
         });
@@ -3866,6 +4239,9 @@ impl Node {
         new_ts: VecDeque<u64>,
         applied: Vec<Batch>,
         effects: Vec<Arc<crate::core::types::BlockEffects>>,
+        payloads: Vec<Option<LactBatch>>,
+        undos: Vec<Option<crate::storage::LactUndo>>,
+        lact: LactUtxoSet,
         error: Option<String>,
     ) {
         let Some(mut s) = self.sync.take() else {
@@ -3895,37 +4271,81 @@ impl Node {
                 if !applied.is_empty() {
                     if our_height != first {
                         fatal = Some((false, "chain tip moved during sync".into()));
-                    } else if let Err(e) = self
-                        .storage
-                        .commit_chain(first, &applied, &effects, &new_state)
-                    {
-                        fatal = Some((false, format!("persisting synced blocks failed: {e:#}")));
                     } else {
-                        self.adopt_chain(new_state.clone(), new_ts, first, &applied, false);
+                        let blocks = Self::lact_blocks(&applied, &payloads);
+                        if let Err(e) = self
+                            .storage
+                            .commit_chain_lact(first, &blocks, &effects, &new_state)
+                        {
+                            fatal =
+                                Some((false, format!("persisting synced blocks failed: {e:#}")));
+                        } else if let Err(e) =
+                            self.persist_lact_run(first, &blocks, &undos, &lact)
+                        {
+                            fatal = Some((false, e));
+                        } else {
+                            self.adopt_chain_lact(
+                                new_state.clone(),
+                                new_ts.clone(),
+                                first,
+                                &applied,
+                                false,
+                                Some(lact.clone()),
+                            );
+                        }
                     }
                 }
             } else {
                 b.staged.extend(applied);
                 b.staged_effects.extend(effects);
+                b.staged_payloads.extend(payloads);
+                b.staged_undos.extend(undos);
+                b.staged_lact = Some(lact);
                 let heavier = new_state.weight() > self.state.weight()
                     && choose_best_state(&self.state, &new_state).mw_midstate
                         == new_state.mw_midstate;
                 if heavier {
                     let blocks = std::mem::take(&mut b.staged);
                     let staged_effects = std::mem::take(&mut b.staged_effects);
-                    match self
-                        .storage
-                        .commit_chain(b.fork, &blocks, &staged_effects, &new_state)
-                    {
+                    let staged_payloads = std::mem::take(&mut b.staged_payloads);
+                    let staged_undos = std::mem::take(&mut b.staged_undos);
+                    let staged_lact = b
+                        .staged_lact
+                        .take()
+                        .unwrap_or_else(|| (*self.lact).clone());
+                    let with_pq = Self::lact_blocks(&blocks, &staged_payloads);
+                    match self.storage.commit_chain_lact(
+                        b.fork,
+                        &with_pq,
+                        &staged_effects,
+                        &new_state,
+                    ) {
                         Ok(()) => {
-                            tracing::warn!(
-                                "REORG: replaced {} block(s) from height {}; new height {}",
-                                self.state.height - b.fork,
+                            match self.persist_lact_run(
                                 b.fork,
-                                new_state.height
-                            );
-                            self.adopt_chain(new_state.clone(), new_ts, b.fork, &blocks, true);
-                            b.committed = true;
+                                &with_pq,
+                                &staged_undos,
+                                &staged_lact,
+                            ) {
+                                Err(e) => fatal = Some((false, e)),
+                                Ok(()) => {
+                                    tracing::warn!(
+                                        "REORG: replaced {} block(s) from height {}; new height {}",
+                                        self.state.height - b.fork,
+                                        b.fork,
+                                        new_state.height
+                                    );
+                                    self.adopt_chain_lact(
+                                        new_state.clone(),
+                                        new_ts.clone(),
+                                        b.fork,
+                                        &blocks,
+                                        true,
+                                        Some(staged_lact),
+                                    );
+                                    b.committed = true;
+                                }
+                            }
                         }
                         Err(e) => fatal = Some((false, format!("persisting reorg failed: {e:#}"))),
                     }
@@ -3982,6 +4402,81 @@ impl Node {
         self.schedule_batch_requests();
         self.maybe_finish_sync();
         self.publish_info();
+    }
+
+    /// The `LactBatch` list a commit needs: each applied block with the payload
+    /// it carried, or as a legacy block when it had none.
+    fn lact_blocks(applied: &[Batch], payloads: &[Option<LactBatch>]) -> Vec<LactBatch> {
+        applied
+            .iter()
+            .enumerate()
+            .map(|(i, batch)| match payloads.get(i).and_then(|p| p.clone()) {
+                Some(block) => block,
+                None => LactBatch::legacy(batch.clone()),
+            })
+            .collect()
+    }
+
+    /// Forgets the PQ payload a replaced block left at `height`: the row is
+    /// rewritten as the legacy block and its undo cleared.
+    ///
+    /// Without this a reorg that puts a legacy block where a PQ one was would
+    /// leave the old transactions in the table, and the next replay of that
+    /// branch would resurrect coins the winning branch never had.
+    fn clear_replaced_payload(&self, height: u64, block: &Batch) -> Result<()> {
+        let held = self.storage.load_lact_batch(height)?;
+        if held.map(|b| !b.txs.is_empty()).unwrap_or(false) {
+            self.storage
+                .save_lact_batch(height, &LactBatch::legacy(block.clone()))?;
+            if self
+                .storage
+                .lact_undo(height)?
+                .is_some_and(|u| !u.spent.is_empty() || !u.created.is_empty())
+            {
+                self.storage
+                    .attach_lact_undo(height, crate::storage::LactUndo::default())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists a committed run of PQ state: each block's payload (or the empty
+    /// payload that replaces one), what each PQ block removed from the set, and
+    /// the set the run leaves.
+    fn persist_lact_run(
+        &mut self,
+        first: u64,
+        blocks: &[LactBatch],
+        undos: &[Option<crate::storage::LactUndo>],
+        set: &LactUtxoSet,
+    ) -> std::result::Result<(), String> {
+        for (i, block) in blocks.iter().enumerate() {
+            let height = first + i as u64;
+            if block.is_legacy() {
+                self.clear_replaced_payload(height, &block.batch)
+                    .map_err(|e| format!("PQ payload at {height} did not clear: {e:#}"))?;
+                continue;
+            }
+            self.storage
+                .save_lact_batch(height, block)
+                .map_err(|e| format!("PQ payload at {height} did not persist: {e:#}"))?;
+            match undos.get(i).and_then(|u| u.clone()) {
+                Some(undo) => self
+                    .storage
+                    .attach_lact_undo(height, undo)
+                    .map_err(|e| format!("PQ undo at {height} did not persist: {e:#}"))?,
+                // A payload with no undo could never be rolled back; refusing
+                // here is what keeps a later reorg from being half-applied.
+                None => {
+                    return Err(format!(
+                        "PQ payload at {height} has no undo record to roll it back with"
+                    ))
+                }
+            }
+        }
+        self.storage
+            .save_lact_utxos(set)
+            .map_err(|e| format!("PQ set did not persist: {e:#}"))
     }
 
     // ── Finality and snapshots ──────────────────────────────────────────
@@ -4429,6 +4924,29 @@ impl Node {
         drop(feed);
         match template {
             Ok(t) => {
+                // PQ payload, when the pool has any: the template's mining hash
+                // then commits to it, and the miner's block is handed back with
+                // it attached. Empty is the byte-identical legacy template.
+                let lact_txs = self.lact_template_payload();
+                let t = if lact_txs.is_empty() {
+                    self.mining_lact.clear();
+                    t
+                } else {
+                    match t.with_lact(lact_txs) {
+                        Ok(t) => {
+                            self.mining_lact = t.lact_txs.clone();
+                            t
+                        }
+                        Err(e) => {
+                            // Only an over-budget payload can get here, which
+                            // `select_for_block` does not produce: refuse this
+                            // template rather than mine a hash no node accepts.
+                            tracing::warn!("PQ payload refused for this template: {e:#}");
+                            self.mining_lact.clear();
+                            return;
+                        }
+                    }
+                };
                 if let Some(b) = base.filter(|b| b.height() == t.height) {
                     if !self.orphan.announced {
                         self.orphan.announced = true;

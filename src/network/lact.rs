@@ -199,6 +199,84 @@ impl LactMessage {
     }
 }
 
+/// A peer's PQ budget: how many messages it may send in one window.
+///
+/// Exists because PQ messages are expensive by construction — a block is up to
+/// 400 KB of polynomials and costs four ~9 ms verifications — so one peer with
+/// a fast link could otherwise keep this node's blocking workers busy with
+/// nothing but its own traffic. The budget is counted in *cost*, not messages:
+/// a block costs more than a transaction, and a `GetState` costs least.
+///
+/// The window is fixed rather than sliding: a peer that bursts right at a
+/// boundary may send two windows' worth in quick succession, which the
+/// per-message size caps already bound and which keeps this a counter instead
+/// of a queue.
+#[derive(Clone, Copy, Debug)]
+pub struct LactRate {
+    window_start: std::time::Instant,
+    used: u32,
+}
+
+/// Length of a [`LactRate`] window.
+pub const LACT_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Budget per window, in cost units: a transaction costs [`LACT_TX_COST`], a
+/// block or a block-serving request [`LACT_BLOCK_COST`], everything else one.
+pub const LACT_MSGS_PER_WINDOW: u32 = 60;
+/// What one gossiped transaction costs.
+pub const LACT_TX_COST: u32 = 2;
+/// What one block, or a request that makes this node read and send blocks,
+/// costs.
+pub const LACT_BLOCK_COST: u32 = 10;
+
+impl Default for LactRate {
+    fn default() -> Self {
+        LactRate::starting_at(std::time::Instant::now())
+    }
+}
+
+impl LactRate {
+    /// A budget whose window opened at `now`: the same as [`LactRate::default`]
+    /// for a running node, and what lets a test drive the clock.
+    pub fn starting_at(now: std::time::Instant) -> Self {
+        LactRate {
+            window_start: now,
+            used: 0,
+        }
+    }
+
+    /// What a message costs against the budget.
+    pub fn cost(msg: &LactMessage) -> u32 {
+        match msg {
+            LactMessage::Tx(_) => LACT_TX_COST,
+            LactMessage::Block(_) | LactMessage::Blocks { .. } | LactMessage::GetBlocks { .. } => {
+                LACT_BLOCK_COST
+            }
+            LactMessage::GetState
+            | LactMessage::StateInfo { .. }
+            | LactMessage::GetBlock { .. }
+            | LactMessage::Pong => 1,
+        }
+    }
+
+    /// Charges `cost` against the window and says whether it fits.
+    ///
+    /// # Postconditions
+    /// - `true` while the window's total is within [`LACT_MSGS_PER_WINDOW`];
+    ///   the charge is still made, so a peer that overruns does not get a free
+    ///   reset by being refused.
+    /// - Once judged, the window has run for [`LACT_WINDOW`], the total starts
+    ///   again from this charge.
+    pub fn allow(&mut self, cost: u32, now: std::time::Instant) -> bool {
+        if now.saturating_duration_since(self.window_start) >= LACT_WINDOW {
+            self.window_start = now;
+            self.used = 0;
+        }
+        self.used = self.used.saturating_add(cost);
+        self.used <= LACT_MSGS_PER_WINDOW
+    }
+}
+
 /// The codec for [`LactMessage`]: a `u32` length prefix, then bincode.
 #[derive(Debug, Clone, Default)]
 pub struct LactCodec;
@@ -404,6 +482,39 @@ mod tests {
             .as_tx()
             .expect("a transaction");
         assert_eq!(back.id().expect("id"), tx.id().expect("id"));
+    }
+
+    /// One peer cannot spend more than a window's budget on PQ traffic, and the
+    /// next window starts clean.
+    #[test]
+    fn a_peers_pq_budget_is_enforced_per_window() {
+        let start = std::time::Instant::now();
+        let mut rate = LactRate::starting_at(start);
+        let block = LactMessage::Block(Vec::new());
+        assert_eq!(LactRate::cost(&block), LACT_BLOCK_COST);
+
+        // A window holds a fixed number of blocks, and no more.
+        let fits = LACT_MSGS_PER_WINDOW / LACT_BLOCK_COST;
+        for i in 0..fits {
+            assert!(
+                rate.allow(LactRate::cost(&block), start),
+                "block {i} is within the budget"
+            );
+        }
+        assert!(
+            !rate.allow(LactRate::cost(&block), start),
+            "the next block is over it"
+        );
+        // Being refused is not a reset: the refusal still counts.
+        assert!(!rate.allow(1, start), "the overrun keeps counting");
+
+        // The next window starts clean.
+        assert!(rate.allow(LactRate::cost(&block), start + LACT_WINDOW));
+
+        // Costs are ordered the way the work is: a block costs more than a
+        // transaction, which costs more than a state query.
+        assert!(LactRate::cost(&LactMessage::GetState) < LACT_TX_COST);
+        assert!(LACT_TX_COST < LACT_BLOCK_COST);
     }
 
     /// The decoder refuses what the consensus budget would too, before the node

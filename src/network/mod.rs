@@ -527,6 +527,8 @@ pub struct Network {
     pending_requests: HashMap<OutboundRequestId, PeerId>,
     /// PQ requests in flight (a separate id space from the legacy lane).
     pending_lact: HashMap<OutboundRequestId, PeerId>,
+    /// Each peer's PQ budget, per [`crate::network::lact::LACT_WINDOW`].
+    lact_rates: HashMap<PeerId, crate::network::lact::LactRate>,
     /// Peers whose identify lists the PQ protocol: the only ones this node
     /// gossips PQ messages to. A legacy peer is never sent one, so it never
     /// has to decode something it does not know.
@@ -594,6 +596,7 @@ impl Network {
             connected: HashMap::new(),
             pending_requests: HashMap::new(),
             pending_lact: HashMap::new(),
+            lact_rates: HashMap::new(),
             lact_peers: HashSet::new(),
             nat_status: NatStatus::Unknown,
             declared_public: false,
@@ -850,6 +853,12 @@ impl Network {
             .iter()
             .filter(|p| self.connected.contains_key(p))
             .count()
+    }
+
+    /// Clears a peer's PQ budget when it disconnects, so a reconnect starts
+    /// with a full one.
+    fn forget_lact_rate(&mut self, peer: PeerId) {
+        self.lact_rates.remove(&peer);
     }
 
     /// Answers a PQ request.
@@ -1379,6 +1388,21 @@ impl Network {
                     request_response::Message::Request {
                         request, channel, ..
                     } => {
+                        // A peer's PQ traffic is budgeted, because every block
+                        // it sends costs this node four ~9 ms verifications.
+                        // A request over budget is answered with the cheapest
+                        // message there is rather than left to time out.
+                        let now = Instant::now();
+                        let cost = crate::network::lact::LactRate::cost(&request);
+                        if !self.lact_rates.entry(peer).or_default().allow(cost, now) {
+                            tracing::debug!("PQ rate limit for {}: request dropped", peer);
+                            let _ = self
+                                .swarm
+                                .behaviour_mut()
+                                .rr_lact
+                                .send_response(channel, LactMessage::Pong);
+                            return None;
+                        }
                         return Some(NetworkEvent::LactMessage {
                             peer,
                             message: request,
@@ -1715,6 +1739,7 @@ impl Network {
                     // The peer is gone: it must identify again before it is
                     // gossiped PQ messages.
                     self.lact_peers.remove(&peer_id);
+                    self.forget_lact_rate(peer_id);
                     if endpoint.is_dialer() && cause.is_some() && !identified {
                         // It hung up before saying what it is: a midstate node
                         // that has banned this node, a peer that is full. Not a

@@ -282,6 +282,13 @@ pub struct BlockSync {
     /// and what applying each changed (`State::effects`).
     pub staged: Vec<Batch>,
     pub staged_effects: Vec<std::sync::Arc<crate::core::types::BlockEffects>>,
+    /// The PQ payload of each staged block, when it carried one.
+    pub staged_payloads: Vec<Option<crate::core::types::LactBatch>>,
+    /// The PQ undo each staged payload needs, captured before its block.
+    pub staged_undos: Vec<Option<crate::storage::LactUndo>>,
+    /// The PQ set after the last staged chunk: what the next chunk starts
+    /// from, and what a commit adopts.
+    pub staged_lact: Option<crate::core::lact::ledger::LactUtxoSet>,
     /// Whether our chain has been replaced (always true for fast-forwards).
     pub committed: bool,
     pub buffer: BTreeMap<u64, Chunk>,
@@ -305,6 +312,9 @@ impl BlockSync {
             rebuilding: false,
             staged: Vec::new(),
             staged_effects: Vec::new(),
+            staged_payloads: Vec::new(),
+            staged_undos: Vec::new(),
+            staged_lact: None,
             committed,
             buffer: BTreeMap::new(),
             buffered_bytes: 0,
