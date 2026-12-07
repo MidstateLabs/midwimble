@@ -289,6 +289,12 @@ impl Snapshot {
             kernel_excess_sum: self.parts.kernel_excess_sum,
             total_kernel_offset: self.parts.total_kernel_offset,
             supply: self.parts.supply,
+            // A snapshot carries no turnstile history yet: every chain this
+            // software has checkpointed is below `H_PQ`, so the pool is the whole
+            // schedule. A snapshot taken after activation needs the figure added
+            // to the checkpoint before it can be restored from.
+            legacy_pool_remaining: crate::core::turnstile::Turnstile::default()
+                .pool_at_activation(),
             depth: cp.mw_cumulative_work,
             target: calculate_target(cp.mw_height, tip.timestamp),
             height: cp.mw_height,

@@ -694,6 +694,19 @@ pub struct State {
     pub total_kernel_offset: Scalar32,
     /// Coins minted so far.
     pub supply: u64,
+    /// Value still in the legacy pool that the turnstile may move to the PQ set.
+    ///
+    /// Starts at everything the legacy schedule issued before
+    /// [`super::turnstile::H_PQ`] and only ever falls, by what each block burns.
+    /// It is what bounds the turnstile from above: no chain of burns can mint
+    /// more PQ value than the legacy schedule ever minted, however the legacy
+    /// half is forged.
+    ///
+    /// `#[serde(default)]` so a state written before the field existed reads as
+    /// zero — an older build's state has no pool to spend, which is the safe
+    /// reading, and every path that could burn refuses against it.
+    #[serde(default)]
+    pub legacy_pool_remaining: u64,
     /// Cumulative proof-of-work: what checkpoints and anchors measure.
     pub depth: u128,
     /// The part of `depth` fork choice leaves out: the work the work cap and
@@ -787,6 +800,7 @@ impl State {
             work_floor: Default::default(),
             effects: Default::default(),
             capped: 0,
+            legacy_pool_remaining: super::turnstile::Turnstile::default().pool_at_activation(),
             utxos: im::HashMap::new(),
             utxo_set: UtxoAccumulator::new(),
             kernels: UtxoAccumulator::new(),

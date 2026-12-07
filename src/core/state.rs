@@ -26,6 +26,7 @@ use super::lact::ledger::LactUtxoSet;
 use super::lact::tx::{LactKind, LactTx};
 use super::mw::crypto::{compress, decompress, scalar_from_bytes};
 use super::mw::{Coinbase, Context, Output, Transaction};
+use super::turnstile::Turnstile;
 use super::types::*;
 use anyhow::{anyhow, bail, Result};
 use primitive_types::U256;
@@ -232,7 +233,16 @@ pub fn calculate_work(target: &[u8; 32]) -> u128 {
 
 /// Full validation, proof of work included.
 pub fn apply_batch(state: &mut State, batch: &Batch, previous_timestamps: &[u64]) -> Result<()> {
-    apply_batch_internal(state, batch, previous_timestamps, None, false, None, false)
+    apply_batch_internal(
+        state,
+        batch,
+        previous_timestamps,
+        None,
+        false,
+        None,
+        false,
+        &Turnstile::default(),
+    )
 }
 
 /// Skips recomputing the proof of work.
@@ -255,6 +265,7 @@ pub fn apply_batch_skip_pow(
         false,
         None,
         false,
+        &Turnstile::default(),
     )
 }
 
@@ -277,6 +288,7 @@ pub fn apply_batch_trusted(
         true,
         None,
         false,
+        &Turnstile::default(),
     )
 }
 
@@ -299,7 +311,7 @@ pub fn apply_batch_trusted(
 ///   the network without a byte of proof of work to show for it.
 /// - `Err` otherwise, before any PQ proof is checked.
 pub fn validate_lact_contents(txs: &[LactTx], height: u64) -> Result<()> {
-    validate_lact_contents_with_burns(txs, height, &[])
+    validate_lact_contents_with_burns(txs, height, &[], &Turnstile::default())
 }
 
 /// [`validate_lact_contents`] for a block that carries legacy burns.
@@ -320,6 +332,7 @@ pub fn validate_lact_contents_with_burns(
     txs: &[LactTx],
     height: u64,
     burns: &[super::lact::burn::LegacyBurn],
+    turns: &Turnstile,
 ) -> Result<()> {
     if !txs.is_empty() && height == 0 {
         bail!("genesis carries no PQ transactions");
@@ -430,6 +443,22 @@ pub fn validate_lact_contents_with_burns(
     if minted > cap {
         bail!("block {height} mints {minted} PQ coins, over the {cap} it may mint");
     }
+    // From activation the reward is PQ-only, and it is claimed here rather than
+    // by a legacy coinbase: exactly the schedule's figure, so a miner cannot
+    // withhold it (the supply would silently fall behind) or take more.
+    if turns.exits_only(height) && reward_cap > 0 {
+        match txs.first().filter(|tx| tx.kind == LactKind::Coinbase) {
+            Some(tx) if tx.header.v_in == reward_cap => {}
+            Some(tx) => bail!(
+                "block {height} pays a PQ coinbase of {}, but the schedule pays {reward_cap}",
+                tx.header.v_in
+            ),
+            None => bail!(
+                "block {height} pays no PQ coinbase; from {} the reward is PQ-only",
+                turns.h_pq
+            ),
+        }
+    }
     Ok(())
 }
 
@@ -451,7 +480,28 @@ pub fn apply_lact_batch(
     block: &LactBatch,
     previous_timestamps: &[u64],
 ) -> Result<()> {
-    apply_lact_batch_internal(state, lact, block, previous_timestamps, None)
+    apply_lact_batch_with(
+        state,
+        lact,
+        block,
+        previous_timestamps,
+        &Turnstile::default(),
+    )
+}
+
+/// [`apply_lact_batch`] against an explicit turnstile schedule.
+///
+/// Exists so a test can run the whole phase diagram — exit-only, velocity cap,
+/// sunset — inside a handful of blocks. Consensus callers pass
+/// [`Turnstile::default`].
+pub fn apply_lact_batch_with(
+    state: &mut State,
+    lact: &mut LactUtxoSet,
+    block: &LactBatch,
+    previous_timestamps: &[u64],
+    turns: &Turnstile,
+) -> Result<()> {
+    apply_lact_batch_internal(state, lact, block, previous_timestamps, None, turns)
 }
 
 /// [`apply_lact_batch`] without recomputing the proof of work.
@@ -466,7 +516,33 @@ pub fn apply_lact_batch_skip_pow(
     previous_timestamps: &[u64],
     verified_mining_hash: [u8; 32],
 ) -> Result<()> {
-    apply_lact_batch_internal(state, lact, block, previous_timestamps, Some(verified_mining_hash))
+    apply_lact_batch_skip_pow_with(
+        state,
+        lact,
+        block,
+        previous_timestamps,
+        verified_mining_hash,
+        &Turnstile::default(),
+    )
+}
+
+/// [`apply_lact_batch_skip_pow`] against an explicit turnstile schedule.
+pub fn apply_lact_batch_skip_pow_with(
+    state: &mut State,
+    lact: &mut LactUtxoSet,
+    block: &LactBatch,
+    previous_timestamps: &[u64],
+    verified_mining_hash: [u8; 32],
+    turns: &Turnstile,
+) -> Result<()> {
+    apply_lact_batch_internal(
+        state,
+        lact,
+        block,
+        previous_timestamps,
+        Some(verified_mining_hash),
+        turns,
+    )
 }
 
 fn apply_lact_batch_internal(
@@ -475,6 +551,7 @@ fn apply_lact_batch_internal(
     block: &LactBatch,
     previous_timestamps: &[u64],
     preverified_hash: Option<[u8; 32]>,
+    turns: &Turnstile,
 ) -> Result<()> {
     if block.is_legacy() {
         // No PQ payload: byte-for-byte the legacy path, including the midstate.
@@ -488,6 +565,7 @@ fn apply_lact_batch_internal(
             false,
             None,
             false,
+            turns,
         );
     }
 
@@ -498,7 +576,13 @@ fn apply_lact_batch_internal(
     //    and each is checked to open to the note it carries before any of this
     //    is believed.
     let burns = crate::core::lact::burn::burns_in(&block.batch)?;
-    validate_lact_contents_with_burns(&block.txs, state.height, &burns)?;
+    validate_lact_contents_with_burns(&block.txs, state.height, &burns, turns)?;
+    // 1b. The phase gates and the two caps. A block that burns more than the
+    //     velocity cap, more than the pool holds, or anything at all after the
+    //     sunset is refused here — before its work is hashed, because none of
+    //     these depend on it.
+    let burned = crate::core::lact::burn::total_burned(&burns)?;
+    turns.check_burn_limits(state.height, burned, state.legacy_pool_remaining)?;
     let root = block
         .pq_root()?
         .expect("a non-empty PQ payload has a root");
@@ -548,7 +632,18 @@ fn apply_lact_batch_internal(
         false,
         Some(root),
         !burns.is_empty(),
+        turns,
     )?;
+
+    // 5. The pool the burns came out of. It can only fall, and only by value that
+    //    the legacy half actually spent, so `sum(burns) <= legacy_pool_remaining`
+    //    holds for every block that is ever accepted.
+    if burned > 0 {
+        state.legacy_pool_remaining = state
+            .legacy_pool_remaining
+            .checked_sub(burned)
+            .ok_or_else(|| anyhow!("the legacy pool cannot go negative"))?;
+    }
     *lact = next;
     Ok(())
 }
@@ -842,9 +937,15 @@ fn apply_batch_internal(
     skip_crypto: bool,
     pq_root: Option<[u8; 32]>,
     allow_burns: bool,
+    turns: &Turnstile,
 ) -> Result<()> {
     let height = state.height;
     let is_genesis = height == 0;
+
+    // 0. The turnstile's phase gates. Before activation this is a no-op, which
+    //    is what keeps every historical block judged by exactly the rules it was
+    //    mined under.
+    turns.check_legacy_body(batch, height)?;
 
     // 1. Parent linkage.
     if batch.prev_midstate != state.mw_midstate {
@@ -1023,7 +1124,15 @@ fn apply_batch_internal(
     //     before the mainnet switch, mint the full scheduled reward. From
     //     OVER_CAP_INVALID_FROM no valid block is over its cap (5a-i), so the
     //     taper withholds nothing there and this is always the full reward.
-    let subsidy = super::bond::subsidy_for(signer, window, &bonds, height, batch.timestamp);
+    let subsidy = if turns.exits_only(height) {
+        // From activation the reward is minted into the PQ set, by the PQ
+        // coinbase the payload requires. This half mints nothing: legacy supply
+        // freezes at `H_PQ`, which is also what keeps the Pedersen audit balanced
+        // with no legacy output being created.
+        0
+    } else {
+        super::bond::subsidy_for(signer, window, &bonds, height, batch.timestamp)
+    };
 
     // 5b. Contents: structure, balances, proofs and signatures.
     validate_block_contents(batch, height, skip_crypto, subsidy, relay_from)?;

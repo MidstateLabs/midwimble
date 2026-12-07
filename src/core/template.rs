@@ -113,7 +113,7 @@ impl BlockTemplate {
         // The template's own legacy body may carry a burn the payload mints
         // against, so the cap is checked with the burns this body holds.
         let burns = crate::core::lact::burn::burns_in(&self.batch)?;
-        validate_lact_contents_with_burns(&txs, self.height, &burns)?;
+        validate_lact_contents_with_burns(&txs, self.height, &burns, &crate::core::turnstile::Turnstile::default())?;
         let root = lact_root(&txs)?.expect("a non-empty payload has a root");
         let mut header = self.batch.header();
         header.height = self.height;

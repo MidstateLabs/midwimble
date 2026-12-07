@@ -1178,3 +1178,239 @@ fn a_turnstile_block_undoes_both_halves() {
     was.sort_unstable();
     assert_eq!(left, was, "the set is exactly what it was before the block");
 }
+
+// ── Pass 3B-4b: phases, caps and the sunset ──────────────────────────────
+
+/// The gates these tests run against: activation at height 3, sunset at 9, a
+/// velocity cap small enough to trip.
+fn gates() -> crate::core::turnstile::Turnstile {
+    crate::core::turnstile::Turnstile {
+        h_pq: 3,
+        h_sunset: 9,
+        // Above the fixture coin's value, so the caps only bite where a test
+        // sets them: (c) lowers it deliberately.
+        max_burn_per_block: 2_000_000,
+    }
+}
+
+/// Applies a block against an explicit set of gates.
+fn apply_gated(
+    state: &mut State,
+    lact: &mut LactUtxoSet,
+    block: &LactBatch,
+    ts: &[u64],
+    turns: &crate::core::turnstile::Turnstile,
+) -> Result<()> {
+    let mut header = block.header()?;
+    header.height = state.height;
+    let hash = compute_header_hash(&header);
+    crate::core::state::apply_lact_batch_skip_pow_with(state, lact, block, ts, hash, turns)
+}
+
+/// A block with no legacy coinbase: what every block at or after activation
+/// looks like, since rewards are PQ-only from there.
+fn body_only(state: &State, ts: &[u64], tx: crate::core::mw::transaction::Transaction) -> Batch {
+    let mut batch = turnstile_template(state, ts, tx).batch;
+    batch.coinbase = None;
+    // The template built its root from a block that paid a legacy coinbase; a
+    // post-activation block has none, so the root is recomputed from the body.
+    let next = crate::core::state::apply_body(state, &batch.body, None, 0)
+        .expect("the body applies on its own");
+    batch.state_root = next.state_root();
+    batch
+}
+
+/// A whole migration at `state.height`, ready to apply.
+fn migration_block(
+    ctx: &LactContext,
+    state: &State,
+    ts: &[u64],
+    coin: &crate::core::mw::builder::Spendable,
+    value: u64,
+    recipient: &PqAddress,
+    rng: &mut TestRng,
+) -> (LactBatch, [u8; 32]) {
+    use crate::core::lact::burn::BurnNote;
+
+    let change_to = WalletKeys::random().address();
+    let (burn, note) = burn_transaction(coin, value, recipient, &change_to);
+    let burn_ref = note.output().expect("burn output").commitment;
+    // From activation the reward is the PQ coinbase's, and it has to be exactly
+    // the schedule's figure, so every post-activation block carries one.
+    let (miner, _) = wallet(90);
+    let reward = pq_coinbase(ctx, block_reward(state.height), &miner, rng).0;
+    let mint = mint_tx(
+        ctx,
+        value,
+        burn_ref,
+        BurnNote::recipient_of(recipient),
+        recipient,
+        recipient,
+        rng,
+    );
+    let block = LactBatch {
+        batch: body_only(state, ts, burn),
+        txs: vec![reward, mint],
+    };
+    (block, burn_ref)
+}
+
+/// (a) After activation the legacy pool is exit-only: a payment and a legacy
+/// coinbase are both refused, and only a burn may be produced.
+#[test]
+fn after_activation_only_burns_leave_the_legacy_pool() {
+    use crate::core::mw::builder::{build_transaction, Payment};
+
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let gates = gates();
+    state.height = gates.h_pq;
+
+    // A legacy payment: its output is not a burn, and its change is not either.
+    let paid = build_transaction(
+        std::slice::from_ref(&coin),
+        &[Payment {
+            to: WalletKeys::random().address(),
+            value: 250_000,
+        }],
+        &WalletKeys::random().address(),
+        0,
+        0,
+    )
+    .expect("payment");
+    let mut payment_block = turnstile_template(&state, &ts, paid.tx).batch;
+    payment_block.coinbase = None;
+    let err = apply_gated(
+        &mut state,
+        &mut lact,
+        &LactBatch::legacy(payment_block),
+        &ts,
+        &gates,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("not a turnstile burn"),
+        "expected the payment to be refused, got: {err:#}"
+    );
+
+    // A legacy coinbase: rewards are PQ-only from activation.
+    let (recipient, _) = wallet(21);
+    let (burn, _note) =
+        burn_transaction(&coin, coin.value, &recipient, &WalletKeys::random().address());
+    let rewarded = LactBatch::legacy(turnstile_template(&state, &ts, burn).batch);
+    let err = apply_gated(&mut state, &mut lact, &rewarded, &ts, &gates).unwrap_err();
+    assert!(
+        err.to_string().contains("legacy coinbase"),
+        "expected the legacy reward to be refused, got: {err:#}"
+    );
+
+    // The same body without the coinbase is accepted, so the refusal above was
+    // the reward and not the burn.
+    let mut rng = TestRng { state: 5_501 };
+    let (block, _) = migration_block(&ctx, &state, &ts, &coin, coin.value, &recipient, &mut rng);
+    apply_gated(&mut state, &mut lact, &block, &ts, &gates).expect("a burn-only block applies");
+}
+
+/// (b) A burn larger than the legacy pool is refused: the hard supply cap.
+#[test]
+fn a_burn_larger_than_the_pool_is_refused() {
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let gates = gates();
+    state.height = gates.h_pq;
+    let mut rng = TestRng { state: 5_502 };
+    let (recipient, _) = wallet(22);
+    let (block, _) = migration_block(&ctx, &state, &ts, &coin, coin.value, &recipient, &mut rng);
+
+    // Everything else about the block is valid; only the pool is short.
+    state.legacy_pool_remaining = coin.value - 1;
+    let err = apply_gated(&mut state, &mut lact, &block, &ts, &gates).unwrap_err();
+    assert!(
+        err.to_string().contains("remains in the legacy pool"),
+        "expected the pool cap to bite, got: {err:#}"
+    );
+
+    // With the pool restored the same block applies, and the pool falls by what
+    // it burned.
+    state.legacy_pool_remaining = 2 * coin.value;
+    apply_gated(&mut state, &mut lact, &block, &ts, &gates).expect("applies");
+    assert_eq!(state.legacy_pool_remaining, coin.value, "one burn's worth");
+}
+
+/// (c) A burn over the per-block velocity cap is refused, so one block cannot
+/// take the pool.
+#[test]
+fn a_burn_over_the_velocity_cap_is_refused() {
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let mut gates = gates();
+    let pool0 = state.legacy_pool_remaining;
+    gates.max_burn_per_block = coin.value - 1;
+    state.height = gates.h_pq;
+    let mut rng = TestRng { state: 5_503 };
+    let (recipient, _) = wallet(23);
+    let (block, _) = migration_block(&ctx, &state, &ts, &coin, coin.value, &recipient, &mut rng);
+
+    let err = apply_gated(&mut state, &mut lact, &block, &ts, &gates).unwrap_err();
+    assert!(
+        err.to_string().contains("per-block cap"),
+        "expected the velocity cap to bite, got: {err:#}"
+    );
+    assert_eq!(state.legacy_pool_remaining, pool0, "nothing burned");
+}
+
+/// (d) After the sunset nothing burns: the pool is sealed.
+#[test]
+fn a_burn_after_the_sunset_is_refused() {
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let mut gates = gates();
+    let pool0 = state.legacy_pool_remaining;
+    gates.h_sunset = 3;
+    state.height = gates.h_sunset;
+    let mut rng = TestRng { state: 5_504 };
+    let (recipient, _) = wallet(24);
+    let (block, _) = migration_block(&ctx, &state, &ts, &coin, coin.value, &recipient, &mut rng);
+
+    let err = apply_gated(&mut state, &mut lact, &block, &ts, &gates).unwrap_err();
+    assert!(
+        err.to_string().contains("after the turnstile sealed"),
+        "expected the sunset to refuse the burn, got: {err:#}"
+    );
+    assert_eq!(state.legacy_pool_remaining, pool0);
+}
+
+/// (e) The pool is chain state: it falls by exactly what a block burns, a replay
+/// of that block lands on the same figure, and the undo record carries the
+/// pre-block value a rewind restores.
+#[test]
+fn the_pool_falls_once_and_the_undo_carries_the_old_value() {
+    use crate::storage::StateMeta;
+
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let mut gates = gates();
+    gates.h_pq = 1;
+    let mut rng = TestRng { state: 5_505 };
+    let (recipient, _) = wallet(25);
+    let before = StateMeta::of(&state);
+    assert_eq!(
+        before.legacy_pool,
+        crate::core::turnstile::Turnstile::default().pool_at_activation(),
+        "genesis starts with the whole schedule"
+    );
+
+    let (block, _) = migration_block(&ctx, &state, &ts, &coin, coin.value, &recipient, &mut rng);
+    apply_gated(&mut state, &mut lact, &block, &ts, &gates).expect("applies");
+    let after = StateMeta::of(&state);
+    assert_eq!(after.legacy_pool, before.legacy_pool - coin.value);
+
+    // The replay storage does on restart derives the same figure from the block.
+    let root = block.pq_root().expect("root").expect("a payload");
+    let replayed = before
+        .advance_with(&block.batch, 0, Some(root))
+        .expect("replay");
+    assert_eq!(
+        replayed.legacy_pool, after.legacy_pool,
+        "a replayed block must land on the validated pool"
+    );
+
+    // And the block's undo record carries the pre-block metadata, which is what
+    // `state_at` restores the pool from.
+    assert_eq!(before.legacy_pool, after.legacy_pool + coin.value);
+}

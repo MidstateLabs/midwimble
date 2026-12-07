@@ -119,6 +119,12 @@ pub struct StateMeta {
     pub kernel_excess_sum: Point32,
     pub total_kernel_offset: Scalar32,
     pub supply: u64,
+    /// Value still movable by the turnstile (`State::legacy_pool_remaining`).
+    ///
+    /// Carried here so a restarted node resumes the same pool and a reorg
+    /// restores the pre-block figure through [`BlockUndo::prev`].
+    #[serde(default)]
+    pub legacy_pool: u64,
     pub depth: u128,
     pub target: [u8; 32],
     pub height: u64,
@@ -133,6 +139,7 @@ impl StateMeta {
             kernel_excess_sum: s.kernel_excess_sum,
             total_kernel_offset: s.total_kernel_offset,
             supply: s.supply,
+            legacy_pool: s.legacy_pool_remaining,
             depth: s.depth,
             target: s.target,
             height: s.height,
@@ -189,12 +196,81 @@ impl StateMeta {
                 .supply
                 .checked_add(reward)
                 .ok_or_else(|| anyhow!("supply overflow"))?,
+            // The pool falls by what this block burned, derived from the block
+            // itself so a replayed block lands on the same figure the validated
+            // state did.
+            legacy_pool: self.legacy_pool.saturating_sub(
+                crate::core::lact::burn::total_burned(&crate::core::lact::burn::burns_in(batch)?)?,
+            ),
             depth: self.depth.saturating_add(calculate_work(&batch.target)),
             target: calculate_target(height + 1, batch.timestamp),
             height: height + 1,
             timestamp: batch.timestamp,
             header_hash: batch.extension.final_hash,
         })
+    }
+}
+
+/// [`StateMeta`] as written before the turnstile pool was tracked.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StateMetaV1 {
+    mw_midstate: [u8; 32],
+    kernel_excess_sum: Point32,
+    total_kernel_offset: Scalar32,
+    supply: u64,
+    depth: u128,
+    target: [u8; 32],
+    height: u64,
+    timestamp: u64,
+    header_hash: [u8; 32],
+}
+
+impl From<StateMetaV1> for StateMeta {
+    fn from(v: StateMetaV1) -> Self {
+        StateMeta {
+            mw_midstate: v.mw_midstate,
+            kernel_excess_sum: v.kernel_excess_sum,
+            total_kernel_offset: v.total_kernel_offset,
+            supply: v.supply,
+            // A chain stored by an older build never burned anything: the whole
+            // pool is still there, which is what the schedule says it was.
+            legacy_pool: crate::core::turnstile::Turnstile::default().pool_at_activation(),
+            depth: v.depth,
+            target: v.target,
+            height: v.height,
+            timestamp: v.timestamp,
+            header_hash: v.header_hash,
+        }
+    }
+}
+
+/// [`BlockUndo`] as written before the pool moved into [`StateMeta`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BlockUndoV2 {
+    spent: Vec<(Point32, UtxoEntry)>,
+    created: Vec<Point32>,
+    kernels: Vec<[u8; 32]>,
+    prev: StateMetaV1,
+    created_groups: Vec<[u8; 32]>,
+    touched_groups: Vec<([u8; 32], StoredGroup)>,
+    spent_members: Vec<(Point32, [u8; 32], u32)>,
+    effects: BlockEffects,
+    lact: Option<LactUndo>,
+}
+
+impl From<BlockUndoV2> for BlockUndo {
+    fn from(v: BlockUndoV2) -> Self {
+        BlockUndo {
+            spent: v.spent,
+            created: v.created,
+            kernels: v.kernels,
+            prev: v.prev.into(),
+            created_groups: v.created_groups,
+            touched_groups: v.touched_groups,
+            spent_members: v.spent_members,
+            effects: v.effects,
+            lact: v.lact,
+        }
     }
 }
 
@@ -375,10 +451,30 @@ pub fn decode_block_undo(bytes: &[u8]) -> Result<BlockUndo> {
     if let Ok(undo) = exact_decode::<BlockUndo>(bytes) {
         return Ok(undo);
     }
+    if let Ok(v2) = exact_decode::<BlockUndoV2>(bytes) {
+        return Ok(v2.into());
+    }
     if let Ok(v1) = exact_decode::<BlockUndoV1>(bytes) {
         return Ok(v1.into());
     }
-    bail!("stored undo record decodes as neither the current nor the pre-PQ layout")
+    bail!("stored undo record decodes as none of the known layouts")
+}
+
+/// Decodes a stored [`StateMeta`], accepting the layout that predates the
+/// turnstile pool.
+///
+/// # Postconditions
+/// - `Ok` for either layout; an old record reads with the pool at its opening
+///   balance, which is what a chain that never burned anything has.
+/// - `Err` if neither layout consumes the bytes exactly.
+pub fn decode_state_meta(bytes: &[u8]) -> Result<StateMeta> {
+    if let Ok(meta) = exact_decode::<StateMeta>(bytes) {
+        return Ok(meta);
+    }
+    if let Ok(v1) = exact_decode::<StateMetaV1>(bytes) {
+        return Ok(v1.into());
+    }
+    bail!("stored state metadata decodes as neither the current nor the older layout")
 }
 
 /// Decodes `bytes` as `T` only if every byte was consumed.
@@ -620,6 +716,13 @@ impl Storage {
         }
         txn.commit()?;
         Ok(Self { db: Arc::new(db) })
+    }
+
+    /// The bytes stored under `key` in the metadata table, if any.
+    fn meta_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(META)?;
+        Ok(table.get(key)?.map(|v| v.value().to_vec()))
     }
 
     fn meta<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>> {
@@ -910,7 +1013,10 @@ impl Storage {
     // ── State ───────────────────────────────────────────────────────────
 
     pub fn load_meta(&self) -> Result<Option<StateMeta>> {
-        self.meta("state_meta")
+        match self.meta_bytes("state_meta")? {
+            Some(bytes) => Ok(Some(decode_state_meta(&bytes)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn base(&self) -> Result<Option<SnapshotBase>> {
@@ -1020,6 +1126,7 @@ impl Storage {
             kernel_excess_sum: meta.kernel_excess_sum,
             total_kernel_offset: meta.total_kernel_offset,
             supply: meta.supply,
+            legacy_pool_remaining: meta.legacy_pool,
             depth: meta.depth,
             target: meta.target,
             height: meta.height,
@@ -1095,6 +1202,7 @@ impl Storage {
             state.kernel_excess_sum = p.kernel_excess_sum;
             state.total_kernel_offset = p.total_kernel_offset;
             state.supply = p.supply;
+            state.legacy_pool_remaining = p.legacy_pool;
             state.depth = p.depth;
             state.target = p.target;
             state.height = p.height;
@@ -1308,7 +1416,7 @@ impl Storage {
             }
 
             let stored: Option<StateMeta> = match meta_table.get("state_meta")? {
-                Some(v) => Some(bincode::deserialize(v.value())?),
+                Some(v) => Some(decode_state_meta(v.value())?),
                 None => None,
             };
             let old_len = stored.as_ref().map_or(0, |m| m.height);

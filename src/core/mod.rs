@@ -22,6 +22,7 @@ pub mod simd_mining;
 pub mod snapshot;
 pub mod state;
 pub mod template;
+pub mod turnstile;
 pub mod types;
 pub mod walk;
 pub mod wots;
