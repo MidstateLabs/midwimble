@@ -45,7 +45,7 @@ use super::types::{block_reward, issued_before, Batch, COIN};
 /// Announced ahead of time so every operator can upgrade before it: the pool
 /// becomes exit-only here, rewards are PQ-only from here, and a node still
 /// running the old rules stops following the chain at this height.
-pub const H_PQ: u64 = 80_000;
+pub const H_PQ: u64 = 87_000;
 
 /// How long the exit stays open after [`H_PQ`], in blocks: 30 days of 60-second
 /// blocks. Long enough for a wallet that exists to move a balance, short enough

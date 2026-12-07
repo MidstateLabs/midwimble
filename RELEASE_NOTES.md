@@ -10,11 +10,11 @@ byte-identical: no block, encoding or hash from earlier versions changes.
   carried *beside* the legacy block in a `LactBatch` wrapper, committed into the
   block's midstate by `lact_root` so the proof of work covers them. A block with
   no PQ payload encodes exactly as before.
-- **Exit-only legacy turnstile, activating at block `80,000` (`H_PQ`).** From
+- **Exit-only legacy turnstile, activating at block `87,000` (`H_PQ`).** From
   activation the legacy pool accepts nothing but exits: no legacy payments, no
   legacy change, no legacy coinbase. Rewards are PQ-only from that height, and
   legacy issuance freezes.
-- **30-day migration window, hard sunset at block `123,200` (`H_SUNSET`).** From
+- **30-day migration window, hard sunset at block `130,200` (`H_SUNSET`).** From
   the sunset no legacy spend of any kind is valid and the remaining pool is sealed
   for good.
 - **Per-block velocity cap (`100 * COIN`)** on top of a hard supply cap: a block
@@ -51,7 +51,7 @@ byte-identical: no block, encoding or hash from earlier versions changes.
 
 ## Upgrade deadline
 
-**Node operators and miners must upgrade before block `80,000`.** A node running
+**Node operators and miners must upgrade before block `87,000`.** A node running
 the previous rules rejects every block from `H_PQ` on (legacy coinbases and legacy
 outputs), so it will stop following the chain at that height rather than warn.
 
