@@ -49,6 +49,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::lact::coin::{Coin, LactContext};
 use crate::core::lact::ntt::Poly;
+use crate::core::lact::params::{RANK, N};
 use crate::core::lact::shake::shake256;
 use crate::core::lact::stealth::MLDSA65_PK_BYTES;
 use crate::core::lact::tx::{LactKind, LactTx, COINBASE_ACCOUNT_OUTPOINT};
@@ -103,6 +104,120 @@ impl LactUtxo {
         utxo.value = coin.value();
         Ok(utxo)
     }
+
+    /// The record's canonical bytes, for storage and for an undo record.
+    ///
+    /// Exists so a node can persist the PQ UTXO set without `core::lact`
+    /// depending on a serialisation crate: the layout is fixed here and only
+    /// here — the row count, each row's `N` little-endian `i64` coefficients,
+    /// the key's length and bytes, then the two optional metadata fields as a
+    /// tag byte plus value.
+    ///
+    /// # Postconditions
+    /// - Deterministic and lossless: [`LactUtxo::from_bytes`] returns a record
+    ///   equal to this one, coefficients included.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.commitment.len() * N * 8 + self.spend_pk.len());
+        out.extend_from_slice(&(self.commitment.len() as u32).to_le_bytes());
+        for row in &self.commitment {
+            for coefficient in row {
+                out.extend_from_slice(&coefficient.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&(self.spend_pk.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.spend_pk);
+        match self.value {
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        match self.height {
+            Some(h) => {
+                out.push(1);
+                out.extend_from_slice(&h.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out
+    }
+
+    /// Reads what [`LactUtxo::to_bytes`] wrote.
+    ///
+    /// # Postconditions
+    /// - `Err(Length)` for a truncated buffer, a row count above [`RANK`] or a
+    ///   key length above an ML-DSA-65 key.
+    /// - The coefficients are taken exactly as written; they are not
+    ///   range-checked, because the record's authority is equality with what a
+    ///   spend carries, not any interpretation of its own.
+    pub fn from_bytes(bytes: &[u8]) -> Result<LactUtxo, LactError> {
+        let mut at = 0usize;
+        let rows = read_u32(bytes, &mut at)? as usize;
+        if rows > RANK {
+            return Err(LactError::Range);
+        }
+        let mut commitment = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            let mut row = [0i64; N];
+            for coefficient in row.iter_mut() {
+                let raw = slice_at(bytes, &mut at, 8)?;
+                let mut word = [0u8; 8];
+                word.copy_from_slice(raw);
+                *coefficient = i64::from_le_bytes(word);
+            }
+            commitment.push(row);
+        }
+        let key_len = read_u32(bytes, &mut at)? as usize;
+        if key_len > MLDSA65_PK_BYTES {
+            return Err(LactError::Range);
+        }
+        let spend_pk = slice_at(bytes, &mut at, key_len)?.to_vec();
+        let value = match read_u8(bytes, &mut at)? {
+            0 => None,
+            1 => Some(u64::from_le_bytes(
+                slice_at(bytes, &mut at, 8)?.try_into().expect("8 bytes"),
+            )),
+            _ => return Err(LactError::Range),
+        };
+        let height = match read_u8(bytes, &mut at)? {
+            0 => None,
+            1 => Some(u32::from_le_bytes(
+                slice_at(bytes, &mut at, 4)?.try_into().expect("4 bytes"),
+            )),
+            _ => return Err(LactError::Range),
+        };
+        let mut utxo = LactUtxo::new(commitment, spend_pk)?;
+        utxo.value = value;
+        utxo.height = height;
+        Ok(utxo)
+    }
+}
+
+/// Reads a little-endian `u32` at `*at`, advancing it.
+fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, LactError> {
+    Ok(u32::from_le_bytes(
+        slice_at(bytes, at, 4)?.try_into().expect("4 bytes"),
+    ))
+}
+
+/// Reads one byte at `*at`, advancing it.
+fn read_u8(bytes: &[u8], at: &mut usize) -> Result<u8, LactError> {
+    Ok(slice_at(bytes, at, 1)?[0])
+}
+
+/// Slices `n` bytes at `*at`, advancing it.
+///
+/// # Postconditions
+/// - `Err(Length)` rather than a panic when the slice would run past the end.
+fn slice_at<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], LactError> {
+    let end = at.checked_add(n).ok_or(LactError::Length)?;
+    if end > bytes.len() {
+        return Err(LactError::Length);
+    }
+    let slice = &bytes[*at..end];
+    *at = end;
+    Ok(slice)
 }
 
 /// The outpoint naming a transaction's output `index`.
@@ -182,6 +297,22 @@ impl LactUtxoSet {
     /// The record for an outpoint, if unspent.
     pub fn get(&self, outpoint: &[u8; 32]) -> Option<&LactUtxo> {
         self.utxos.get(outpoint)
+    }
+
+    /// Takes an outpoint out of the set, returning its record.
+    ///
+    /// Exists for rollback: a reorg has to put back exactly the records a
+    /// block removed, and take back exactly the ones it created.
+    pub fn remove(&mut self, outpoint: &[u8; 32]) -> Option<LactUtxo> {
+        self.utxos.remove(outpoint)
+    }
+
+    /// Every unspent outpoint and its record, in outpoint order.
+    ///
+    /// Exists for persistence and for a state root over the PQ set: the order
+    /// is the map's, so two sets with the same contents iterate alike.
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8; 32], &LactUtxo)> {
+        self.utxos.iter()
     }
 
     /// Inserts or replaces a record. Used for genesis and by tests; consensus

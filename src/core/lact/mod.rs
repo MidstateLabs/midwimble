@@ -82,6 +82,7 @@
 pub mod coin;
 pub mod header;
 pub mod ledger;
+pub mod mempool;
 pub mod ntt;
 pub mod pack;
 pub mod params;
@@ -92,6 +93,7 @@ pub mod wallet;
 
 pub use coin::{Coin, LactContext};
 pub use header::Header;
+pub use mempool::{LactMempool, MempoolError, MEMPOOL_MAX_BYTES, MEMPOOL_MAX_TXS};
 pub use ntt::Poly;
 
 /// Fixed laboratory seed used by the tests and cross-checks in this module.

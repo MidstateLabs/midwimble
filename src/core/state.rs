@@ -292,8 +292,14 @@ pub fn apply_batch_trusted(
 ///   [`MAX_LACT_TX_BYTES`], together within [`MAX_LACT_BLOCK_BYTES`], with no
 ///   repeated transaction, and with at most one PQ coinbase, first in the list,
 ///   minting no more than [`block_reward`] for this height.
+/// - `Err` for any PQ transaction at height 0: genesis is a fixed byte string
+///   every node starts from, and a PQ payload there would fork the chain from
+///   the network without a byte of proof of work to show for it.
 /// - `Err` otherwise, before any PQ proof is checked.
 pub fn validate_lact_contents(txs: &[LactTx], height: u64) -> Result<()> {
+    if !txs.is_empty() && height == 0 {
+        bail!("genesis carries no PQ transactions");
+    }
     if txs.len() > MAX_LACT_TXS_PER_BLOCK {
         bail!(
             "block carries {} PQ transactions; at most {MAX_LACT_TXS_PER_BLOCK} are allowed",
@@ -383,24 +389,57 @@ fn apply_lact_batch_internal(
         return apply_batch_internal(state, &block.batch, previous_timestamps, preverified_hash, false, None);
     }
 
+    // 1. Stateless content rules: count, per-transaction and total bytes,
+    //    repeated ids, coinbase placement and its cap. Each is decided from the
+    //    payload alone, so an over-budget block is refused before this node
+    //    hashes anything with it.
     validate_lact_contents(&block.txs, state.height)?;
     let root = block
         .pq_root()?
         .expect("a non-empty PQ payload has a root");
 
-    // Applied to a clone: the ledger's own `validate_and_apply` is atomic per
-    // transaction, and the clone is what makes the *block* atomic across them.
+    // 2. Work, before a single PQ proof. The mining hash folds `root`, so the
+    //    hash and its target comparison are what decide whether this block is
+    //    worth the ~9 ms each PQ proof costs; run them first and bogus work
+    //    costs one header hash instead of four proofs. `apply_batch_internal`
+    //    makes the same comparison below, against the hash computed here, so
+    //    the work is hashed once and verified once.
+    let mining_hash =
+        compute_header_hash(&block_header(state, &block.batch, Some(root)));
+    match preverified_hash {
+        None => verify_pow(
+            state.height,
+            mining_hash,
+            &block.batch.extension,
+            &block.batch.target,
+            block.batch.aux_pow.as_ref(),
+        )?,
+        Some(expected) => {
+            if mining_hash != expected {
+                bail!(
+                    "CRITICAL: Batch integrity failure! Computed header hash {} does not match pre-verified PoW hash {}",
+                    hex::encode(mining_hash),
+                    hex::encode(expected)
+                );
+            }
+        }
+    }
+
+    // 3. The proofs, against a clone: the ledger's own `validate_and_apply` is
+    //    atomic per transaction, and the clone is what makes the *block* atomic
+    //    across them.
     let mut next = lact.clone();
     for (index, tx) in block.txs.iter().enumerate() {
         next.validate_and_apply(tx)
             .map_err(|e| anyhow!("PQ transaction {index} rejected: {e}"))?;
     }
 
+    // 4. The legacy transition, then the clone, which cannot fail from here.
     apply_batch_internal(
         state,
         &block.batch,
         previous_timestamps,
-        preverified_hash,
+        Some(mining_hash),
         false,
         Some(root),
     )?;
@@ -667,6 +706,28 @@ pub fn apply_body(
     Ok(next)
 }
 
+/// The header `batch` must hash to when applied on `state`, with `pq_root`
+/// folded into its post-transaction midstate.
+///
+/// Exists so that the work a block claims is hashed from one definition: the
+/// PQ entry point checks it before spending a proof on the payload, and the
+/// transition re-derives it to compare against the hash it was handed.
+fn block_header(state: &State, batch: &Batch, pq_root: Option<[u8; 32]>) -> BatchHeader {
+    BatchHeader {
+        height: state.height,
+        prev_header_hash: state.header_hash,
+        prev_midstate: state.mw_midstate,
+        post_tx_midstate: super::types::fold_block_pq(&state.mw_midstate, batch, pq_root),
+        extension: batch.extension.clone(),
+        timestamp: batch.timestamp,
+        target: batch.target,
+        state_root: batch.state_root,
+        signer: batch.miner.as_ref().map(|auth| auth.bond_id),
+        chain_weight: batch.chain_weight,
+        aux_pow: None,
+    }
+}
+
 fn apply_batch_internal(
     state: &mut State,
     batch: &Batch,
@@ -714,20 +775,7 @@ fn apply_batch_internal(
     //    every byte of the block (body, registrations and signature are folded
     //    into the midstate), so a block costs its sender real work before it
     //    can cost this node any.
-    let post_tx_midstate = super::types::fold_block_pq(&state.mw_midstate, batch, pq_root);
-    let candidate_header = BatchHeader {
-        height,
-        prev_header_hash: state.header_hash,
-        prev_midstate: state.mw_midstate,
-        post_tx_midstate,
-        extension: batch.extension.clone(),
-        timestamp: batch.timestamp,
-        target: batch.target,
-        state_root: batch.state_root,
-        signer: batch.miner.as_ref().map(|auth| auth.bond_id),
-        chain_weight: batch.chain_weight,
-        aux_pow: None,
-    };
+    let candidate_header = block_header(state, batch, pq_root);
     let mining_hash = compute_header_hash(&candidate_header);
     if !is_genesis {
         match preverified_hash {
@@ -892,7 +940,7 @@ fn apply_batch_internal(
     }
 
     // 7. Finalize.
-    next.mw_midstate = post_tx_midstate;
+    next.mw_midstate = candidate_header.post_tx_midstate;
     next.header_hash = batch.extension.final_hash;
     next.chain_mmr.append(&batch.extension.final_hash, true);
     next.recent_signers = recent;

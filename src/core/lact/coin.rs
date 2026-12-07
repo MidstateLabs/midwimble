@@ -67,16 +67,33 @@ impl LactContext {
     /// - `h[i][j] == poly_uniform(derive_seed(seed), (i << 8) + j)`, matching
     ///   `lactx_init` and `poly_matrix_expand`.
     pub fn init(seed: &[u8; SEED_LEN]) -> Self {
-        let derived = derive_seed(seed);
+        Self::resume(&derive_seed(seed))
+    }
+
+    /// Rebuilds a context from a seed this type already derived.
+    ///
+    /// [`LactContext::init`] stores the *derived* seed rather than the network's,
+    /// so reading a stored context's [`LactContext::seed`] back through `init`
+    /// would derive it twice and produce a different matrix — and therefore a set
+    /// whose commitments no longer verify. This takes the field as it stands.
+    ///
+    /// # Preconditions
+    /// - `seed` is a [`LactContext::seed`] (an already-derived domain seed), not
+    ///   the network's fixed seed.
+    ///
+    /// # Postconditions
+    /// - A context with the same `seed` and matrix as the one it was stored from,
+    ///   so every commitment in the set still verifies.
+    pub fn resume(seed: &[u8; SEED_LEN]) -> Self {
         let mut h = Vec::with_capacity(RANK);
         for i in 0..RANK {
             let mut row = [[0i64; N]; M];
             for j in 0..M {
-                row[j] = poly_uniform(&derived, ((i as u16) << 8) + j as u16);
+                row[j] = poly_uniform(seed, ((i as u16) << 8) + j as u16);
             }
             h.push(row);
         }
-        LactContext { seed: derived, h }
+        LactContext { seed: *seed, h }
     }
 
     /// Expands the laboratory context.

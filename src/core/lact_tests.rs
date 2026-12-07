@@ -13,7 +13,9 @@ use super::lact::stealth::{MasterSeed, PqAddress, SpendKey};
 use super::lact::tx::{LactTx, PayRef, SpendRef};
 use super::lact::RngCore;
 use super::mw::WalletKeys;
-use super::state::{apply_batch, apply_lact_batch_skip_pow, validate_lact_contents};
+use super::state::{
+    apply_batch, apply_lact_batch, apply_lact_batch_skip_pow, validate_lact_contents,
+};
 use super::template::build_template_relayed;
 use super::types::*;
 use anyhow::Result;
@@ -374,4 +376,58 @@ fn pq_coinbase_over_the_reward_is_rejected() {
     assert_eq!(tx.header.v_in, cap + 1);
     let err = validate_lact_contents(&[tx], state.height).expect_err("over the reward");
     assert!(format!("{err}").contains("PQ coinbase mints"), "{err}");
+}
+
+/// Work is checked before PQ proofs: a block with an invalid payload *and*
+/// unsolved work is refused for its work, so a peer cannot make this node
+/// spend a proof on work it never did.
+#[test]
+fn bogus_work_is_rejected_before_pq_proofs() {
+    let mut rng = TestRng { state: 7_706 };
+    let ctx = LactContext::lab();
+    let mut lact = LactUtxoSet::new(ctx.clone());
+    let (mut state, ts) = chain();
+    let (alice, _) = wallet(12);
+
+    // A coinbase whose proof layer is broken: `x2` no longer hashes its own
+    // commitment, which the range-proof verifier checks and the canonical
+    // encoding does not (so the payload still encodes and still has an id).
+    let total = block_reward(state.height).min(1_000_000);
+    let (mut coinbase, _, _) = pq_coinbase(&ctx, total, &alice, &mut rng);
+    coinbase.outputs[0].coin.x2[0] ^= 1;
+    coinbase
+        .verify(&ctx)
+        .expect_err("the payload must not verify");
+
+    let mut block = next_block(&state, &ts);
+    block.txs = vec![coinbase];
+    let height = state.height;
+    let len = lact.len();
+
+    // With the work taken as checked, the payload is what is refused — which
+    // proves the corruption is detectable, so the assertion below is about
+    // ordering and not about a payload the verifier would have accepted.
+    let mut header = block.header().expect("header");
+    header.height = height;
+    let hash = compute_header_hash(&header);
+    let err = apply_lact_batch_skip_pow(&mut state, &mut lact, &block, &ts, hash)
+        .expect_err("the payload is invalid");
+    assert!(format!("{err}").contains("PQ transaction"), "{err}");
+
+    // With the work checked — the template's extension was never solved — the
+    // work is what is refused, and no proof was run: the error says nothing
+    // about a PQ transaction.
+    let err = apply_lact_batch(&mut state, &mut lact, &block, &ts)
+        .expect_err("the work does not verify");
+    let text = format!("{err}");
+    assert!(
+        text.contains("Proof-of-work") || text.contains("difficulty target"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("PQ transaction"),
+        "the proof layer ran before the work: {text}"
+    );
+    assert_eq!(state.height, height, "no block was applied");
+    assert_eq!(lact.len(), len, "the PQ set is untouched");
 }

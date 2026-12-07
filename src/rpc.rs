@@ -1265,6 +1265,10 @@ pub fn template_from_hex(
         // sealed with a solution, never re-costed, so `height` is a
         // placeholder here too.
         subsidy: 0,
+        // A template reassembled from hex is a legacy `Batch`: a PQ payload
+        // has its own `lact_batches` encoding, and `/mining/template` does not
+        // serve one yet (Pass 3B-2's `/lact/*` surface does).
+        lact_txs: Vec::new(),
     })
 }
 

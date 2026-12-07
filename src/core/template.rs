@@ -11,11 +11,15 @@ use super::bond::{
     BONDED_MINING_FROM,
 };
 use super::extension::create_extension_at;
+use super::lact::tx::LactTx;
 use super::mw::{build_coinbase_with, PayoutReceipt, StealthAddress, Transaction};
 use super::relay::{
     MidstateHeaders, Relay, RelayFeed, RelayHeaders, RELAY_MAX_FUTURE, RELAY_WEIGHT_PER_HEADER,
 };
-use super::state::{apply_body, current_timestamp, min_next_timestamp, validate_block_contents};
+use super::state::{
+    apply_body, current_timestamp, min_next_timestamp, validate_block_contents,
+    validate_lact_contents,
+};
 use super::types::*;
 use anyhow::{anyhow, bail, Result};
 
@@ -32,6 +36,14 @@ pub struct BlockTemplate {
     /// pool proportions its payouts against this, not against the schedule,
     /// or it pays out more than the block actually mints.
     pub subsidy: u64,
+    /// Post-quantum transactions this block carries, in order.
+    ///
+    /// Empty for every template built before this pass, and for every template
+    /// whose producer has no PQ transactions to mine: an empty vector folds
+    /// nothing into `mining_hash`, so such a template is byte-identical to the
+    /// legacy one. Non-empty only through [`BlockTemplate::with_lact`], which
+    /// is what keeps `mining_hash` consistent with the payload.
+    pub lact_txs: Vec<LactTx>,
 }
 
 impl BlockTemplate {
@@ -66,6 +78,68 @@ impl BlockTemplate {
             nonce = nonce.wrapping_add(1);
         }
     }
+
+    /// The PQ commitment this template's payload makes, or `None` when it
+    /// carries none.
+    ///
+    /// # Postconditions
+    /// - `Ok(None)` for a template with no PQ transactions, so a miner that
+    ///   asks before building a header learns it is a legacy block.
+    pub fn pq_root(&self) -> Result<Option<[u8; 32]>> {
+        lact_root(&self.lact_txs)
+    }
+
+    /// Attaches PQ transactions, re-deriving `mining_hash` over them.
+    ///
+    /// Exists as the one place a template gains a PQ payload, because the
+    /// payload changes what the proof of work must commit to: `mining_hash`
+    /// covers the legacy body *and* the PQ commitment, so a template whose
+    /// payload was set without this would hand a miner a hash no node accepts.
+    ///
+    /// # Postconditions
+    /// - For `txs.is_empty()`, the template is returned unchanged: the same
+    ///   `mining_hash`, the same `batch`, the same bytes as before this pass.
+    /// - Otherwise `mining_hash` folds [`lact_root`] into the post-transaction
+    ///   midstate exactly as [`fold_block_pq`] does at validation, and the
+    ///   payload is held for [`BlockTemplate::seal_lact`].
+    /// - `Err` if the payload breaks [`validate_lact_contents`] for this
+    ///   height, or a transaction cannot be encoded; the template is consumed
+    ///   either way.
+    pub fn with_lact(mut self, txs: Vec<LactTx>) -> Result<BlockTemplate> {
+        if txs.is_empty() {
+            self.lact_txs = Vec::new();
+            return Ok(self);
+        }
+        validate_lact_contents(&txs, self.height)?;
+        let root = lact_root(&txs)?.expect("a non-empty payload has a root");
+        let mut header = self.batch.header();
+        header.height = self.height;
+        header.post_tx_midstate =
+            fold_block_pq(&self.batch.prev_midstate, &self.batch, Some(root));
+        self.mining_hash = compute_header_hash(&header);
+        self.lact_txs = txs;
+        Ok(self)
+    }
+
+    /// Attaches a solved extension, keeping the PQ payload.
+    ///
+    /// # Postconditions
+    /// - The returned block's header, midstate and mining hash are those this
+    ///   template promised, so its proof of work commits to `lact_txs`.
+    pub fn seal_lact(&self, extension: Extension) -> LactBatch {
+        LactBatch {
+            batch: self.seal(extension),
+            txs: self.lact_txs.clone(),
+        }
+    }
+
+    /// [`BlockTemplate::mine_blocking`] for a template with a PQ payload.
+    pub fn mine_blocking_lact(&self) -> LactBatch {
+        LactBatch {
+            batch: self.mine_blocking(),
+            txs: self.lact_txs.clone(),
+        }
+    }
 }
 
 /// A copy of `template` with `extra` in its coinbase, signed again under the
@@ -96,12 +170,20 @@ pub fn rebind(
     }
     let mut header = batch.header();
     header.height = template.height;
+    // A template that carries a PQ payload commits to it as well, and the new
+    // coinbase moves the legacy half of that fold: recompute it, or the pool
+    // would hand its miners a hash no node accepts.
+    if !template.lact_txs.is_empty() {
+        let root = lact_root(&template.lact_txs)?.expect("a non-empty payload has a root");
+        header.post_tx_midstate = fold_block_pq(&batch.prev_midstate, &batch, Some(root));
+    }
     Ok(BlockTemplate {
         mining_hash: compute_header_hash(&header),
         batch,
         height: template.height,
         fees: template.fees,
         subsidy: template.subsidy,
+        lact_txs: template.lact_txs.clone(),
     })
 }
 
@@ -688,7 +770,190 @@ pub fn build_template_relayed(
             height,
             fees,
             subsidy,
+            lact_txs: Vec::new(),
         },
         receipts,
     ))
+}
+
+/// [`build_template_relayed`] with a PQ payload attached.
+///
+/// Exists so a producer that holds PQ transactions builds *one* template from
+/// one definition of the legacy half: the block body, coinbase, relay and
+/// registrations are chosen exactly as before, and only the commitment the
+/// proof of work must also cover changes. A node with nothing queued calls the
+/// legacy builder and gets a byte-identical template.
+///
+/// # Postconditions
+/// - For `lact_txs.is_empty()`, the returned template is the one
+///   [`build_template_relayed`] returns, `mining_hash` included.
+/// - Otherwise [`BlockTemplate::with_lact`]'s: `mining_hash` folds the PQ
+///   commitment, and [`BlockTemplate::seal_lact`] builds the block that
+///   validation will accept.
+#[allow(clippy::too_many_arguments)]
+pub fn build_template_relayed_with_lact(
+    state: &State,
+    previous_timestamps: &[u64],
+    txs: &[Transaction],
+    payouts: &[(StealthAddress, u64)],
+    extra: [u8; 32],
+    timestamp: Option<u64>,
+    bond: Option<&MinerBond>,
+    feed: Option<&RelayFeed>,
+    lact_txs: Vec<LactTx>,
+) -> Result<(BlockTemplate, Vec<(StealthAddress, PayoutReceipt)>)> {
+    let (template, receipts) =
+        build_template_relayed(state, previous_timestamps, txs, payouts, extra, timestamp, bond, feed)?;
+    Ok((template.with_lact(lact_txs)?, receipts))
+}
+
+#[cfg(test)]
+mod lact_template_tests {
+    use super::*;
+    use crate::core::lact::coin::{Coin, LactContext};
+    use crate::core::lact::stealth::{MasterSeed, PqAddress};
+    use crate::core::lact::tx::{LactTx, PayRef};
+    use crate::core::lact::RngCore;
+
+    /// SplitMix64, for a reproducible payload.
+    struct TestRng {
+        state: u64,
+    }
+
+    impl RngCore for TestRng {
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            for chunk in dst.chunks_mut(8) {
+                self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let b = z.to_le_bytes();
+                chunk.copy_from_slice(&b[..chunk.len()]);
+            }
+        }
+    }
+
+    fn address(tag: u8) -> PqAddress {
+        MasterSeed::from_bytes([tag; 32]).address()
+    }
+
+    fn pq_coinbase(ctx: &LactContext, total: u64, rng: &mut TestRng) -> LactTx {
+        let (coin, opening) = Coin::create(ctx, total, rng).expect("coin");
+        LactTx::coinbase(
+            ctx,
+            total,
+            &PayRef {
+                coin: &coin,
+                opening: &opening,
+                to: &address(1),
+            },
+            rng,
+        )
+        .expect("coinbase")
+    }
+
+    /// A template with no legacy work behind it: these tests pin the PQ half of
+    /// the hash, not the chain rules that choose the body. Its target accepts
+    /// any work, so `mine_blocking_lact` returns on its first nonce.
+    fn template() -> BlockTemplate {
+        let mut batch = Batch::genesis().clone();
+        batch.target = [0xffu8; 32];
+        BlockTemplate {
+            batch,
+            mining_hash: [0x11; 32],
+            height: 1,
+            fees: 0,
+            subsidy: 0,
+            lact_txs: Vec::new(),
+        }
+    }
+
+    fn extension() -> Extension {
+        Extension {
+            nonce: 0,
+            final_hash: [0u8; 32],
+        }
+    }
+
+    /// Nothing queued: the template is the legacy one, byte for byte.
+    #[test]
+    fn an_empty_payload_leaves_the_template_untouched() {
+        let legacy = template();
+        let after = legacy.clone().with_lact(Vec::new()).expect("no payload");
+        assert_eq!(after.mining_hash, legacy.mining_hash);
+        assert_eq!(after.batch, legacy.batch);
+        assert_eq!(after.height, legacy.height);
+        assert!(after.lact_txs.is_empty());
+        assert_eq!(after.pq_root().expect("root"), None);
+        // And sealing it is the legacy seal.
+        assert_eq!(after.seal_lact(extension()).batch, after.seal(extension()));
+        assert!(after.seal_lact(extension()).txs.is_empty());
+    }
+
+    /// A payload moves the mining hash to exactly what validation computes.
+    #[test]
+    fn a_payload_folds_into_the_mining_hash_and_seals_as_a_lact_batch() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 9_001 };
+        let tx = pq_coinbase(&ctx, block_reward(1), &mut rng);
+
+        let legacy = template();
+        let with = legacy
+            .clone()
+            .with_lact(vec![tx.clone()])
+            .expect("payload accepted");
+        assert_ne!(
+            with.mining_hash, legacy.mining_hash,
+            "a PQ payload must move what the miner grinds on"
+        );
+        let root = with.pq_root().expect("root").expect("a root");
+        assert_eq!(
+            root,
+            crate::core::types::lact_root(&[tx.clone()]).expect("root").expect("a root")
+        );
+
+        // The hash is the one `apply_lact_batch` will check: the legacy fold
+        // with the PQ root folded in, over the header at this height.
+        let mut header = with.batch.header();
+        header.height = with.height;
+        header.post_tx_midstate =
+            fold_block_pq(&with.batch.prev_midstate, &with.batch, Some(root));
+        assert_eq!(with.mining_hash, compute_header_hash(&header));
+
+        // The sealed block carries the payload and hashes to the same figure.
+        let block = with.seal_lact(extension());
+        assert_eq!(block.txs.len(), 1);
+        assert_eq!(block.txs[0].id().expect("id"), tx.id().expect("id"));
+        assert_eq!(block.pq_root().expect("root"), Some(root));
+        let mut sealed_header = block.header().expect("header");
+        sealed_header.height = with.height;
+        assert_eq!(compute_header_hash(&sealed_header), with.mining_hash);
+
+        // And mining it keeps the payload: the extension is what changed.
+        let mined = with.mine_blocking_lact();
+        assert_eq!(mined.txs.len(), 1);
+    }
+
+    /// A payload the stateless rules refuse never reaches a miner.
+    #[test]
+    fn an_over_budget_payload_is_refused() {
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 9_002 };
+        let t = template();
+        let cap = block_reward(t.height);
+        let over = pq_coinbase(&ctx, cap + 1, &mut rng);
+        let err = t
+            .with_lact(vec![over])
+            .expect_err("over the coinbase cap");
+        assert!(format!("{err}").contains("PQ coinbase mints"), "{err}");
+
+        // A genesis-height payload is refused outright: genesis is a fixed
+        // byte string and carries none.
+        let mut at_zero = template();
+        at_zero.height = 0;
+        let tx = pq_coinbase(&ctx, 1_000, &mut rng);
+        let err = at_zero.with_lact(vec![tx]).expect_err("no PQ at genesis");
+        assert!(format!("{err}").contains("genesis carries no PQ"), "{err}");
+    }
 }

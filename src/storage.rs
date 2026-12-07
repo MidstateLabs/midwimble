@@ -25,6 +25,13 @@
 //! | `meta` | `state_meta` / `base` / `finality` | [`StateMeta`] / [`SnapshotBase`] / [`FinalityInfo`] |
 //! | `sync_headers` | height | verified headers of an unfinished sync |
 //! | `peers` | multiaddr | empty |
+//! | `lact_batches` | height | `LactBatch` bytes, only when the block carries PQ transactions |
+//! | `lact_utxos` | `tip` | the PQ UTXO set, as one snapshot |
+//!
+//! The PQ tables are additive: a database written by a pre-PQ node opens and
+//! reads exactly as it did, because nothing in the legacy tables changed
+//! shape — a block with no PQ transactions is still a `Batch` in `batches`,
+//! and an undo record without PQ spends still decodes ([`decode_block_undo`]).
 //!
 //! Every chain mutation goes through [`Storage::commit_chain`], one atomic
 //! transaction whose result is cross-checked against the caller's state.
@@ -37,9 +44,13 @@ use crate::core::mw::{Kernel, StoredGroup};
 use crate::core::relay::{Relay, RelayEntry};
 use crate::core::scan::{ScanBlock, ScanRun};
 use crate::core::snapshot::{mmr_from_peaks, mmr_peak_values, Snapshot, SNAPSHOT_HEADERS};
+use crate::core::lact::ledger::{outpoints_of, LactUtxo, LactUtxoSet};
+use crate::core::lact::tx::{LactTx, COINBASE_ACCOUNT_OUTPOINT};
+use crate::core::lact::params::SEED_LEN;
+use crate::core::lact::LactContext;
 use crate::core::state::{calculate_target, calculate_work};
 use crate::core::types::{utxo_leaf, BlockEffects, UtxoEntry};
-use crate::core::{Batch, BatchHeader, State};
+use crate::core::{Batch, BatchHeader, LactBatch, State};
 use anyhow::{anyhow, bail, Context, Result};
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -54,6 +65,20 @@ const KERNELS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kernels");
 const GROUPS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("output_groups");
 const MEMBERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("group_members");
 const UNDO: TableDefinition<u64, &[u8]> = TableDefinition::new("undo");
+/// PQ blocks by height, in `LactBatch::to_bytes` form.
+///
+/// Exists beside `batches` rather than inside it because a block with no PQ
+/// transactions must stay the `Batch` it always was: such a block has no row
+/// here at all, and readers fall back to `batches`.
+const LACT_BATCHES: TableDefinition<u64, &[u8]> = TableDefinition::new("lact_batches");
+/// The PQ UTXO set, as one snapshot under [`LACT_SNAPSHOT_KEY`].
+///
+/// One row, rewritten on commit: the set is small next to the chain (5.7 KB
+/// per unspent output, not per output ever made), and a snapshot a block old
+/// is always replayable from the blocks above it.
+const LACT_UTXOS: TableDefinition<&str, &[u8]> = TableDefinition::new("lact_utxos");
+/// The snapshot's only key, so a second one cannot appear by accident.
+const LACT_SNAPSHOT_KEY: &str = "tip";
 /// The bond set: every registered bond that can still sign. Blocks change
 /// it by the diffs in their undo records, so it is never copied whole.
 const BONDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("bonds");
@@ -177,6 +202,182 @@ pub struct BlockUndo {
     pub spent_members: Vec<(Point32, [u8; 32], u32)>,
     /// What it changed in the bond set.
     pub effects: BlockEffects,
+    /// The PQ half: the records the block's PQ transactions spent, and the
+    /// outpoints they created.
+    ///
+    /// `None` for a block with no PQ transactions, and for every record written
+    /// before this pass — [`decode_block_undo`] reads those as `None` rather
+    /// than refusing them.
+    #[serde(default)]
+    pub lact: Option<LactUndo>,
+}
+
+/// The PQ side of a block's undo record: enough to put the PQ UTXO set back.
+///
+/// Exists because the legacy undo is all commitments and kernels, and a PQ
+/// output stores neither: its authority is the record [`LactUtxo`] holds, so a
+/// rollback has to restore those records byte for byte rather than recompute
+/// them from a coin.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LactUndo {
+    /// Records the block removed, with the outpoint each was stored under.
+    pub spent: Vec<LactSpent>,
+    /// Outpoints the block created, in output order.
+    pub created: Vec<[u8; 32]>,
+}
+
+/// One record a block spent, as [`LactUtxo::to_bytes`] wrote it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LactSpent {
+    /// Where the record was stored.
+    pub outpoint: [u8; 32],
+    /// The record itself, in its canonical bytes.
+    pub record: Vec<u8>,
+}
+
+/// The PQ UTXO set as stored: the context seed, then every unspent record.
+///
+/// The seed is part of the snapshot rather than a constant so a node cannot
+/// read one network's set under another network's matrix and quietly disagree
+/// about every commitment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LactSnapshot {
+    seed: Vec<u8>,
+    utxos: Vec<LactUtxoRecord>,
+}
+
+/// One unspent record in a [`LactSnapshot`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LactUtxoRecord {
+    outpoint: [u8; 32],
+    record: Vec<u8>,
+}
+
+impl LactUndo {
+    /// The undo a block's PQ transactions need, captured against the set they
+    /// are about to be applied to.
+    ///
+    /// # Preconditions
+    /// - `before` is the PQ set *before* `txs` are applied; a record captured
+    ///   after the spend cannot be restored.
+    ///
+    /// # Postconditions
+    /// - One [`LactSpent`] per input that names a stored record (the coinbase's
+    ///   mint account is not one), in transaction order, and one outpoint per
+    ///   output created.
+    /// - `Err` only if a transaction cannot be encoded, i.e. if it could never
+    ///   have been applied either.
+    pub fn record(before: &LactUtxoSet, txs: &[LactTx]) -> Result<LactUndo> {
+        let mut spent = Vec::new();
+        let mut created = Vec::new();
+        for tx in txs {
+            for input in &tx.inputs {
+                if input.outpoint == COINBASE_ACCOUNT_OUTPOINT {
+                    continue;
+                }
+                if let Some(record) = before.get(&input.outpoint) {
+                    spent.push(LactSpent {
+                        outpoint: input.outpoint,
+                        record: record.to_bytes(),
+                    });
+                }
+            }
+            created.extend(outpoints_of(tx)?);
+        }
+        Ok(LactUndo { spent, created })
+    }
+
+    /// Whether this record has nothing to restore.
+    pub fn is_empty(&self) -> bool {
+        self.spent.is_empty() && self.created.is_empty()
+    }
+
+    /// Takes the block back off the PQ set: its outputs out, its spends back.
+    ///
+    /// # Postconditions
+    /// - Every outpoint in [`LactUndo::created`] is gone (a missing one is not
+    ///   an error: a set rewound twice is cheaper than a panic on a reorg
+    ///   path), and every spent record is present again under its outpoint.
+    /// - `Err` if a stored record does not decode; the set is then partly
+    ///   rewound, which the caller must treat as a corrupt database rather than
+    ///   a validation failure.
+    pub fn rollback(&self, set: &mut LactUtxoSet) -> Result<()> {
+        for outpoint in &self.created {
+            set.remove(outpoint);
+        }
+        for spent in &self.spent {
+            let record = LactUtxo::from_bytes(&spent.record)
+                .map_err(|e| anyhow!("undo record for {} does not decode: {e}", hex::encode(spent.outpoint)))?;
+            set.insert(spent.outpoint, record);
+        }
+        Ok(())
+    }
+}
+
+/// A `BlockUndo` as written before PQ undo existed: the same record, ending
+/// after `effects`.
+///
+/// Exists only so [`decode_block_undo`] can read a database an older node
+/// wrote. It is never written.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BlockUndoV1 {
+    spent: Vec<(Point32, UtxoEntry)>,
+    created: Vec<Point32>,
+    kernels: Vec<[u8; 32]>,
+    prev: StateMeta,
+    created_groups: Vec<[u8; 32]>,
+    touched_groups: Vec<([u8; 32], StoredGroup)>,
+    spent_members: Vec<(Point32, [u8; 32], u32)>,
+    effects: BlockEffects,
+}
+
+impl From<BlockUndoV1> for BlockUndo {
+    fn from(v: BlockUndoV1) -> Self {
+        BlockUndo {
+            spent: v.spent,
+            created: v.created,
+            kernels: v.kernels,
+            prev: v.prev,
+            created_groups: v.created_groups,
+            touched_groups: v.touched_groups,
+            spent_members: v.spent_members,
+            effects: v.effects,
+            lact: None,
+        }
+    }
+}
+
+/// Reads a stored undo record, in either layout.
+///
+/// Exists because bincode is not self-describing: adding [`BlockUndo::lact`]
+/// made every *new* record longer, and an old record read as the new shape
+/// fails at the missing field instead of defaulting it. Both layouts are
+/// therefore tried, and each is accepted only if it consumes the buffer
+/// exactly — a truncated or corrupt record decodes as neither, which is the
+/// one outcome that must never be guessed at.
+///
+/// # Postconditions
+/// - A record written by this build or by a pre-PQ one decodes, the latter with
+///   `lact == None`.
+/// - `Err` for a buffer neither layout consumes exactly.
+pub fn decode_block_undo(bytes: &[u8]) -> Result<BlockUndo> {
+    if let Ok(undo) = exact_decode::<BlockUndo>(bytes) {
+        return Ok(undo);
+    }
+    if let Ok(v1) = exact_decode::<BlockUndoV1>(bytes) {
+        return Ok(v1.into());
+    }
+    bail!("stored undo record decodes as neither the current nor the pre-PQ layout")
+}
+
+/// Decodes `bytes` as `T` only if every byte was consumed.
+fn exact_decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let value: T = bincode::deserialize_from(&mut cursor)?;
+    if cursor.position() as usize != bytes.len() {
+        bail!("record leaves trailing bytes");
+    }
+    Ok(value)
 }
 
 /// Where a checkpoint-synced database begins.
@@ -397,6 +598,8 @@ impl Storage {
             txn.open_table(META)?;
             txn.open_table(SYNC_HEADERS)?;
             txn.open_table(PEERS)?;
+            txn.open_table(LACT_BATCHES)?;
+            txn.open_table(LACT_UTXOS)?;
             txn.open_table(SIGNERS)?;
             txn.open_table(CAPPED)?;
             txn.open_table(SUBSIDY)?;
@@ -428,6 +631,165 @@ impl Storage {
             Some(v) => Some(bincode::deserialize(v.value())?),
             None => None,
         })
+    }
+
+    // ── PQ blocks, the PQ UTXO set, and its undo ────────────────────────
+
+    /// Stores a block's PQ payload, if it has one.
+    ///
+    /// # Postconditions
+    /// - A block with no PQ transactions removes any row at `height`: its
+    ///   legacy bytes in `batches` are then the whole block, exactly as a
+    ///   pre-PQ node wrote them.
+    pub fn save_lact_batch(&self, height: u64, block: &LactBatch) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(LACT_BATCHES)?;
+            if block.is_legacy() {
+                table.remove(height)?;
+            } else {
+                table.insert(height, block.to_bytes()?.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// The block at `height` with its PQ payload.
+    ///
+    /// # Postconditions
+    /// - `Some` for a block this build or a later one stored with a PQ
+    ///   payload, and for a legacy block (`LactBatch::legacy`, no payload), so
+    ///   a caller never has to know which kind it is reading.
+    pub fn load_lact_batch(&self, height: u64) -> Result<Option<LactBatch>> {
+        {
+            let txn = self.db.begin_read()?;
+            let table = txn.open_table(LACT_BATCHES)?;
+            if let Some(bytes) = table.get(height)? {
+                return Ok(Some(LactBatch::from_bytes(bytes.value())?));
+            }
+        }
+        Ok(self.load_batch(height)?.map(LactBatch::legacy))
+    }
+
+    /// Writes the PQ UTXO set as one snapshot.
+    ///
+    /// The context's seed travels with it: the set is only meaningful under the
+    /// matrix the network derives from that seed, so a snapshot read back under
+    /// any other context is refused rather than silently reinterpreted.
+    pub fn save_lact_utxos(&self, set: &LactUtxoSet) -> Result<()> {
+        let snapshot = LactSnapshot {
+            seed: set.context().seed.to_vec(),
+            utxos: set
+                .iter()
+                .map(|(outpoint, record)| LactUtxoRecord {
+                    outpoint: *outpoint,
+                    record: record.to_bytes(),
+                })
+                .collect(),
+        };
+        let bytes = enc(&snapshot)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(LACT_UTXOS)?;
+            table.insert(LACT_SNAPSHOT_KEY, bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// The PQ UTXO set last written, or `None` if none was.
+    pub fn load_lact_utxos(&self) -> Result<Option<LactUtxoSet>> {
+        let bytes = {
+            let txn = self.db.begin_read()?;
+            let table = txn.open_table(LACT_UTXOS)?;
+            match table.get(LACT_SNAPSHOT_KEY)? {
+                Some(v) => v.value().to_vec(),
+                None => return Ok(None),
+            }
+        };
+        let snapshot: LactSnapshot = bincode::deserialize(&bytes)?;
+        let seed: [u8; SEED_LEN] = snapshot.seed.as_slice().try_into().map_err(|_| {
+            anyhow!(
+                "PQ snapshot seed is {} bytes, not {SEED_LEN}",
+                snapshot.seed.len()
+            )
+        })?;
+        let mut set = LactUtxoSet::new(LactContext::resume(&seed));
+        for record in snapshot.utxos {
+            set.insert(record.outpoint, LactUtxo::from_bytes(&record.record)?);
+        }
+        Ok(Some(set))
+    }
+
+    /// Attaches a block's PQ undo to the record [`Storage::commit_chain`] wrote.
+    ///
+    /// Exists as a second step rather than a parameter because `commit_chain`
+    /// is called by code that predates PQ, and threading a new argument through
+    /// it would break every caller to serve one. It is idempotent in the sense
+    /// that matters: re-attaching replaces the PQ section and leaves the legacy
+    /// one untouched.
+    ///
+    /// # Postconditions
+    /// - The undo record at `height` carries `undo` in its `lact` field, and
+    ///   decodes afterwards with [`decode_block_undo`].
+    /// - `Err` if there is no undo record at that height, or it does not decode.
+    pub fn attach_lact_undo(&self, height: u64, undo: LactUndo) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let rewritten = {
+                let table = txn.open_table(UNDO)?;
+                let raw = table
+                    .get(height)?
+                    .ok_or_else(|| anyhow!("no undo record for block {height}"))?;
+                let mut record = decode_block_undo(raw.value())?;
+                record.lact = Some(undo);
+                enc(&record)?
+            };
+            let mut table = txn.open_table(UNDO)?;
+            table.insert(height, rewritten.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// The PQ undo a block left, if its record carries one.
+    pub fn lact_undo(&self, height: u64) -> Result<Option<LactUndo>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(UNDO)?;
+        let Some(raw) = table.get(height)? else {
+            return Ok(None);
+        };
+        Ok(decode_block_undo(raw.value())?.lact)
+    }
+
+    /// The PQ set as it stood after `height` blocks, derived from `current` (at
+    /// `tip`) by rolling undo records back in memory.
+    ///
+    /// The counterpart of [`Storage::state_at`] for the PQ half, which the
+    /// legacy undo cannot express: a reorg has to rewind both or neither.
+    ///
+    /// # Postconditions
+    /// - `height <= tip`; a block whose record has no PQ undo contributes
+    ///   nothing (it carried no PQ transactions).
+    /// - `Err` for a height above the tip or a record outside the retained
+    ///   window.
+    pub fn lact_at(&self, current: &LactUtxoSet, tip: u64, height: u64) -> Result<LactUtxoSet> {
+        if height > tip {
+            bail!("cannot derive a future PQ set");
+        }
+        let mut set = current.clone();
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(UNDO)?;
+        for h in (height..tip).rev() {
+            let Some(raw) = table.get(h)? else {
+                bail!("no undo record for block {h} (outside the retained window)");
+            };
+            if let Some(undo) = decode_block_undo(raw.value())?.lact {
+                undo.rollback(&mut set)?;
+            }
+        }
+        Ok(set)
     }
 
     /// Up to `count` consecutive stored blocks from `start`, stopping once the
@@ -693,7 +1055,7 @@ impl Storage {
         let undo_table = txn.open_table(UNDO)?;
         for h in (height..current.height).rev() {
             let undo: BlockUndo = match undo_table.get(h)? {
-                Some(v) => bincode::deserialize(v.value())?,
+                Some(v) => decode_block_undo(v.value())?,
                 None => bail!(
                     "no undo record for block {} (outside the retained window)",
                     h
@@ -913,7 +1275,7 @@ impl Storage {
             // 1. Revert replaced blocks, newest first.
             for h in (first_height..old_len).rev() {
                 let undo: BlockUndo = match undo_table.remove(h)? {
-                    Some(v) => bincode::deserialize(v.value())?,
+                    Some(v) => decode_block_undo(v.value())?,
                     None => bail!(
                         "no undo record for block {}; cannot reorganise that deep",
                         h
@@ -1160,6 +1522,10 @@ impl Storage {
                     touched_groups: touched,
                     spent_members,
                     effects: block_effects.clone(),
+                    // A legacy commit writes no PQ undo; a caller that has PQ
+                    // spends records them with `attach_lact_undo` before the
+                    // window matters (Pass 3B-2 wires that into the node).
+                    lact: None,
                 };
                 undo_table.insert(height, enc(&undo)?.as_slice())?;
 
@@ -1331,7 +1697,7 @@ impl Storage {
                 let raw = undo_table
                     .get(k)?
                     .ok_or_else(|| anyhow!("no undo record for block {k}"))?;
-                let undo: BlockUndo = bincode::deserialize(raw.value())?;
+                let undo: BlockUndo = decode_block_undo(raw.value())?;
                 for gid in &undo.created_groups {
                     groups.remove(gid);
                 }
@@ -1754,7 +2120,7 @@ mod tests {
         assert_eq!(rewound.bonds, before_expiry.bonds);
         // Undo records hold diffs, not the set.
         let txn = storage.db.begin_read().unwrap();
-        let undo: BlockUndo = bincode::deserialize(
+        let undo: BlockUndo = decode_block_undo(
             txn.open_table(UNDO)
                 .unwrap()
                 .get(expired.height - 1)
@@ -2668,5 +3034,232 @@ mod bonded_era_tests {
             (loaded.depth, loaded.capped, loaded.weight()),
             (state.depth, state.capped, state.weight())
         );
+    }
+}
+
+#[cfg(test)]
+mod lact_storage_tests {
+    use super::*;
+    use crate::core::lact::coin::Coin;
+    use crate::core::lact::params::N;
+    use crate::core::lact::stealth::MasterSeed;
+    use crate::core::lact::tx::PayRef;
+    use crate::core::lact::RngCore;
+
+    /// SplitMix64, for a reproducible payload.
+    struct TestRng {
+        state: u64,
+    }
+
+    impl RngCore for TestRng {
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            for chunk in dst.chunks_mut(8) {
+                self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let b = z.to_le_bytes();
+                chunk.copy_from_slice(&b[..chunk.len()]);
+            }
+        }
+    }
+
+    /// A block undo with nothing in it: these tests are about the layout, not
+    /// about what a real block leaves.
+    fn empty_undo() -> BlockUndo {
+        BlockUndo {
+            spent: Vec::new(),
+            created: Vec::new(),
+            kernels: vec![[7u8; 32]],
+            prev: StateMeta::of(&State::genesis()),
+            created_groups: Vec::new(),
+            touched_groups: Vec::new(),
+            spent_members: Vec::new(),
+            effects: BlockEffects::default(),
+            lact: None,
+        }
+    }
+
+    /// The pre-PQ layout, as an older node wrote it.
+    fn as_v1(undo: &BlockUndo) -> Vec<u8> {
+        let v1 = BlockUndoV1 {
+            spent: undo.spent.clone(),
+            created: undo.created.clone(),
+            kernels: undo.kernels.clone(),
+            prev: undo.prev.clone(),
+            created_groups: undo.created_groups.clone(),
+            touched_groups: undo.touched_groups.clone(),
+            spent_members: undo.spent_members.clone(),
+            effects: undo.effects.clone(),
+        };
+        bincode::serialize(&v1).expect("v1 encodes")
+    }
+
+    /// A record written before PQ existed still decodes, with no PQ section.
+    #[test]
+    fn a_pre_pq_undo_record_still_decodes() {
+        let undo = empty_undo();
+        let legacy = as_v1(&undo);
+        let back = decode_block_undo(&legacy).expect("legacy record decodes");
+        assert!(back.lact.is_none(), "an old record has no PQ undo");
+        assert_eq!(back.kernels, undo.kernels);
+        assert_eq!(back.prev, undo.prev);
+
+        // The current layout decodes as itself, PQ section included.
+        let with_pq = BlockUndo {
+            lact: Some(LactUndo {
+                spent: Vec::new(),
+                created: vec![[9u8; 32]],
+            }),
+            ..undo.clone()
+        };
+        let bytes = bincode::serialize(&with_pq).expect("encodes");
+        let back = decode_block_undo(&bytes).expect("current record decodes");
+        assert_eq!(back.lact.expect("pq undo").created, vec![[9u8; 32]]);
+
+        // A truncated record matches neither layout exactly, and is refused
+        // rather than read as an older one.
+        let cut = &bytes[..bytes.len() - 1];
+        assert!(decode_block_undo(cut).is_err());
+    }
+
+    /// A block with a PQ payload round-trips through its own table, and a
+    /// legacy block still reads without one.
+    #[test]
+    fn pq_blocks_round_trip_beside_legacy_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path()).expect("open");
+
+        // A legacy block, written the way `commit_chain` writes it.
+        let txn = storage.db.begin_write().expect("write");
+        {
+            let mut batches = txn.open_table(BATCHES).expect("table");
+            batches
+                .insert(0u64, bincode::serialize(&Batch::genesis()).expect("encode").as_slice())
+                .expect("insert");
+        }
+        txn.commit().expect("commit");
+        let legacy = storage.load_lact_batch(0).expect("load").expect("block 0");
+        assert!(legacy.is_legacy());
+        assert_eq!(legacy.batch, Batch::genesis().clone());
+
+        // A block carrying a payload: its PQ bytes live in their own table.
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 10_101 };
+        let (coin, opening) = Coin::create(&ctx, 1_000_000, &mut rng).expect("coin");
+        let payee = MasterSeed::from_bytes([3u8; 32]).address();
+        let tx = LactTx::coinbase(
+            &ctx,
+            1_000_000,
+            &PayRef {
+                coin: &coin,
+                opening: &opening,
+                to: &payee,
+            },
+            &mut rng,
+        )
+        .expect("coinbase");
+        let block = LactBatch {
+            batch: Batch::genesis().clone(),
+            txs: vec![tx],
+        };
+        storage.save_lact_batch(5, &block).expect("save");
+        let back = storage.load_lact_batch(5).expect("load").expect("block 5");
+        assert!(!back.is_legacy());
+        assert_eq!(back.to_bytes().expect("bytes"), block.to_bytes().expect("bytes"));
+        // Saving a legacy block clears any payload at that height.
+        storage
+            .save_lact_batch(5, &LactBatch::legacy(Batch::genesis().clone()))
+            .expect("clear");
+        assert!(storage
+            .load_lact_batch(5)
+            .expect("load")
+            .is_none(), "a cleared height has no block at all");
+    }
+
+    /// The PQ UTXO set round-trips, seed included.
+    #[test]
+    fn the_pq_utxo_set_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path()).expect("open");
+        assert!(storage.load_lact_utxos().expect("empty").is_none());
+
+        let mut set = LactUtxoSet::lab();
+        let record = LactUtxo::new(vec![[1i64; N]], Vec::new()).expect("record");
+        set.insert([0x33u8; 32], record.clone());
+        let with_value = {
+            let mut r = LactUtxo::new(vec![[2i64; N]], Vec::new()).expect("record");
+            r.value = Some(42);
+            r.height = Some(7);
+            r
+        };
+        set.insert([0x34u8; 32], with_value.clone());
+        storage.save_lact_utxos(&set).expect("save");
+
+        let back = storage.load_lact_utxos().expect("load").expect("a set");
+        assert_eq!(back.len(), 2);
+        assert_eq!(
+            back.get(&[0x33u8; 32]).expect("record").to_bytes(),
+            record.to_bytes()
+        );
+        assert_eq!(
+            back.get(&[0x34u8; 32]).expect("record").to_bytes(),
+            with_value.to_bytes()
+        );
+        assert_eq!(back.context().seed, set.context().seed);
+    }
+
+    /// A PQ undo attaches to a record an older node wrote, and rewinds the set.
+    #[test]
+    fn pq_undo_attaches_to_a_legacy_record_and_rewinds_the_set() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path()).expect("open");
+
+        // Height 0 written in the pre-PQ layout.
+        let txn = storage.db.begin_write().expect("write");
+        {
+            let mut undo_table = txn.open_table(UNDO).expect("table");
+            undo_table
+                .insert(0u64, as_v1(&empty_undo()).as_slice())
+                .expect("insert");
+        }
+        txn.commit().expect("commit");
+
+        let spent_record = LactUtxo::new(vec![[3i64; N]], Vec::new()).expect("record");
+        let undo = LactUndo {
+            spent: vec![LactSpent {
+                outpoint: [0xAAu8; 32],
+                record: spent_record.to_bytes(),
+            }],
+            created: vec![[0xBBu8; 32]],
+        };
+        storage.attach_lact_undo(0, undo.clone()).expect("attach");
+
+        // The record still carries its legacy half, and now the PQ one.
+        let stored = {
+            let txn = storage.db.begin_read().expect("read");
+            let undo_table = txn.open_table(UNDO).expect("table");
+            let raw = undo_table.get(0u64).expect("get").expect("row");
+            decode_block_undo(raw.value()).expect("decodes")
+        };
+        assert_eq!(stored.kernels, vec![[7u8; 32]], "the legacy half survived");
+        assert_eq!(
+            stored.lact.expect("pq undo").created,
+            vec![[0xBBu8; 32]]
+        );
+
+        // Rewinding rolls the block's PQ effects back.
+        let mut tip = LactUtxoSet::lab();
+        tip.insert([0xBBu8; 32], LactUtxo::new(vec![[4i64; N]], Vec::new()).expect("record"));
+        let rewound = storage.lact_at(&tip, 1, 0).expect("rewind");
+        assert!(!rewound.contains(&[0xBBu8; 32]), "the created output is gone");
+        assert!(rewound.contains(&[0xAAu8; 32]), "the spent record is back");
+        assert_eq!(
+            rewound.get(&[0xAAu8; 32]).expect("record").to_bytes(),
+            spent_record.to_bytes()
+        );
+        // And a height above the tip is refused, not silently clamped.
+        assert!(storage.lact_at(&tip, 1, 2).is_err());
     }
 }
