@@ -50,11 +50,34 @@ pub fn build_transaction(
     fee: u64,
     min_height: u64,
 ) -> Result<BuiltTransaction> {
+    build_transaction_with_burn(spend, payments, None, change_to, fee, min_height)
+}
+
+/// [`build_transaction`] with an optional legacy burn output.
+///
+/// A burn is the turnstile's input side: the transaction pays `burn.value` into
+/// an output nobody can spend (`core::lact::burn`), and a PQ mint in the same
+/// block receives it. The output is built here rather than by `new_output`
+/// because it carries a note instead of a ciphertext, and its blinding is the
+/// one the note states.
+///
+/// # Postconditions
+/// - `Ok` for a transaction whose inputs cover `fee + Σ payments + burn.value`.
+/// - The burn output is proved in the same range proof as the rest of the
+///   group, so it is indistinguishable in shape from any other output.
+pub fn build_transaction_with_burn(
+    spend: &[Spendable],
+    payments: &[Payment],
+    burn: Option<&crate::core::lact::burn::BurnNote>,
+    change_to: &StealthAddress,
+    fee: u64,
+    min_height: u64,
+) -> Result<BuiltTransaction> {
     if spend.is_empty() {
         bail!("no inputs selected");
     }
-    if payments.is_empty() {
-        bail!("no payments");
+    if payments.is_empty() && burn.is_none() {
+        bail!("no payments and no burn: the transaction would move nothing");
     }
     if payments.iter().any(|p| p.value == 0) {
         bail!("payment values must be positive");
@@ -66,15 +89,28 @@ pub fn build_transaction(
     let total_out = payments
         .iter()
         .try_fold(fee, |acc, p| acc.checked_add(p.value))
+        .and_then(|acc| acc.checked_add(burn.map_or(0, |b| b.value)))
         .ok_or_else(|| anyhow!("output value overflow"))?;
     if total_in < total_out {
         bail!("insufficient funds: have {}, need {}", total_in, total_out);
     }
     let change = total_in - total_out;
 
-    let mut created: Vec<NewOutput> = Vec::with_capacity(payments.len() + 1);
+    let mut created: Vec<NewOutput> = Vec::with_capacity(payments.len() + 2);
     for p in payments {
         created.push(new_output(&p.to, p.value)?);
+    }
+    if let Some(note) = burn {
+        let blinding = Scalar::from_canonical_bytes(note.mask)
+            .into_option()
+            .ok_or_else(|| anyhow!("burn mask is not a canonical scalar"))?;
+        created.push(NewOutput {
+            output: note.output()?,
+            value: note.value,
+            blinding,
+            // The burn's ephemeral secret is never used to open anything.
+            ephemeral_secret: Scalar::ZERO,
+        });
     }
     let change_commitment = if change > 0 {
         let c = new_output(change_to, change)?;

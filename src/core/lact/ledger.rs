@@ -52,7 +52,7 @@ use crate::core::lact::ntt::Poly;
 use crate::core::lact::params::{RANK, N};
 use crate::core::lact::shake::shake256;
 use crate::core::lact::stealth::MLDSA65_PK_BYTES;
-use crate::core::lact::tx::{LactKind, LactTx, COINBASE_ACCOUNT_OUTPOINT};
+use crate::core::lact::tx::{LactTx, COINBASE_ACCOUNT_OUTPOINT};
 use crate::core::lact::LactError;
 
 /// Domain tag for output outpoints.
@@ -361,7 +361,9 @@ impl LactUtxoSet {
             }
         }
 
-        if tx.kind == LactKind::Coinbase {
+        if tx.kind.is_minted() {
+            // Both a coinbase and a mint draw on the mint account: one public
+            // input, no spend key, no signature.
             return if tx.inputs.len() == 1
                 && tx.inputs[0].outpoint == COINBASE_ACCOUNT_OUTPOINT
                 && tx.inputs[0].spend_pk.is_empty()

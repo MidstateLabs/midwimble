@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::lact::ledger::LactUtxoSet;
-use crate::core::lact::tx::{LactKind, LactTx};
+use crate::core::lact::tx::LactTx;
 use crate::core::lact::{LactContext, LactError};
 use crate::core::types::MAX_LACT_TX_BYTES;
 
@@ -209,7 +209,10 @@ impl LactMempool {
     ///   inputs is claimed; `bytes()` grew by `tx.wire_len()`.
     /// - On `Err`, the pool is exactly as it was.
     pub fn insert(&mut self, tx: &LactTx, utxos: &LactUtxoSet) -> Result<[u8; 32], MempoolError> {
-        if tx.kind == LactKind::Coinbase {
+        if tx.kind.is_minted() {
+            // A coinbase is subsidy and a mint is a burn's other half: neither
+            // can wait in a pool, because both are only valid inside the block
+            // that mints them.
             return Err(MempoolError::Coinbase);
         }
         let size = tx.wire_len() as u64;

@@ -105,7 +105,11 @@ const SIGHASH_DOMAIN: &[u8] = b"mw-pq-tx-sighash.v1";
 /// Exists so a decoder rejects a record it does not understand instead of
 /// guessing, and so a later pass can add fields under `2` while old blocks keep
 /// reading as `1`.
-pub const LACT_TX_VERSION: u8 = 1;
+pub const LACT_TX_VERSION: u8 = 2;
+
+/// The version before a mint could name its burn. Decoded for compatibility:
+/// nothing in this tree writes it any more, but a payload written by an older
+/// build is still a valid PQ transaction.
 
 /// Maximum inputs in one transaction — the header's [`MAX_ADDITIONS`].
 pub const MAX_TX_INPUTS: usize = MAX_ADDITIONS;
@@ -122,7 +126,12 @@ pub use crate::core::lact::stealth::{
 const MAX_SLOT_BYTES: usize = MLDSA65_SIG_BYTES;
 
 /// Bytes before the header in the envelope: version, kind, counts, fee.
-const PREFIX_BYTES: usize = 1 + 1 + 1 + 1 + 8;
+/// `version ‖ kind ‖ in_len ‖ out_len ‖ fee ‖ burn flag`.
+///
+/// The burn section's 32 bytes, when present, are counted separately: the flag
+/// is in the prefix so a transaction without a mint ticket has the same layout
+/// it always had, one byte longer.
+const PREFIX_BYTES: usize = 1 + 1 + 1 + 1 + 8 + 1;
 
 /// The outpoint naming the minted-coin account a coinbase input draws on.
 ///
@@ -142,18 +151,50 @@ pub enum LactKind {
     /// as a public change coin; [`Header::v_in`] and [`Header::v_out`] carry
     /// both amounts in the clear.
     Coinbase,
+    /// A public total minted against a legacy burn in the same block.
+    ///
+    /// Shaped exactly like [`LactKind::Coinbase`] — one input on the mint
+    /// account, a minted header, `v_in` and `v_out` in the clear — but it names
+    /// the burn it is paid from and pays nothing but that burn's recipient. A
+    /// mint is never a subsidy: its whole total is already-minted legacy value
+    /// that the burn removed from circulation.
+    Mint,
+}
+
+/// What a [`LactKind::Mint`] names: the legacy burn that funds it and the key
+/// allowed to spend it.
+///
+/// Both halves are checked against the block the mint is in: `burn` must be the
+/// commitment of a burn output in that block's legacy body, and `recipient`
+/// must equal that burn's recipient *and* hash to the mint output's `spend_pk`.
+/// That triple is what makes a burn un-hijackable: the burner chose the key,
+/// the mint must pay it, and the coins are spendable by nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MintTicket {
+    /// Commitment of the burn in the same block, which is its chain-wide id.
+    pub burn: [u8; 32],
+    /// `SHAKE256(burn.recipient ‖ …)` over the ML-DSA spend key of the mint's
+    /// output; equal to the burn note's recipient commitment.
+    pub recipient: [u8; 32],
 }
 
 impl LactKind {
     /// The byte this kind occupies on the wire.
     ///
     /// # Postconditions
-    /// - Returns 0 for [`LactKind::Transfer`], 1 for [`LactKind::Coinbase`].
+    /// - Returns 0 for [`LactKind::Transfer`], 1 for [`LactKind::Coinbase`] and
+    ///   2 for [`LactKind::Mint`].
     pub fn tag(self) -> u8 {
         match self {
             LactKind::Transfer => 0,
             LactKind::Coinbase => 1,
+            LactKind::Mint => 2,
         }
+    }
+
+    /// Whether this kind draws on the mint account rather than on PQ coins.
+    pub fn is_minted(self) -> bool {
+        matches!(self, LactKind::Coinbase | LactKind::Mint)
     }
 
     /// Decodes the wire tag.
@@ -164,6 +205,7 @@ impl LactKind {
         match tag {
             0 => Ok(LactKind::Transfer),
             1 => Ok(LactKind::Coinbase),
+            2 => Ok(LactKind::Mint),
             _ => Err(LactError::Range),
         }
     }
@@ -199,6 +241,7 @@ impl core::fmt::Display for LactKind {
         f.write_str(match self {
             LactKind::Transfer => "transfer",
             LactKind::Coinbase => "coinbase",
+            LactKind::Mint => "mint",
         })
     }
 }
@@ -269,8 +312,12 @@ pub struct LactOutput {
 pub struct LactTx {
     /// Transfer or coinbase.
     pub kind: LactKind,
-    /// Public fee in base units; zero for [`LactKind::Coinbase`].
+    /// Public fee in base units; zero for a minted transaction.
     pub fee: u64,
+    /// For a [`LactKind::Mint`], the ticket naming the legacy burn in the same
+    /// block that funds it and the key allowed to spend the result; `None` for
+    /// every other kind.
+    pub burn: Option<MintTicket>,
     /// Coins being spent.
     pub inputs: Vec<LactInput>,
     /// Coins being created.
@@ -430,6 +477,7 @@ impl LactTx {
         Ok(LactTx {
             kind: LactKind::Transfer,
             fee,
+            burn: None,
             inputs: spends
                 .iter()
                 .map(|s| LactInput {
@@ -479,6 +527,7 @@ impl LactTx {
         Ok(LactTx {
             kind: LactKind::Coinbase,
             fee: 0,
+            burn: None,
             inputs: vec![LactInput {
                 outpoint: COINBASE_ACCOUNT_OUTPOINT,
                 u: mint_u(ctx, total),
@@ -503,6 +552,87 @@ impl LactTx {
         })
     }
 
+    /// Mints `value` against a legacy burn in the same block, all of it to the
+    /// key the burn named.
+    ///
+    /// The transaction is coinbase-shaped — one input on the mint account, a
+    /// minted header whose `v_in` and `v_out` are both `value` — but it is not a
+    /// subsidy: `value` is already-minted legacy value that the burn removed
+    /// from circulation. `burn` names that burn by its commitment and
+    /// `recipient` is the burn note's recipient commitment, which the output's
+    /// `spend_pk` slot must hash to.
+    ///
+    /// `pay` supplies the recipient's coin and opening; the caller must have
+    /// created that coin for exactly `value`, and the output carries
+    /// `address.spend_pk()` rather than a one-time key, because the recipient is
+    /// named by that key on the burn and consensus checks the two against each
+    /// other.
+    ///
+    /// # Postconditions
+    /// - `Ok(tx)` with `kind == Mint`, one output, `v_in == v_out == value`,
+    ///   `fee == 0`, and `burn == Some(ticket)`.
+    /// - `Err(Range)` for a zero value or an opening whose value differs.
+    pub fn mint(
+        ctx: &LactContext,
+        ticket: MintTicket,
+        address: &super::stealth::PqAddress,
+        pay: &PayRef<'_>,
+        rng: &mut impl RngCore,
+    ) -> Result<LactTx, LactError> {
+        let value = pay.opening.value;
+        if value == 0 {
+            return Err(LactError::Range);
+        }
+        let mut sealed = seal_opening(pay.to, value, pay.opening, rng)?;
+        // The address key, not the one-time key the seal produced: the burn
+        // names the former, and this is where consensus can see it.
+        let key = address.spend_pk();
+        if key.len() != sealed.spend_pk.len() {
+            return Err(LactError::Length);
+        }
+        sealed.spend_pk.copy_from_slice(key);
+        let out = CoinRef {
+            u: &pay.coin.u,
+            value,
+            mask: &pay.opening.mask,
+        };
+        let header = Header::create_minted(ctx, value, &out, rng)?;
+        Ok(LactTx {
+            kind: LactKind::Mint,
+            fee: 0,
+            burn: Some(ticket),
+            inputs: vec![LactInput {
+                outpoint: COINBASE_ACCOUNT_OUTPOINT,
+                u: mint_u(ctx, value),
+                spend_pk: Vec::new(),
+                spend_sig: Vec::new(),
+            }],
+            outputs: vec![
+                LactOutput {
+                    coin: pay.coin.clone(),
+                    kem_ct: sealed.kem_ct.to_vec(),
+                    payload: sealed.payload.to_vec(),
+                    spend_pk: sealed.spend_pk.to_vec(),
+                },
+                // A minted header always carries two public amounts, so the
+                // second slot is the change coin — zero, because a mint pays
+                // its whole value and the burner chose the payee.
+                LactOutput {
+                    coin: Coin::mint(ctx, 0),
+                    kem_ct: Vec::new(),
+                    payload: Vec::new(),
+                    spend_pk: Vec::new(),
+                },
+            ],
+            header,
+        })
+    }
+
+    /// The burn a mint names, if it is one.
+    pub fn mint_ticket(&self) -> Option<MintTicket> {
+        self.burn
+    }
+
     /// Verifies the transaction against the given parameters.
     ///
     /// # Preconditions
@@ -523,7 +653,8 @@ impl LactTx {
         self.header.verify(ctx)?;
         match self.kind {
             LactKind::Transfer => self.verify_transfer(ctx),
-            LactKind::Coinbase => self.verify_coinbase(ctx),
+            // A mint is coinbase-shaped: a minted header over one public total.
+            LactKind::Coinbase | LactKind::Mint => self.verify_coinbase(ctx),
         }
     }
 
@@ -538,7 +669,7 @@ impl LactTx {
     ///   is not a transaction this verifier accepts, which is what makes the
     ///   signature a second factor rather than decoration.
     fn verify_signatures(&self) -> Result<(), LactError> {
-        if self.kind == LactKind::Coinbase {
+        if self.kind.is_minted() {
             for i in &self.inputs {
                 if !i.spend_pk.is_empty() || !i.spend_sig.is_empty() {
                     // A coinbase input is an account, not a coin: a key there
@@ -664,6 +795,24 @@ impl LactTx {
                     return Err(LactError::InvalidProof);
                 }
             }
+            LactKind::Mint => {
+                // Coinbase-shaped, but with nothing kept back: `v_in == v_out`
+                // means the change coin is worth zero, so a miner cannot take a
+                // cut of a burn its owner gave to someone else.
+                if self.inputs.len() != 1 || self.outputs.len() != 2 {
+                    return Err(LactError::Count);
+                }
+                if self.fee != 0
+                    || self.header.v_in == 0
+                    || self.header.v_in != self.header.v_out
+                {
+                    return Err(LactError::InvalidProof);
+                }
+            }
+        }
+        if self.burn.is_some() != (self.kind == LactKind::Mint) {
+            // A burn reference on anything else would be a field no rule reads.
+            return Err(LactError::InvalidProof);
         }
         Ok(())
     }
@@ -791,6 +940,7 @@ impl LactTx {
         let in_len = self.inputs.len().clamp(1, MAX_TX_INPUTS);
         let out_len = self.outputs.len().clamp(1, MAX_TX_OUTPUTS);
         let mut total = PREFIX_BYTES + Header::packed_len(in_len, out_len);
+        total += self.burn.map_or(0, |_| 64);
         for i in &self.inputs {
             total += 32 + PACKED_U_BYTES + 2 + i.spend_pk.len() + 2 + i.spend_sig.len();
         }
@@ -833,6 +983,14 @@ impl LactTx {
         out.push(self.inputs.len() as u8);
         out.push(self.outputs.len() as u8);
         out.extend_from_slice(&self.fee.to_le_bytes());
+        match &self.burn {
+            None => out.push(0),
+            Some(ticket) => {
+                out.push(1);
+                out.extend_from_slice(&ticket.burn);
+                out.extend_from_slice(&ticket.recipient);
+            }
+        }
         out.extend_from_slice(&self.header.to_bytes()?);
         for i in &self.inputs {
             out.extend_from_slice(&i.outpoint);
@@ -867,7 +1025,8 @@ impl LactTx {
         if bytes.len() < PREFIX_BYTES {
             return Err(LactError::Length);
         }
-        if bytes[0] != LACT_TX_VERSION {
+        let version = bytes[0];
+        if version != LACT_TX_VERSION && version != 1 {
             return Err(LactError::Unsupported);
         }
         let kind = LactKind::from_tag(bytes[1])?;
@@ -880,6 +1039,21 @@ impl LactTx {
         let mut fee = [0u8; 8];
         fee.copy_from_slice(take(bytes, &mut at, 8)?);
         let fee = u64::from_le_bytes(fee);
+        let burn = if version >= 2 {
+            match take(bytes, &mut at, 1)?[0] {
+                0 => None,
+                1 => {
+                    let mut burn = [0u8; 32];
+                    burn.copy_from_slice(take(bytes, &mut at, 32)?);
+                    let mut recipient = [0u8; 32];
+                    recipient.copy_from_slice(take(bytes, &mut at, 32)?);
+                    Some(MintTicket { burn, recipient })
+                }
+                _ => return Err(LactError::Range),
+            }
+        } else {
+            None
+        };
 
         let header_len = Header::packed_len(in_len, out_len);
         let header = Header::from_bytes(take(bytes, &mut at, header_len)?, in_len, out_len)?;
@@ -918,6 +1092,7 @@ impl LactTx {
         Ok(LactTx {
             kind,
             fee,
+            burn,
             inputs,
             outputs,
             header,
@@ -1096,7 +1271,7 @@ mod tests {
         assert_eq!(bytes.len(), tx.wire_len());
         // 12 prefix + 38,384 header + 11,057 input (commitment, key, signature)
         // + 34,810 payment + 20,574 public fee coin.
-        assert_eq!(bytes.len(), 115_837);
+        assert_eq!(bytes.len(), 115_838);
         let back = LactTx::from_bytes(&bytes).expect("decode");
         assert_eq!(back.to_bytes().expect("re-encode"), bytes);
         back.verify(&ctx).expect("round-tripped transfer must verify");
@@ -1128,8 +1303,11 @@ mod tests {
         tx.verify(&ctx).expect("plain transfer must verify");
         let back = LactTx::from_bytes(&tx.to_bytes().expect("encode")).expect("decode");
         back.verify(&ctx).expect("round-tripped transfer must verify");
-        // 12 + 58,864 header + 2 x 11,057 inputs + 2 x 34,810 outputs.
-        assert_eq!(tx.to_bytes().expect("encode").len(), 150_610);
+        // 13 + 58,864 header + 2 x 11,057 inputs + 2 x 34,810 outputs. The
+        // prefix is one byte longer than it was before the mint ticket: every
+        // transaction carries a burn flag, present or not, so the layout stays
+        // self-describing.
+        assert_eq!(tx.to_bytes().expect("encode").len(), 150_611);
     }
 
     /// Two inputs swept into one payment and a fee: the wallet's "sweep and
@@ -1191,7 +1369,7 @@ mod tests {
         let bytes = tx.to_bytes().expect("encode");
         // A coinbase pays one delivery and returns the rest publicly, so it
         // carries 3,236 bytes of slots rather than a transfer's 8,497.
-        assert_eq!(bytes.len(), 110_576);
+        assert_eq!(bytes.len(), 110_577);
         let back = LactTx::from_bytes(&bytes).expect("decode");
         assert_eq!(back.to_bytes().expect("re-encode"), bytes);
         back.verify(&ctx).expect("round-tripped coinbase must verify");
@@ -1787,7 +1965,7 @@ mod tests {
         assert_eq!(LactTx::from_bytes(&bytes[..11]).err(), Some(LactError::Length));
 
         let mut version = bytes.clone();
-        version[0] = 2;
+        version[0] = 3;
         assert_eq!(LactTx::from_bytes(&version).err(), Some(LactError::Unsupported));
 
         let mut kind = bytes.clone();

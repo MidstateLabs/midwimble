@@ -18,7 +18,7 @@ use super::relay::{
 };
 use super::state::{
     apply_body, current_timestamp, min_next_timestamp, validate_block_contents,
-    validate_lact_contents,
+    validate_lact_contents_with_burns,
 };
 use super::types::*;
 use anyhow::{anyhow, bail, Result};
@@ -102,7 +102,7 @@ impl BlockTemplate {
     /// - Otherwise `mining_hash` folds [`lact_root`] into the post-transaction
     ///   midstate exactly as [`fold_block_pq`] does at validation, and the
     ///   payload is held for [`BlockTemplate::seal_lact`].
-    /// - `Err` if the payload breaks [`validate_lact_contents`] for this
+    /// - `Err` if the payload breaks `validate_lact_contents_with_burns` for this
     ///   height, or a transaction cannot be encoded; the template is consumed
     ///   either way.
     pub fn with_lact(mut self, txs: Vec<LactTx>) -> Result<BlockTemplate> {
@@ -110,7 +110,10 @@ impl BlockTemplate {
             self.lact_txs = Vec::new();
             return Ok(self);
         }
-        validate_lact_contents(&txs, self.height)?;
+        // The template's own legacy body may carry a burn the payload mints
+        // against, so the cap is checked with the burns this body holds.
+        let burns = crate::core::lact::burn::burns_in(&self.batch)?;
+        validate_lact_contents_with_burns(&txs, self.height, &burns)?;
         let root = lact_root(&txs)?.expect("a non-empty payload has a root");
         let mut header = self.batch.header();
         header.height = self.height;

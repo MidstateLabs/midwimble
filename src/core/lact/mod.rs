@@ -79,6 +79,7 @@
 //! - Every fallible entry point returns [`LactError`]; nothing panics on
 //!   untrusted input and no loop runs without a bound.
 
+pub mod burn;
 pub mod coin;
 pub mod header;
 pub mod ledger;

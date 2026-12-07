@@ -232,7 +232,7 @@ pub fn calculate_work(target: &[u8; 32]) -> u128 {
 
 /// Full validation, proof of work included.
 pub fn apply_batch(state: &mut State, batch: &Batch, previous_timestamps: &[u64]) -> Result<()> {
-    apply_batch_internal(state, batch, previous_timestamps, None, false, None)
+    apply_batch_internal(state, batch, previous_timestamps, None, false, None, false)
 }
 
 /// Skips recomputing the proof of work.
@@ -254,6 +254,7 @@ pub fn apply_batch_skip_pow(
         Some(verified_mining_hash),
         false,
         None,
+        false,
     )
 }
 
@@ -275,6 +276,7 @@ pub fn apply_batch_trusted(
         Some(verified_mining_hash),
         true,
         None,
+        false,
     )
 }
 
@@ -297,6 +299,28 @@ pub fn apply_batch_trusted(
 ///   the network without a byte of proof of work to show for it.
 /// - `Err` otherwise, before any PQ proof is checked.
 pub fn validate_lact_contents(txs: &[LactTx], height: u64) -> Result<()> {
+    validate_lact_contents_with_burns(txs, height, &[])
+}
+
+/// [`validate_lact_contents`] for a block that carries legacy burns.
+///
+/// # Postconditions
+/// - Everything [`validate_lact_contents`] checks.
+/// - Every [`LactKind::Mint`] names a burn in `burns` (each burn claimed at most
+///   once), carries that burn's recipient, and mints exactly its value.
+/// - Every burn in `burns` is claimed: a burn nothing mints is value destroyed
+///   for no reason, and the block that would do it is refused.
+/// - The block's total PQ mint is at most `block_reward(height) + Σ burns`,
+///   which is the conservation rule the whole turnstile exists for: a minted PQ
+///   coin is always either new subsidy or an already-minted legacy value that a
+///   burn removed from circulation.
+/// - `Err` for a mint whose `spend_pk` does not hash to the recipient it claims,
+///   so a burn cannot be paid to a key its burner did not name.
+pub fn validate_lact_contents_with_burns(
+    txs: &[LactTx],
+    height: u64,
+    burns: &[super::lact::burn::LegacyBurn],
+) -> Result<()> {
     if !txs.is_empty() && height == 0 {
         bail!("genesis carries no PQ transactions");
     }
@@ -306,9 +330,16 @@ pub fn validate_lact_contents(txs: &[LactTx], height: u64) -> Result<()> {
             txs.len()
         );
     }
+    let reward_cap = block_reward(height);
+    let burned = super::lact::burn::total_burned(burns)?;
+    if burned > 0 && txs.is_empty() {
+        bail!("this block burns {burned} with no PQ mint to receive it");
+    }
     let mut total = 0u64;
     let mut ids = HashSet::new();
     let mut coinbases = 0usize;
+    let mut minted = 0u64;
+    let mut unclaimed: Vec<&super::lact::burn::LegacyBurn> = burns.iter().collect();
     for (index, tx) in txs.iter().enumerate() {
         let bytes = tx.wire_len() as u64;
         if bytes > MAX_LACT_TX_BYTES {
@@ -321,22 +352,83 @@ pub fn validate_lact_contents(txs: &[LactTx], height: u64) -> Result<()> {
         if !ids.insert(tx.id()?) {
             bail!("PQ transaction {index} is repeated in one block");
         }
-        if tx.kind == LactKind::Coinbase {
-            coinbases += 1;
-            if index != 0 {
-                bail!("a block's PQ coinbase must be its first PQ transaction");
+        match tx.kind {
+            LactKind::Coinbase => {
+                coinbases += 1;
+                if index != 0 {
+                    bail!("a block's PQ coinbase must be its first PQ transaction");
+                }
+                if tx.header.v_in > reward_cap {
+                    bail!(
+                        "PQ coinbase mints {}, but block {height} pays at most {reward_cap}",
+                        tx.header.v_in
+                    );
+                }
+                minted = minted
+                    .checked_add(tx.header.v_in)
+                    .ok_or_else(|| anyhow!("PQ supply overflows"))?;
             }
-            let cap = block_reward(height);
-            if tx.header.v_in > cap {
-                bail!(
-                    "PQ coinbase mints {}, but block {height} pays at most {cap}",
-                    tx.header.v_in
-                );
+            LactKind::Mint => {
+                let ticket = tx
+                    .mint_ticket()
+                    .ok_or_else(|| anyhow!("PQ mint {index} names no burn"))?;
+                let at = unclaimed
+                    .iter()
+                    .position(|b| b.commitment == ticket.burn)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "PQ mint {index} names burn {}, which this block does not carry",
+                            hex::encode(ticket.burn)
+                        )
+                    })?;
+                let burn = unclaimed.remove(at);
+                if ticket.recipient != burn.recipient {
+                    bail!(
+                        "PQ mint {index} pays {}, but the burn it names pays {}",
+                        hex::encode(ticket.recipient),
+                        hex::encode(burn.recipient)
+                    );
+                }
+                if tx.header.v_in != burn.value || tx.header.v_out != burn.value {
+                    bail!(
+                        "PQ mint {index} mints {} of a burn worth {}",
+                        tx.header.v_in,
+                        burn.value
+                    );
+                }
+                // The output has to be spendable by the key the burn named, and
+                // the only place that key can be seen is the output itself.
+                let spend_pk = tx
+                    .outputs
+                    .first()
+                    .map(|o| o.spend_pk.as_slice())
+                    .unwrap_or_default();
+                let named = super::lact::burn::spend_hash(spend_pk);
+                if named != burn.recipient {
+                    bail!(
+                        "PQ mint {index} carries a spend key that is not the recipient of burn {}",
+                        hex::encode(burn.commitment)
+                    );
+                }
+                minted = minted
+                    .checked_add(tx.header.v_in)
+                    .ok_or_else(|| anyhow!("PQ supply overflows"))?;
             }
+            LactKind::Transfer => {}
         }
     }
     if coinbases > 1 {
         bail!("a block carries at most one PQ coinbase, this one carries {coinbases}");
+    }
+    if !unclaimed.is_empty() {
+        bail!(
+            "this block carries {} burn(s) that no PQ mint receives",
+            unclaimed.len()
+        );
+    }
+    let cap = reward_cap.saturating_add(burned);
+    if minted > cap {
+        bail!("block {height} mints {minted} PQ coins, over the {cap} it may mint");
     }
     Ok(())
 }
@@ -386,14 +478,27 @@ fn apply_lact_batch_internal(
 ) -> Result<()> {
     if block.is_legacy() {
         // No PQ payload: byte-for-byte the legacy path, including the midstate.
-        return apply_batch_internal(state, &block.batch, previous_timestamps, preverified_hash, false, None);
+        // A burn in this body has no mint to claim it, and the legacy
+        // transition refuses it.
+        return apply_batch_internal(
+            state,
+            &block.batch,
+            previous_timestamps,
+            preverified_hash,
+            false,
+            None,
+            false,
+        );
     }
 
     // 1. Stateless content rules: count, per-transaction and total bytes,
-    //    repeated ids, coinbase placement and its cap. Each is decided from the
-    //    payload alone, so an over-budget block is refused before this node
-    //    hashes anything with it.
-    validate_lact_contents(&block.txs, state.height)?;
+    //    repeated ids, coinbase placement, the mint cap, and — for a turnstile
+    //    block — that every legacy burn is claimed and every mint is paid from
+    //    one. The burns come out of the legacy body, which is already in hand,
+    //    and each is checked to open to the note it carries before any of this
+    //    is believed.
+    let burns = crate::core::lact::burn::burns_in(&block.batch)?;
+    validate_lact_contents_with_burns(&block.txs, state.height, &burns)?;
     let root = block
         .pq_root()?
         .expect("a non-empty PQ payload has a root");
@@ -442,6 +547,7 @@ fn apply_lact_batch_internal(
         Some(mining_hash),
         false,
         Some(root),
+        !burns.is_empty(),
     )?;
     *lact = next;
     Ok(())
@@ -735,6 +841,7 @@ fn apply_batch_internal(
     preverified_hash: Option<[u8; 32]>,
     skip_crypto: bool,
     pq_root: Option<[u8; 32]>,
+    allow_burns: bool,
 ) -> Result<()> {
     let height = state.height;
     let is_genesis = height == 0;
@@ -923,6 +1030,34 @@ fn apply_batch_internal(
 
     // 6. State transition and root.
     let mut next = apply_body(&base, &batch.body, batch.coinbase.as_ref(), subsidy)?;
+    // A burn is value its owner gave up, and it is only legal where a PQ mint in
+    // the same block receives it. `apply_body` cannot know that — it sees one
+    // transaction, not a payload — so the rule lives here, where both halves are
+    // in hand. A coinbase cannot burn either: its coins are new subsidy, and no
+    // mint may be funded by them.
+    if !allow_burns {
+        if let Some(burn) = batch
+            .body
+            .outputs()
+            .find(|o| crate::core::lact::burn::is_burn_marked(o))
+        {
+            bail!(
+                "this block carries legacy burn {} with no PQ mint to receive it",
+                hex::encode(burn.commitment)
+            );
+        }
+        if let Some(burn) = batch
+            .coinbase
+            .iter()
+            .flat_map(|c| c.outputs.outputs.iter())
+            .find(|o| crate::core::lact::burn::is_burn_marked(o))
+        {
+            bail!(
+                "this block's coinbase burns {} : a burn must be legacy value, not new subsidy",
+                hex::encode(burn.commitment)
+            );
+        }
+    }
     next.bonds = bonds;
     next.effects = std::sync::Arc::new(BlockEffects {
         bonds_added: registered,

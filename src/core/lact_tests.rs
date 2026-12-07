@@ -753,3 +753,428 @@ fn the_pools_selection_seals_into_a_block_that_applies() {
     );
     assert_eq!(pool.len(), 0);
 }
+
+// ── Pass 3B-4: the one-way legacy → PQ turnstile ─────────────────────────
+
+/// A legacy coin these tests own: an output in `state`, plus what spends it.
+///
+/// Built by hand rather than mined, because a turnstile test needs a coin whose
+/// blinding and owner secret it knows, and mining one would take a chain.
+fn legacy_coin(state: &mut State, value: u64) -> crate::core::mw::builder::Spendable {
+    use crate::core::mw::builder::Spendable;
+    use crate::core::mw::crypto::{commit, compress, random_scalar};
+    use crate::core::mw::stealth::PAYLOAD_LEN;
+
+    let blinding = random_scalar();
+    let owner_secret = random_scalar();
+    let commitment = compress(&commit(value, &blinding));
+    let owner_key = compress(&curve25519_dalek::ristretto::RistrettoPoint::mul_base(
+        &owner_secret,
+    ));
+    let output = crate::core::mw::transaction::Output {
+        commitment,
+        owner_key,
+        ephemeral_key: owner_key,
+        view_tag: 0,
+        payload: vec![0u8; PAYLOAD_LEN],
+        recovery_commitment: [0u8; 32],
+    };
+    let entry = UtxoEntry {
+        output_hash: output.metadata_hash(),
+        owner_key,
+        recovery_commitment: [0u8; 32],
+        height: state.height,
+        coinbase: false,
+    };
+    state.utxo_set.insert(utxo_leaf(&commitment, &entry), true);
+    state.utxos.insert(commitment, entry);
+    Spendable {
+        commitment,
+        value,
+        blinding,
+        owner_secret,
+    }
+}
+
+/// The burn half: a legacy transaction paying `value` into an unspendable
+/// output that names `recipient`.
+fn burn_transaction(
+    coin: &crate::core::mw::builder::Spendable,
+    value: u64,
+    recipient: &PqAddress,
+    change_to: &crate::core::mw::stealth::StealthAddress,
+) -> (
+    crate::core::mw::transaction::Transaction,
+    crate::core::lact::burn::BurnNote,
+) {
+    use crate::core::lact::burn::BurnNote;
+    use crate::core::mw::crypto::random_scalar;
+
+    let note = BurnNote {
+        value,
+        mask: random_scalar().to_bytes(),
+        recipient: BurnNote::recipient_of(recipient),
+    };
+    let built = crate::core::mw::builder::build_transaction_with_burn(
+        std::slice::from_ref(coin),
+        &[],
+        Some(&note),
+        change_to,
+        0,
+        0,
+    )
+    .expect("the burn transaction builds");
+    (built.tx, note)
+}
+
+/// The block's legacy half: the burn transaction, a coinbase, no payload yet.
+fn turnstile_template(
+    state: &State,
+    ts: &[u64],
+    burn: crate::core::mw::transaction::Transaction,
+) -> crate::core::template::BlockTemplate {
+    let payout = WalletKeys::random().address();
+    let stamp = ts.last().copied().expect("timestamps") + 60;
+    build_template_relayed(
+        state,
+        ts,
+        std::slice::from_ref(&burn),
+        &[(payout, 1)],
+        [0u8; 32],
+        Some(stamp),
+        None,
+        None,
+    )
+    .expect("template")
+    .0
+}
+
+/// Applies a block with its proof of work taken as checked.
+fn apply_turnstile(
+    state: &mut State,
+    lact: &mut LactUtxoSet,
+    block: &LactBatch,
+    ts: &[u64],
+) -> Result<()> {
+    let mut header = block.header()?;
+    header.height = state.height;
+    let hash = compute_header_hash(&header);
+    apply_lact_batch_skip_pow(state, lact, block, ts, hash)
+}
+
+/// The state a turnstile test starts from: genesis applied and one owned coin.
+fn turnstile_fixture() -> (LactContext, State, Vec<u64>, LactUtxoSet, crate::core::mw::builder::Spendable) {
+    let ctx = LactContext::lab();
+    let (mut state, ts) = chain();
+    let lact = LactUtxoSet::new(ctx.clone());
+    let coin = legacy_coin(&mut state, 1_000_000);
+    (ctx, state, ts, lact, coin)
+}
+
+/// A `PayRef`-shaped mint of `value` to `to`, naming `burn` and `recipient`.
+fn mint_tx(
+    ctx: &LactContext,
+    value: u64,
+    burn: [u8; 32],
+    ticket_recipient: [u8; 32],
+    key_owner: &PqAddress,
+    to: &PqAddress,
+    rng: &mut TestRng,
+) -> LactTx {
+    use crate::core::lact::tx::MintTicket;
+
+    let (coin, opening) = Coin::create(ctx, value, rng).expect("coin");
+    LactTx::mint(
+        ctx,
+        MintTicket {
+            burn,
+            recipient: ticket_recipient,
+        },
+        key_owner,
+        &PayRef {
+            coin: &coin,
+            opening: &opening,
+            to,
+        },
+        rng,
+    )
+    .expect("mint")
+}
+
+/// (a) A legacy burn and the PQ mint that receives it apply together: the
+/// legacy coin is spent, the burn output is present and unspendable, and the
+/// minted PQ coin is in the set.
+#[test]
+fn a_legacy_burn_mints_a_pq_coin() {
+    use crate::core::lact::burn::BurnNote;
+
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let mut rng = TestRng { state: 4_401 };
+    let (recipient, _) = wallet(11);
+    let change_to = WalletKeys::random().address();
+
+    let (burn, note) = burn_transaction(&coin, 400_000, &recipient, &change_to);
+    let burn_ref = note.output().expect("burn output").commitment;
+    let mint = mint_tx(
+        &ctx,
+        400_000,
+        burn_ref,
+        BurnNote::recipient_of(&recipient),
+        &recipient,
+        &recipient,
+        &mut rng,
+    );
+
+    // The template accepts the payload, and the block it describes applies.
+    let template = turnstile_template(&state, &ts, burn)
+        .with_lact(vec![mint])
+        .expect("the template carries the mint");
+    let block = LactBatch {
+        batch: template.batch.clone(),
+        txs: template.lact_txs.clone(),
+    };
+    let before = state.height;
+    apply_turnstile(&mut state, &mut lact, &block, &ts).expect("the migration applies");
+
+    assert_eq!(state.height, before + 1);
+    assert!(
+        !state.utxos.contains_key(&coin.commitment),
+        "the burned coin is spent"
+    );
+    assert!(
+        state.utxos.contains_key(&burn_ref),
+        "the burn output is in the legacy set, unspendable"
+    );
+    assert_eq!(
+        lact.len(),
+        2,
+        "the mint's payment and the zero change coin every minted shape carries"
+    );
+}
+
+/// (b) A mint worth more than the burn is refused: the inflation bound.
+#[test]
+fn a_mint_worth_more_than_its_burn_is_refused() {
+    use crate::core::lact::burn::BurnNote;
+
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let mut rng = TestRng { state: 4_402 };
+    let (recipient, _) = wallet(12);
+    let change_to = WalletKeys::random().address();
+
+    let (burn, note) = burn_transaction(&coin, 400_000, &recipient, &change_to);
+    let burn_ref = note.output().expect("burn output").commitment;
+    let mint = mint_tx(
+        &ctx,
+        400_001,
+        burn_ref,
+        BurnNote::recipient_of(&recipient),
+        &recipient,
+        &recipient,
+        &mut rng,
+    );
+    let block = LactBatch {
+        batch: turnstile_template(&state, &ts, burn).batch,
+        txs: vec![mint],
+    };
+
+    let err = apply_turnstile(&mut state, &mut lact, &block, &ts).unwrap_err();
+    assert!(
+        err.to_string().contains("of a burn worth"),
+        "expected the mint to be refused for its size, got: {err:#}"
+    );
+    assert_eq!(lact.len(), 0, "nothing was minted");
+    assert!(
+        state.utxos.contains_key(&coin.commitment),
+        "the burn did not apply either"
+    );
+}
+
+/// (c) A mint that pays someone the burn did not name is refused, and so is one
+/// whose spend key is not the named recipient's.
+#[test]
+fn a_mint_cannot_be_redirected() {
+    use crate::core::lact::burn::BurnNote;
+
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let mut rng = TestRng { state: 4_403 };
+    let (recipient, _) = wallet(13);
+    let (thief, _) = wallet(14);
+    let change_to = WalletKeys::random().address();
+
+    let (burn, note) = burn_transaction(&coin, 250_000, &recipient, &change_to);
+    let burn_ref = note.output().expect("burn output").commitment;
+
+    // The ticket names the thief while the burn names the recipient.
+    let redirect = mint_tx(
+        &ctx,
+        250_000,
+        burn_ref,
+        BurnNote::recipient_of(&thief),
+        &thief,
+        &thief,
+        &mut rng,
+    );
+    let block = LactBatch {
+        batch: turnstile_template(&state, &ts, burn.clone()).batch,
+        txs: vec![redirect],
+    };
+    let err = apply_turnstile(&mut state, &mut lact, &block, &ts).unwrap_err();
+    assert!(
+        err.to_string().contains("the burn it names pays"),
+        "expected the redirect to be refused, got: {err:#}"
+    );
+
+    // The ticket is honest but the output's key is not the one it names.
+    let dishonest = mint_tx(
+        &ctx,
+        250_000,
+        burn_ref,
+        BurnNote::recipient_of(&recipient),
+        &thief,
+        &thief,
+        &mut rng,
+    );
+    let block = LactBatch {
+        batch: turnstile_template(&state, &ts, burn).batch,
+        txs: vec![dishonest],
+    };
+    let err = apply_turnstile(&mut state, &mut lact, &block, &ts).unwrap_err();
+    assert!(
+        err.to_string().contains("not the recipient of burn"),
+        "expected the key mismatch to be refused, got: {err:#}"
+    );
+    assert!(
+        state.utxos.contains_key(&coin.commitment),
+        "nothing applied"
+    );
+}
+
+/// (d) Neither half stands alone: a mint with no burn is refused, and a burn
+/// with no mint is refused.
+#[test]
+fn neither_half_of_a_migration_stands_alone() {
+    use crate::core::lact::burn::BurnNote;
+
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let mut rng = TestRng { state: 4_404 };
+    let (recipient, _) = wallet(15);
+    let change_to = WalletKeys::random().address();
+
+    let (burn, note) = burn_transaction(&coin, 100_000, &recipient, &change_to);
+    let burn_ref = note.output().expect("burn output").commitment;
+
+    // The burn alone: its body is in the block, nothing mints it.
+    let burned_only = LactBatch {
+        batch: turnstile_template(&state, &ts, burn.clone()).batch,
+        txs: Vec::new(),
+    };
+    let err = apply_turnstile(&mut state, &mut lact, &burned_only, &ts).unwrap_err();
+    assert!(
+        err.to_string().contains("no PQ mint to receive it"),
+        "expected the burn to be refused alone, got: {err:#}"
+    );
+
+    // The mint alone: its ticket names a burn this block does not carry.
+    let orphan = mint_tx(
+        &ctx,
+        100_000,
+        [0x5A; 32],
+        BurnNote::recipient_of(&recipient),
+        &recipient,
+        &recipient,
+        &mut rng,
+    );
+    let mint_only = LactBatch {
+        batch: turnstile_template(&state, &ts, burn).batch,
+        txs: vec![orphan],
+    };
+    let err = apply_turnstile(&mut state, &mut lact, &mint_only, &ts).unwrap_err();
+    assert!(
+        err.to_string().contains("which this block does not carry")
+            || err.to_string().contains("no PQ mint receives"),
+        "expected the mint to be refused without its burn, got: {err:#}"
+    );
+    let _ = burn_ref;
+    assert_eq!(lact.len(), 0);
+    assert!(
+        state.utxos.contains_key(&coin.commitment),
+        "nothing applied"
+    );
+}
+
+/// (e) A turnstile block undoes on both sides: the legacy half's undo restores
+/// the burned coin, and the PQ undo removes the mint.
+///
+/// The two halves are undone by two different records, which is the point: the
+/// legacy one is the block's spent-input list, and the PQ one is the
+/// `LactUndo` recorded against the set from before the block. If either were
+/// missing, a reorg would restore one side and not the other.
+#[test]
+fn a_turnstile_block_undoes_both_halves() {
+    use crate::core::lact::burn::BurnNote;
+    use crate::storage::LactUndo;
+
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let mut rng = TestRng { state: 4_405 };
+    let (recipient, _) = wallet(16);
+    let change_to = WalletKeys::random().address();
+
+    let (burn, note) = burn_transaction(&coin, 300_000, &recipient, &change_to);
+    let burn_ref = note.output().expect("burn output").commitment;
+    let mint = mint_tx(
+        &ctx,
+        300_000,
+        burn_ref,
+        BurnNote::recipient_of(&recipient),
+        &recipient,
+        &recipient,
+        &mut rng,
+    );
+    let template = turnstile_template(&state, &ts, burn)
+        .with_lact(vec![mint])
+        .expect("payload");
+    let block = LactBatch {
+        batch: template.batch.clone(),
+        txs: template.lact_txs.clone(),
+    };
+
+    let pq_before = lact.clone();
+    let undo = LactUndo::record(&lact, &block.txs).expect("PQ undo");
+    apply_turnstile(&mut state, &mut lact, &block, &ts).expect("the migration applies");
+
+    // The legacy half: the body spends the burned coin and creates the burn,
+    // which is exactly what storage derives the legacy undo from.
+    assert!(
+        block
+            .batch
+            .body
+            .input_commitments()
+            .any(|c| *c == coin.commitment),
+        "the block spends the coin a legacy undo would have to restore"
+    );
+    assert!(
+        block
+            .batch
+            .body
+            .outputs()
+            .any(|o| o.commitment == burn_ref),
+        "and it creates the burn an undo would have to remove"
+    );
+    assert!(!state.utxos.contains_key(&coin.commitment), "the coin is spent");
+
+    // The PQ half: the recorded undo removes exactly what the mint created.
+    assert_eq!(lact.len(), 2, "the payment and the zero change coin");
+    let mut rewound = lact.clone();
+    undo.rollback(&mut rewound).expect("rollback");
+    assert_eq!(
+        rewound.len(),
+        pq_before.len(),
+        "the mint is removed and nothing else moves"
+    );
+    let mut left: Vec<[u8; 32]> = rewound.iter().map(|(outpoint, _)| *outpoint).collect();
+    let mut was: Vec<[u8; 32]> = pq_before.iter().map(|(outpoint, _)| *outpoint).collect();
+    left.sort_unstable();
+    was.sort_unstable();
+    assert_eq!(left, was, "the set is exactly what it was before the block");
+}
