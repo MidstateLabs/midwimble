@@ -30,11 +30,13 @@
 pub mod addrbook;
 pub mod amino;
 pub mod bans;
+pub mod lact;
 pub mod light_protocol;
 pub mod protocol;
 
 pub use bans::BannedPeer;
 
+pub use lact::{LactCodec, LactMessage, LACT_PROTOCOL};
 pub use protocol::{
     Message, MidwimbleCodec, MAX_GETBATCHES_COUNT, MAX_GETHEADERS_COUNT, MIDWIMBLE_PROTOCOL,
 };
@@ -266,6 +268,9 @@ impl LightGuard {
 #[derive(NetworkBehaviour)]
 pub struct MidwimbleBehaviour {
     pub rr: request_response::Behaviour<MidwimbleCodec>,
+    /// The PQ lane: a second request-response protocol, so a peer that does
+    /// not speak it is never sent a message it cannot decode.
+    pub rr_lact: request_response::Behaviour<LactCodec>,
     pub light: libp2p_stream::Behaviour,
     pub kademlia: kad::Behaviour<kad::store::MemoryStore>,
     pub identify: identify::Behaviour,
@@ -282,6 +287,13 @@ fn make_behaviour(key: &Keypair, relay_client: relay::client::Behaviour) -> Midw
     let rr = request_response::Behaviour::new(
         [(MIDWIMBLE_PROTOCOL, ProtocolSupport::Full)],
         RequestResponseConfig::default().with_request_timeout(Duration::from_secs(60)),
+    );
+
+    // A PQ block is up to 400 KB of payload, so the PQ lane gets its own,
+    // shorter timeout: a bulk transfer that stalls is retried, not held.
+    let rr_lact = request_response::Behaviour::new(
+        [(LACT_PROTOCOL, ProtocolSupport::Full)],
+        RequestResponseConfig::default().with_request_timeout(Duration::from_secs(30)),
     );
 
     let store = kad::store::MemoryStore::new(local_peer);
@@ -323,6 +335,7 @@ fn make_behaviour(key: &Keypair, relay_client: relay::client::Behaviour) -> Midw
 
     MidwimbleBehaviour {
         rr,
+        rr_lact,
         light: libp2p_stream::Behaviour::new(),
         kademlia,
         identify,
@@ -471,6 +484,19 @@ pub enum NetworkEvent {
     RequestFailed(PeerId),
     /// Handshake completed but the peer speaks none of our protocols.
     ProtocolMismatch(PeerId),
+    /// A message on the PQ lane: a request from the peer (with a `channel` to
+    /// answer on) or the response to one of ours.
+    ///
+    /// Exists apart from [`NetworkEvent::MessageReceived`] because it is a
+    /// different protocol with a different message type: a peer that speaks
+    /// only the legacy protocol never produces one, and this node never sends
+    /// it one.
+    LactMessage {
+        peer: PeerId,
+        message: LactMessage,
+        channel: Option<ResponseChannel<LactMessage>>,
+        request: Option<OutboundRequestId>,
+    },
     /// A peer identified itself as a midwimble node. `dialled` is the
     /// address this node reached it at, if this node dialled it; `listening`
     /// are the routable addresses the peer says it listens on, unchecked.
@@ -499,6 +525,12 @@ pub struct Network {
     light_peers: HashSet<PeerId>,
     connected: HashMap<PeerId, ConnectedPoint>,
     pending_requests: HashMap<OutboundRequestId, PeerId>,
+    /// PQ requests in flight (a separate id space from the legacy lane).
+    pending_lact: HashMap<OutboundRequestId, PeerId>,
+    /// Peers whose identify lists the PQ protocol: the only ones this node
+    /// gossips PQ messages to. A legacy peer is never sent one, so it never
+    /// has to decode something it does not know.
+    lact_peers: HashSet<PeerId>,
     nat_status: NatStatus,
     declared_public: bool,
     relay_reservations: HashSet<PeerId>,
@@ -561,6 +593,8 @@ impl Network {
             light_peers: HashSet::new(),
             connected: HashMap::new(),
             pending_requests: HashMap::new(),
+            pending_lact: HashMap::new(),
+            lact_peers: HashSet::new(),
             nat_status: NatStatus::Unknown,
             declared_public: false,
             relay_reservations: HashSet::new(),
@@ -784,6 +818,50 @@ impl Network {
             .is_err()
         {
             tracing::debug!("Failed to send response (channel closed)");
+        }
+    }
+
+    /// Sends a message on the PQ lane, returning the request's id, which its
+    /// response will carry ([`NetworkEvent::LactMessage`]).
+    pub fn lact_request(&mut self, peer: PeerId, msg: LactMessage) -> OutboundRequestId {
+        let id = self.swarm.behaviour_mut().rr_lact.send_request(&peer, msg);
+        self.pending_lact.insert(id, peer);
+        id
+    }
+
+    /// Sends a PQ message to every connected peer that advertised the PQ
+    /// protocol. A peer that speaks only the legacy protocol is never sent one
+    /// — it would have to decode a message it has no variant for.
+    pub fn lact_broadcast_except(&mut self, exclude: Option<PeerId>, msg: LactMessage) {
+        let peers: Vec<PeerId> = self
+            .lact_peers
+            .iter()
+            .filter(|&&p| Some(p) != exclude && self.connected.contains_key(&p))
+            .copied()
+            .collect();
+        for peer in peers {
+            self.lact_request(peer, msg.clone());
+        }
+    }
+
+    /// How many connected peers speak the PQ protocol.
+    pub fn lact_peer_count(&self) -> usize {
+        self.lact_peers
+            .iter()
+            .filter(|p| self.connected.contains_key(p))
+            .count()
+    }
+
+    /// Answers a PQ request.
+    pub fn lact_respond(&mut self, channel: ResponseChannel<LactMessage>, msg: LactMessage) {
+        if self
+            .swarm
+            .behaviour_mut()
+            .rr_lact
+            .send_response(channel, msg)
+            .is_err()
+        {
+            tracing::debug!("Failed to send PQ response (channel closed)");
         }
     }
 
@@ -1294,6 +1372,60 @@ impl Network {
             )) => {
                 tracing::debug!("Inbound request from {} failed: {}", peer, error);
             }
+            SwarmEvent::Behaviour(MidwimbleBehaviourEvent::RrLact(
+                request_response::Event::Message { peer, message, .. },
+            )) => {
+                match message {
+                    request_response::Message::Request {
+                        request, channel, ..
+                    } => {
+                        return Some(NetworkEvent::LactMessage {
+                            peer,
+                            message: request,
+                            channel: Some(channel),
+                            request: None,
+                        })
+                    }
+                    request_response::Message::Response {
+                        request_id,
+                        response,
+                    } => {
+                        self.pending_lact.remove(&request_id);
+                        return Some(NetworkEvent::LactMessage {
+                            peer,
+                            message: response,
+                            channel: None,
+                            request: Some(request_id),
+                        });
+                    }
+                }
+            }
+            SwarmEvent::Behaviour(MidwimbleBehaviourEvent::RrLact(
+                request_response::Event::OutboundFailure {
+                    peer,
+                    request_id,
+                    error,
+                    ..
+                },
+            )) => {
+                self.pending_lact.remove(&request_id);
+                if matches!(
+                    error,
+                    request_response::OutboundFailure::UnsupportedProtocols
+                ) {
+                    // A legacy peer: forget it speaks PQ and say nothing. This
+                    // is not a fault on either side.
+                    self.lact_peers.remove(&peer);
+                    return None;
+                }
+                tracing::debug!("Outbound PQ request to {} failed: {}", peer, error);
+                return None;
+            }
+            SwarmEvent::Behaviour(MidwimbleBehaviourEvent::RrLact(
+                request_response::Event::InboundFailure { peer, error, .. },
+            )) => {
+                tracing::debug!("Inbound PQ request from {} failed: {}", peer, error);
+            }
             SwarmEvent::Behaviour(MidwimbleBehaviourEvent::Identify(
                 identify::Event::Received { peer_id, info, .. },
             )) => {
@@ -1307,6 +1439,13 @@ impl Network {
                 // none of it is a node of another network.
                 if !info.protocols.iter().any(|p| *p == MIDWIMBLE_PROTOCOL) {
                     return Some(NetworkEvent::ForeignPeer(peer_id));
+                }
+                // Whether it also speaks PQ decides what this node may gossip
+                // to it; a legacy peer simply is not in the set.
+                if info.protocols.iter().any(|p| *p == LACT_PROTOCOL) {
+                    self.lact_peers.insert(peer_id);
+                } else {
+                    self.lact_peers.remove(&peer_id);
                 }
                 let with_id = |a: &Multiaddr| {
                     if extract_peer_id(a).is_some() {
@@ -1573,6 +1712,9 @@ impl Network {
                             how
                         );
                     }
+                    // The peer is gone: it must identify again before it is
+                    // gossiped PQ messages.
+                    self.lact_peers.remove(&peer_id);
                     if endpoint.is_dialer() && cause.is_some() && !identified {
                         // It hung up before saying what it is: a midstate node
                         // that has banned this node, a peer that is full. Not a

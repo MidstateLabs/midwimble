@@ -40,17 +40,20 @@
 use crate::anchor::{load_records, load_records_from, AnchorRecord};
 use crate::core::auxpow::verify_pow_near;
 use crate::core::filter::CompactFilter;
+use crate::core::lact::ledger::LactUtxoSet;
+use crate::core::lact::mempool::LactMempool;
+use crate::core::lact::tx::LactTx;
 use crate::core::mw::{Context, StealthAddress, Transaction};
 use crate::core::orphan::{
     orphan_template, orphanable_run, OrphanBase, MAX_ORPHAN_DEPTH,
 };
 use crate::core::relay::{MidstateHeaders, RelayFeed};
 use crate::core::snapshot::Snapshot;
-use crate::core::state::{apply_batch, apply_batch_skip_pow, choose_best_state};
+use crate::core::state::{apply_batch, apply_batch_skip_pow, apply_lact_batch, choose_best_state};
 use crate::core::template::{select_transactions, transaction_budget};
 use crate::core::types::{
-    compute_header_hash, utxo_leaf, Batch, BatchHeader, State, DIFFICULTY_LOOKBACK,
-    MEDIAN_TIME_PAST_WINDOW,
+    compute_header_hash, utxo_leaf, Batch, BatchHeader, LactBatch, State, DIFFICULTY_LOOKBACK,
+    MAX_LACT_BLOCK_BYTES, MAX_LACT_TXS_PER_BLOCK, MEDIAN_TIME_PAST_WINDOW,
 };
 use crate::finality::{
     precheck, verify_evidence, CheckedLinks, FinalityConfig, FinalityTracker, RecordFault,
@@ -59,6 +62,7 @@ use crate::mempool::{Mempool, ReorgCache};
 use crate::miner::{MinedBlock, Miner};
 use crate::network::addrbook::AddressBook;
 use crate::network::amino::{self, AminoHandle};
+use crate::network::lact::LactMessage;
 use crate::network::light_protocol::{
     LightNotification, LightRequest, LightResponse, LIGHT_BLOCKS_BYTE_LIMIT, MAX_LIGHT_BLOCKS,
     MAX_LIGHT_MEMPOOL_HASHES, MAX_LIGHT_MEMPOOL_TXS, MAX_LIGHT_SCAN_BLOCKS,
@@ -289,6 +293,91 @@ pub enum Command {
     SubmitAnchor(AnchorRecord, oneshot::Sender<Result<()>>),
     Anchors(oneshot::Sender<Vec<AnchorRecord>>),
     Shutdown,
+    /// A PQ transaction from a wallet (or a peer that asked over RPC).
+    SubmitLactTx(LactTx, oneshot::Sender<Result<[u8; 32]>>),
+    /// A solved block carrying PQ transactions.
+    SubmitLactBlock(LactBatch, oneshot::Sender<Result<()>>),
+    /// The pool's PQ transactions with these ids (any that left it are left
+    /// out), for a wallet scanning before a block confirms them.
+    LactTxs(Vec<[u8; 32]>, oneshot::Sender<Vec<LactTx>>),
+    /// What a PQ template should carry right now: at most this many
+    /// transactions within this many bytes.
+    LactSelect(usize, u64, oneshot::Sender<Vec<LactTx>>),
+}
+
+/// One PQ transaction a pool holds, as the RPC lists it.
+///
+/// Exists because a [`LactTx`] is 58-150 KB of polynomials: a listing gives the
+/// id, the fee and the size, and the caller fetches the ones it wants by id.
+#[derive(Clone, Copy, Debug)]
+pub struct LactTxSummary {
+    pub id: [u8; 32],
+    pub fee: u64,
+    pub bytes: u64,
+    pub inputs: usize,
+    pub outputs: usize,
+}
+
+/// One unspent PQ output, as the RPC gives it: the record without its
+/// commitment rows, which are megabytes and prove nothing to a reader.
+#[derive(Clone, Debug)]
+pub struct LactUtxoView {
+    pub outpoint: [u8; 32],
+    pub spend_pk: Vec<u8>,
+    pub value: Option<u64>,
+    pub height: Option<u32>,
+    /// Rows in the stored commitment, so a client can tell a record apart from
+    /// an absence without downloading it.
+    pub commitment_rows: usize,
+}
+
+/// What the handle answers PQ questions from.
+///
+/// Republished by the node whenever the set or the pool changes, so a reader
+/// never holds a lock the event loop needs: the set is behind an `Arc` (cheap
+/// to clone here, replaced rather than mutated there) and the pool is a
+/// summary.
+#[derive(Clone)]
+pub struct LactView {
+    /// The chain height the set describes.
+    pub tip: u64,
+    pub utxos: Arc<LactUtxoSet>,
+    pub mempool: Vec<LactTxSummary>,
+    pub mempool_bytes: u64,
+    /// Connected peers that speak the PQ protocol.
+    pub peers: usize,
+    /// Set when the PQ set could not be kept in step with the chain (a reorg
+    /// whose undo would not apply). PQ work is refused while it is set, rather
+    /// than validated against a set that disagrees with the chain.
+    pub error: Option<String>,
+}
+
+impl core::fmt::Debug for LactView {
+    /// Summary form: the set is megabytes of rows, and the pool's entries
+    /// already carry their ids and sizes.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LactView")
+            .field("tip", &self.tip)
+            .field("utxos", &self.utxos.len())
+            .field("mempool", &self.mempool.len())
+            .field("mempool_bytes", &self.mempool_bytes)
+            .field("peers", &self.peers)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl Default for LactView {
+    fn default() -> Self {
+        LactView {
+            tip: 0,
+            utxos: Arc::new(LactUtxoSet::lab()),
+            mempool: Vec::new(),
+            mempool_bytes: 0,
+            peers: 0,
+            error: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -305,6 +394,8 @@ pub struct NodeHandle {
     /// The Midstate node this one was given (`--midstate-rpc`), for `.mds`
     /// names in the explorer.
     midstate_rpc: Option<String>,
+    /// The PQ set and pool, as of the last change.
+    lact: Arc<RwLock<LactView>>,
 }
 
 impl NodeHandle {
@@ -334,6 +425,72 @@ impl NodeHandle {
 
     pub fn state(&self) -> State {
         self.info().state
+    }
+
+    // ── PQ (additive) ───────────────────────────────────────────────────
+
+    /// The PQ set and pool as of the last change, for RPC and wallets.
+    pub fn lact_view(&self) -> LactView {
+        self.lact.read().expect("PQ view lock poisoned").clone()
+    }
+
+    /// The PQ state as one record: what a status endpoint reports.
+    pub fn lact_status(&self) -> serde_json::Value {
+        let view = self.lact_view();
+        serde_json::json!({
+            "height": view.tip,
+            "utxos": view.utxos.len(),
+            "mempool_count": view.mempool.len(),
+            "mempool_bytes": view.mempool_bytes,
+            "peers": view.peers,
+            "error": view.error,
+        })
+    }
+
+    /// Hands a PQ transaction to the node, resolving once it is queued or
+    /// refused (a refusal carries the reason, so a wallet can say why).
+    pub async fn submit_lact_tx(&self, tx: LactTx) -> Result<[u8; 32]> {
+        let (back, rx) = oneshot::channel();
+        self.commands
+            .send(Command::SubmitLactTx(tx, back))
+            .map_err(|_| anyhow!("node stopped"))?;
+        rx.await.map_err(|_| anyhow!("node stopped"))?
+    }
+
+    /// Hands a solved PQ block to the node.
+    ///
+    /// # Postconditions
+    /// - Resolves `Ok` once the block is validated and committed — both the
+    ///   legacy half and the PQ payload — or `Err` with why it was refused.
+    pub async fn submit_lact_block(&self, block: LactBatch) -> Result<()> {
+        let (back, rx) = oneshot::channel();
+        self.commands
+            .send(Command::SubmitLactBlock(block, back))
+            .map_err(|_| anyhow!("node stopped"))?;
+        tokio::time::timeout(Duration::from_secs(120), rx)
+            .await
+            .map_err(|_| anyhow!("PQ block validation timed out"))?
+            .map_err(|_| anyhow!("node stopped"))?
+    }
+
+    /// The pool's PQ transactions with these ids, for a wallet scanning before
+    /// a block confirms them. Any that left the pool are left out.
+    pub async fn lact_txs(&self, ids: Vec<[u8; 32]>) -> Result<Vec<LactTx>> {
+        let (back, rx) = oneshot::channel();
+        self.commands
+            .send(Command::LactTxs(ids, back))
+            .map_err(|_| anyhow!("node stopped"))?;
+        rx.await.map_err(|_| anyhow!("node stopped"))
+    }
+
+    /// What a PQ template should carry now: at most `max_txs` transactions
+    /// within `max_bytes`, highest fee first and deterministic.
+    pub async fn lact_select(&self, max_txs: usize, max_bytes: u64) -> Result<Vec<LactTx>> {
+        let (back, rx) = oneshot::channel();
+        self.commands
+            .send(Command::LactSelect(max_txs, max_bytes, back))
+            .map_err(|_| anyhow!("node stopped"))?;
+        rx.await.map_err(|_| anyhow!("node stopped"))
     }
 
     pub fn storage(&self) -> &Storage {
@@ -540,6 +697,21 @@ enum Internal {
         peer: PeerId,
         reply: Option<(ResponseChannel<Message>, Message)>,
     },
+    /// A PQ block validated against the tip it was started on.
+    LactBlockValidated {
+        parent: [u8; 32],
+        block: Box<LactBatch>,
+        from: Option<PeerId>,
+        result: std::result::Result<(State, LactUtxoSet), String>,
+    },
+    /// A PQ transaction checked against the confirmed set off the event loop.
+    /// `pool` is the pool *after* the insertion when it was admitted.
+    LactTxChecked {
+        tx: Box<LactTx>,
+        from: Option<PeerId>,
+        pool: Option<Box<LactMempool>>,
+        result: std::result::Result<[u8; 32], String>,
+    },
 }
 
 struct OrphanPool {
@@ -646,6 +818,17 @@ pub struct Node {
     storage: Storage,
     network: Network,
     mempool: Mempool,
+    /// The PQ UTXO set as of the tip.
+    lact: Arc<LactUtxoSet>,
+    /// PQ transactions waiting for a block.
+    lact_pool: LactMempool,
+    /// What the handle answers PQ questions from.
+    lact_view: Arc<RwLock<LactView>>,
+    /// Set when the PQ set could not be kept in step with the chain: PQ work
+    /// is then refused rather than validated against a set that disagrees.
+    lact_error: Option<String>,
+    /// Wallets waiting to hear whether their PQ transaction was queued.
+    lact_tx_replies: HashMap<[u8; 32], oneshot::Sender<Result<[u8; 32]>>>,
     reorg_cache: ReorgCache,
     stem_pool: HashMap<[u8; 32], (Transaction, Instant)>,
     seen_txs: HashSet<[u8; 32]>,
@@ -802,6 +985,18 @@ impl Node {
         let (cmd_tx, commands) = mpsc::unbounded_channel();
         let addr_book = AddressBook::new(storage.load_peers()?, &config.bootstrap);
 
+        // The PQ set as stored, or an empty one on a chain that has carried no
+        // PQ block yet. Its pool verifies against the same context, so a
+        // snapshot from another network is refused at load rather than
+        // producing commitments that never match.
+        let lact = Arc::new(storage.load_lact_utxos()?.unwrap_or_else(LactUtxoSet::lab));
+        let lact_pool = LactMempool::new(lact.context().clone());
+        let lact_view = Arc::new(RwLock::new(LactView {
+            tip: state.height,
+            utxos: lact.clone(),
+            ..Default::default()
+        }));
+
         let info = Arc::new(RwLock::new(NodeInfo {
             peer_details: Vec::new(),
             dandelion: DandelionInfo::default(),
@@ -853,6 +1048,7 @@ impl Node {
             commands: cmd_tx,
             relay_feed: relay_feed.clone(),
             midstate_rpc: config.midstate_rpc.clone(),
+            lact: lact_view.clone(),
         };
 
         let mut node = Node {
@@ -863,6 +1059,11 @@ impl Node {
             storage,
             network,
             mempool: Mempool::new(),
+            lact,
+            lact_pool,
+            lact_view,
+            lact_error: None,
+            lact_tx_replies: HashMap::new(),
             reorg_cache: ReorgCache::default(),
             stem_pool: HashMap::new(),
             seen_txs: HashSet::new(),
@@ -1264,6 +1465,39 @@ impl Node {
             Command::Anchors(reply) => {
                 let _ = reply.send(self.finality.records(usize::MAX));
             }
+            Command::SubmitLactTx(tx, reply) => {
+                let id = match tx.id() {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = reply.send(Err(anyhow!("transaction does not encode: {e}")));
+                        return;
+                    }
+                };
+                // The reply resolves when the pool decides, so a wallet hears
+                // a refusal rather than a timeout.
+                self.lact_tx_replies.insert(id, reply);
+                self.on_lact_tx(tx, None);
+            }
+            Command::SubmitLactBlock(block, reply) => {
+                let hash = block.batch.extension.final_hash;
+                self.block_replies.entry(hash).or_default().push(reply);
+                self.on_lact_block(block, None);
+            }
+            Command::LactTxs(ids, reply) => {
+                let txs = ids
+                    .iter()
+                    .filter_map(|id| self.lact_pool.get(id).cloned())
+                    .collect();
+                let _ = reply.send(txs);
+            }
+            Command::LactSelect(max_txs, max_bytes, reply) => {
+                let txs = if self.lact_ready().is_some() {
+                    Vec::new()
+                } else {
+                    self.lact_pool.select_for_block(max_txs, max_bytes)
+                };
+                let _ = reply.send(txs);
+            }
             Command::Shutdown => {}
         }
     }
@@ -1285,6 +1519,15 @@ impl Node {
                     }
                 }
                 self.handle_message(peer, message, channel)
+            }
+            NetworkEvent::LactMessage {
+                peer,
+                message,
+                channel,
+                request,
+            } => {
+                let _ = request;
+                self.handle_lact_message(peer, message, channel)
             }
             NetworkEvent::LightRequest {
                 peer,
@@ -1511,6 +1754,18 @@ impl Node {
             Internal::TxValidated { tx, origin, result } => {
                 self.on_tx_validated(tx, origin, result)
             }
+            Internal::LactBlockValidated {
+                parent,
+                block,
+                from,
+                result,
+            } => self.on_lact_block_validated(parent, block, from, result),
+            Internal::LactTxChecked {
+                tx,
+                from,
+                pool,
+                result,
+            } => self.on_lact_tx_checked(tx, from, pool, result),
             Internal::AnchorsChecked {
                 source,
                 digests,
@@ -2010,6 +2265,7 @@ impl Node {
         blocks: &[Batch],
         reorg: bool,
     ) {
+        let old_height = self.state.height;
         let restored = if reorg {
             self.state_cache.retain(|h, _| *h <= first);
             self.reorg_cache.take_from(first)
@@ -2025,6 +2281,25 @@ impl Node {
             self.reorg_cache.record(first + i as u64, mined);
         }
         self.mempool.revalidate(&self.state);
+        // The PQ set follows the same fork: rewound when blocks were replaced,
+        // and every payload these blocks carried leaves the pool.
+        if reorg {
+            if let Err(e) = self.rewind_lact(first, old_height, self.state.height) {
+                tracing::error!("PQ set failed to rewind after a reorg: {e:#}");
+                self.lact_error = Some(format!("PQ set did not rewind after a reorg: {e:#}"));
+            }
+        }
+        let mut confirmed = 0;
+        for (i, _) in blocks.iter().enumerate() {
+            if let Ok(Some(pq)) = self.storage.load_lact_batch(first + i as u64) {
+                confirmed += pq.txs.len();
+                self.lact_pool.remove_confirmed(&pq.txs);
+            }
+        }
+        self.lact_pool.retain_valid(&self.lact);
+        if confirmed > 0 || reorg {
+            self.publish_lact();
+        }
         for tx in restored {
             if self.mempool.add(tx.clone(), &self.state, true).is_ok() {
                 // Miners of the winning branch may never have seen it: it
@@ -2036,6 +2311,369 @@ impl Node {
         if let Some(last) = blocks.last() {
             self.push_light_tip(last);
         }
+    }
+
+    // ── PQ blocks and transactions ──────────────────────────────────────
+
+    /// Why PQ work is refused, if the set is no longer in step with the chain.
+    fn lact_ready(&self) -> Option<String> {
+        self.lact_error.clone()
+    }
+
+    /// Republishes what the handle and the RPC answer PQ questions from.
+    fn publish_lact(&mut self) {
+        let view = LactView {
+            tip: self.state.height,
+            utxos: self.lact.clone(),
+            mempool: self
+                .lact_pool
+                .entries()
+                .map(|(id, tx)| LactTxSummary {
+                    id: *id,
+                    fee: tx.fee,
+                    bytes: tx.wire_len() as u64,
+                    inputs: tx.inputs.len(),
+                    outputs: tx.outputs.len(),
+                })
+                .collect(),
+            mempool_bytes: self.lact_pool.bytes(),
+            peers: self.network.lact_peer_count(),
+            error: self.lact_error.clone(),
+        };
+        *self.lact_view.write().expect("PQ view lock poisoned") = view;
+    }
+
+    /// Takes a PQ block: validates it, both halves, against the tip.
+    ///
+    /// A block with no payload is handed to the legacy path unchanged, which
+    /// is what keeps a node that never sees a PQ transaction doing exactly
+    /// what it did before this pass.
+    fn on_lact_block(&mut self, block: LactBatch, from: Option<PeerId>) {
+        let hash = block.batch.extension.final_hash;
+        if block.is_legacy() {
+            self.handle_new_batch(block.batch, from);
+            return;
+        }
+        if let Some(why) = self.lact_ready() {
+            self.resolve_block(&hash, Err(why));
+            return;
+        }
+        if self.chain_syncing() {
+            self.resolve_block(&hash, Err("node is syncing".into()));
+            return;
+        }
+        if block.batch.prev_header_hash != self.state.header_hash
+            || block.batch.prev_midstate != self.state.mw_midstate
+        {
+            // A PQ block on an earlier parent needs the same fork machinery a
+            // legacy block gets; until that pass, say so rather than guess.
+            self.resolve_block(&hash, Err("PQ block does not extend the tip".into()));
+            return;
+        }
+        if block.batch.target != self.state.target {
+            self.resolve_block(&hash, Err("block does not use the current target".into()));
+            return;
+        }
+        if self.block_validation.is_some() {
+            self.resolve_block(&hash, Err("node busy".into()));
+            return;
+        }
+
+        self.block_validation = Some(hash);
+        let parent = self.state.header_hash;
+        let mut candidate = self.state.clone();
+        let mut lact = (*self.lact).clone();
+        let mut timestamps = self.timestamps.clone();
+        let tx = self.internal_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = apply_lact_batch(
+                &mut candidate,
+                &mut lact,
+                &block,
+                timestamps.make_contiguous(),
+            )
+            .map(|()| (candidate, lact))
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Internal::LactBlockValidated {
+                parent,
+                block: Box::new(block),
+                from,
+                result,
+            });
+        });
+    }
+
+    fn on_lact_block_validated(
+        &mut self,
+        parent: [u8; 32],
+        block: Box<LactBatch>,
+        from: Option<PeerId>,
+        result: std::result::Result<(State, LactUtxoSet), String>,
+    ) {
+        self.block_validation = None;
+        let block = *block;
+        let hash = block.batch.extension.final_hash;
+        let (state, lact) = match result {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.resolve_block(&hash, Err(e.clone()));
+                if let Some(peer) = from {
+                    self.ban_peer(peer, "invalid PQ block");
+                }
+                return;
+            }
+        };
+        if parent != self.state.header_hash {
+            self.resolve_block(&hash, Err("chain tip moved during validation".into()));
+            return;
+        }
+        let height = self.state.height;
+        // The PQ undo, captured against the set the block spends *from*.
+        let undo = match crate::storage::LactUndo::record(&self.lact, &block.txs) {
+            Ok(u) => u,
+            Err(e) => {
+                self.resolve_block(&hash, Err(format!("PQ undo could not be recorded: {e:#}")));
+                return;
+            }
+        };
+        // The legacy half first: it is the commit every other node agrees on.
+        // The PQ payload's commitment rides in the stored midstate chain too,
+        // so the replay after a restart lands on the state validated here.
+        if let Err(e) = self.storage.commit_chain_lact(
+            height,
+            std::slice::from_ref(&block),
+            std::slice::from_ref(&state.effects),
+            &state,
+        ) {
+            tracing::error!("Failed to persist PQ block {}: {:#}", height, e);
+            self.resolve_block(&hash, Err(format!("storage error: {e:#}")));
+            return;
+        }
+        // Then the PQ half: payload, set and undo. If any of it fails the
+        // legacy chain has moved and the PQ set has not, so this node refuses
+        // PQ work until that is repaired rather than answering from a set that
+        // disagrees with the chain.
+        let persisted = self
+            .storage
+            .save_lact_batch(height, &block)
+            .and_then(|()| self.storage.save_lact_utxos(&lact))
+            .and_then(|()| self.storage.attach_lact_undo(height, undo));
+        if let Err(e) = persisted {
+            tracing::error!("Failed to persist PQ state for block {}: {:#}", height, e);
+            self.lact_error = Some(format!(
+                "PQ state for block {height} did not persist: {e:#}"
+            ));
+            self.publish_lact();
+            self.resolve_block(&hash, Err(format!("storage error: {e:#}")));
+            return;
+        }
+        self.lact = Arc::new(lact);
+        self.lact_pool.remove_confirmed(&block.txs);
+        self.lact_pool.retain_valid(&self.lact);
+        self.resolve_block(&hash, Ok(()));
+        self.adopt_block(state, &block.batch, height);
+        self.network
+            .broadcast_except(from, Message::Batch(block.batch.clone()));
+        if let Some(msg) = LactMessage::block(&block) {
+            self.network.lact_broadcast_except(from, msg);
+        }
+        self.publish_lact();
+        tracing::info!(
+            "PQ block at height {} carrying {} transaction(s)",
+            height,
+            block.txs.len()
+        );
+        for child in self.orphans.take_children(&hash) {
+            self.handle_new_batch(child, None);
+        }
+        self.refresh_mining();
+    }
+
+    /// Takes a PQ transaction: validates it against the confirmed set off the
+    /// event loop, then queues it and gossips it to peers that speak PQ.
+    fn on_lact_tx(&mut self, tx: LactTx, from: Option<PeerId>) {
+        let id = match tx.id() {
+            Ok(id) => id,
+            Err(e) => {
+                if let Some(reply) = self.take_lact_reply(&[0u8; 32]) {
+                    let _ = reply.send(Err(anyhow!("transaction does not encode: {e}")));
+                }
+                return;
+            }
+        };
+        if let Some(why) = self.lact_ready() {
+            if let Some(reply) = self.take_lact_reply(&id) {
+                let _ = reply.send(Err(anyhow!(why)));
+            }
+            return;
+        }
+        if self.lact_pool.contains(&id) {
+            if let Some(reply) = self.take_lact_reply(&id) {
+                let _ = reply.send(Ok(id));
+            }
+            return;
+        }
+        let mut pool = self.lact_pool.clone();
+        let set = self.lact.clone();
+        let internal = self.internal_tx.clone();
+        let checked = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = pool
+                .insert(&checked, &set)
+                .map_err(|e| e.to_string());
+            let admitted = result.as_ref().ok().map(|_| Box::new(pool));
+            let _ = internal.send(Internal::LactTxChecked {
+                tx: Box::new(checked),
+                from,
+                pool: admitted,
+                result,
+            });
+        });
+    }
+
+    fn on_lact_tx_checked(
+        &mut self,
+        tx: Box<LactTx>,
+        from: Option<PeerId>,
+        pool: Option<Box<LactMempool>>,
+        result: std::result::Result<[u8; 32], String>,
+    ) {
+        let tx = *tx;
+        match (result, pool) {
+            (Ok(id), Some(pool)) => {
+                self.lact_pool = *pool;
+                if let Some(msg) = LactMessage::tx(&tx) {
+                    self.network.lact_broadcast_except(from, msg);
+                }
+                self.publish_lact();
+                if let Some(reply) = self.take_lact_reply(&id) {
+                    let _ = reply.send(Ok(id));
+                }
+            }
+            (Err(e), _) => {
+                if let Ok(id) = tx.id() {
+                    if let Some(reply) = self.take_lact_reply(&id) {
+                        let _ = reply.send(Err(anyhow!(e.clone())));
+                    }
+                }
+                if let Some(peer) = from {
+                    tracing::debug!("refused a PQ transaction from {}: {}", peer, e);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Answers one message on the PQ lane.
+    ///
+    /// Requests are served from this node's own state and storage; a block or
+    /// a transaction is handed to the same lanes a local one takes. Serving is
+    /// bounded by what a PQ block may carry ([`MAX_LACT_TXS_PER_BLOCK`] and
+    /// [`MAX_LACT_BLOCK_BYTES`]), which the codec already enforced.
+    fn handle_lact_message(
+        &mut self,
+        peer: PeerId,
+        message: LactMessage,
+        channel: Option<ResponseChannel<LactMessage>>,
+    ) {
+        match message {
+            LactMessage::Tx(bytes) => match LactTx::from_bytes(&bytes) {
+                Ok(tx) => self.on_lact_tx(tx, Some(peer)),
+                Err(e) => tracing::debug!("PQ transaction from {} does not decode: {e}", peer),
+            },
+            LactMessage::Block(bytes) => match LactBatch::from_bytes(&bytes) {
+                Ok(block) => self.on_lact_block(block, Some(peer)),
+                Err(e) => tracing::debug!("PQ block from {} does not decode: {e}", peer),
+            },
+            LactMessage::GetState => {
+                let reply = LactMessage::StateInfo {
+                    height: self.state.height,
+                    lact_utxos: self.lact.len() as u64,
+                    mempool: self.lact_pool.len() as u64,
+                };
+                if let Some(channel) = channel {
+                    self.network.lact_respond(channel, reply);
+                }
+            }
+            LactMessage::GetBlock { height } => {
+                let reply = match self.storage.load_lact_batch(height) {
+                    Ok(Some(block)) => LactMessage::block(&block).unwrap_or(LactMessage::Pong),
+                    Ok(None) => LactMessage::Pong,
+                    Err(e) => {
+                        tracing::debug!("PQ block {} unreadable: {:#}", height, e);
+                        LactMessage::Pong
+                    }
+                };
+                if let Some(channel) = channel {
+                    self.network.lact_respond(channel, reply);
+                }
+            }
+            LactMessage::GetBlocks {
+                start_height,
+                count,
+            } => {
+                let want = count.min(crate::network::lact::MAX_LACT_BLOCKS_PER_MESSAGE);
+                let mut blocks = Vec::new();
+                for h in start_height..start_height.saturating_add(want) {
+                    match self.storage.load_lact_batch(h) {
+                        Ok(Some(block)) => match block.to_bytes() {
+                            Ok(bytes) => blocks.push(bytes),
+                            Err(e) => {
+                                tracing::debug!("PQ block {} does not encode: {}", h, e);
+                                break;
+                            }
+                        },
+                        _ => break,
+                    }
+                }
+                if let Some(channel) = channel {
+                    self.network.lact_respond(
+                        channel,
+                        LactMessage::Blocks {
+                            start_height,
+                            blocks,
+                        },
+                    );
+                }
+            }
+            LactMessage::StateInfo { .. } | LactMessage::Blocks { .. } | LactMessage::Pong => {}
+        }
+    }
+
+    /// Takes the wallet waiting on a PQ transaction's id, if any.
+    fn take_lact_reply(&mut self, id: &[u8; 32]) -> Option<oneshot::Sender<Result<[u8; 32]>>> {
+        self.lact_tx_replies.remove(id)
+    }
+
+    /// Rewinds the PQ set to `fork` and replays the surviving branch's
+    /// payloads, after a reorg.
+    ///
+    /// Undo records carry the records each block removed and the outpoints it
+    /// created, so a rewind is exact; the surviving blocks' payloads then
+    /// re-apply forward from storage.
+    fn rewind_lact(&mut self, fork: u64, old_tip: u64, new_height: u64) -> Result<()> {
+        let mut set = self.storage.lact_at(&self.lact, old_tip, fork)?;
+        for h in fork..new_height {
+            let Some(block) = self.storage.load_lact_batch(h)? else {
+                break;
+            };
+            for tx in &block.txs {
+                set.validate_and_apply(tx).map_err(|e| {
+                    anyhow!("PQ transaction at height {h} no longer applies: {e}")
+                })?;
+            }
+        }
+        self.lact = Arc::new(set);
+        Ok(())
+    }
+
+    /// The PQ transactions a template of this node's should carry.
+    fn lact_template_payload(&self) -> Vec<LactTx> {
+        if self.lact_ready().is_some() {
+            return Vec::new();
+        }
+        self.lact_pool
+            .select_for_block(MAX_LACT_TXS_PER_BLOCK, MAX_LACT_BLOCK_BYTES)
     }
 
     fn push_light_tip(&mut self, batch: &Batch) {

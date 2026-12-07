@@ -149,6 +149,17 @@ impl StateMeta {
     /// restored from this metadata carries a different supply — and supply is
     /// part of the state root.
     pub fn advance(&self, batch: &Batch, subsidy: u64) -> Result<Self> {
+        self.advance_with(batch, subsidy, None)
+    }
+
+    /// [`StateMeta::advance`] with a PQ commitment folded into the midstate.
+    ///
+    /// # Postconditions
+    /// - `mw_midstate` is [`fold_block_pq`](crate::core::types::fold_block_pq)
+    ///   of this meta's midstate and `batch` under `pq_root`: the same fold
+    ///   `apply_batch` makes, so a replayed block agrees with the state the
+    ///   node validated. `None` is the legacy fold, byte for byte.
+    pub fn advance_with(&self, batch: &Batch, subsidy: u64, pq_root: Option<[u8; 32]>) -> Result<Self> {
         let height = self.height;
         let mut excess =
             decompress(&self.kernel_excess_sum).ok_or_else(|| anyhow!("corrupt excess sum"))?;
@@ -171,7 +182,7 @@ impl StateMeta {
             0
         };
         Ok(Self {
-            mw_midstate: crate::core::types::fold_block(&self.mw_midstate, batch),
+            mw_midstate: crate::core::types::fold_block_pq(&self.mw_midstate, batch, pq_root),
             kernel_excess_sum: compress(&excess),
             total_kernel_offset: offset.to_bytes(),
             supply: self
@@ -1208,6 +1219,44 @@ impl Storage {
         effects: &[Arc<BlockEffects>],
         state: &State,
     ) -> Result<()> {
+        self.commit_chain_inner(first_height, batches, None, effects, state)
+    }
+
+    /// [`Storage::commit_chain`] for blocks that may carry PQ transactions.
+    ///
+    /// Exists because a PQ block's midstate folds `lact_root`: replaying it
+    /// through the legacy fold would disagree with the state the caller
+    /// validated, which is what `the_node_commit_sequence_persists_and_rewinds`
+    /// caught before this signature existed.
+    ///
+    /// # Postconditions
+    /// - For blocks with no payloads, identical to `commit_chain`.
+    /// - Otherwise the stored midstate chain includes each block's PQ
+    ///   commitment, so the replay agrees with `state`.
+    pub fn commit_chain_lact(
+        &self,
+        first_height: u64,
+        blocks: &[LactBatch],
+        effects: &[Arc<BlockEffects>],
+        state: &State,
+    ) -> Result<()> {
+        let mut batches = Vec::with_capacity(blocks.len());
+        let mut roots = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            batches.push(block.batch.clone());
+            roots.push(block.pq_root()?);
+        }
+        self.commit_chain_inner(first_height, &batches, Some(&roots), effects, state)
+    }
+
+    fn commit_chain_inner(
+        &self,
+        first_height: u64,
+        batches: &[Batch],
+        roots: Option<&[Option<[u8; 32]>]>,
+        effects: &[Arc<BlockEffects>],
+        state: &State,
+    ) -> Result<()> {
         if first_height + batches.len() as u64 != state.height {
             bail!(
                 "commit_chain: {} blocks from {} do not end at state height {}",
@@ -1499,7 +1548,13 @@ impl Storage {
                     height,
                     batch.timestamp,
                 );
-                let next = meta.advance(batch, subsidy)?;
+                let next = meta.advance_with(
+                    batch,
+                    subsidy,
+                    roots
+                        .and_then(|roots| roots.get(i).copied())
+                        .flatten(),
+                )?;
                 capped = capped.saturating_add(work - credited);
                 if batch.chain_weight != next.depth.saturating_sub(capped) {
                     bail!(

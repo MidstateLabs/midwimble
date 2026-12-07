@@ -431,3 +431,82 @@ fn bogus_work_is_rejected_before_pq_proofs() {
     assert_eq!(state.height, height, "no block was applied");
     assert_eq!(lact.len(), len, "the PQ set is untouched");
 }
+
+/// The node's commit sequence, end to end: apply both halves, persist the
+/// block, the set and the undo record, then rewind the set with that record.
+///
+/// This is `Node::on_lact_block_validated` without the swarm: the same calls in
+/// the same order, so a change to any of them — the payload table, the set
+/// snapshot, the undo attachment — fails here rather than in a running node.
+#[test]
+fn the_node_commit_sequence_persists_and_rewinds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = crate::storage::Storage::open(dir.path()).expect("open storage");
+
+    let (mut state, ts) = chain();
+    // Genesis, committed the way the node does it at startup.
+    storage
+        .commit_chain(
+            0,
+            std::slice::from_ref(&Batch::genesis().clone()),
+            std::slice::from_ref(&state.effects),
+            &state,
+        )
+        .expect("genesis commits");
+
+    let mut lact = LactUtxoSet::lab();
+    let before = lact.len();
+
+    let ctx = LactContext::lab();
+    let mut rng = TestRng { state: 7_901 };
+    let (alice, _) = wallet(20);
+    let total = block_reward(state.height).min(1_000_000);
+    let (coinbase, _, _) = pq_coinbase(&ctx, total, &alice, &mut rng);
+    let mut block = next_block(&state, &ts);
+    block.txs = vec![coinbase];
+    let height = state.height;
+
+    // The node's order: record the undo against the set the block spends from,
+    // apply both halves, then commit legacy, payload, set and undo. The work is
+    // taken as checked, as the node's own template path does.
+    let undo = crate::storage::LactUndo::record(&lact, &block.txs).expect("undo records");
+    let mut header = block.header().expect("header");
+    header.height = height;
+    let hash = compute_header_hash(&header);
+    apply_lact_batch_skip_pow(&mut state, &mut lact, &block, &ts, hash)
+        .expect("the block applies");
+    assert!(lact.len() > before, "the payload credited outputs");
+    storage
+        .commit_chain_lact(
+            height,
+            std::slice::from_ref(&block),
+            std::slice::from_ref(&state.effects),
+            &state,
+        )
+        .expect("the legacy half commits");
+    storage.save_lact_batch(height, &block).expect("payload stored");
+    storage.save_lact_utxos(&lact).expect("set stored");
+    storage.attach_lact_undo(height, undo).expect("undo attached");
+
+    // What a reader gets back is the block with its payload and the set at the
+    // tip, not a legacy block with the payload dropped.
+    let stored = storage
+        .load_lact_batch(height)
+        .expect("load")
+        .expect("a block");
+    assert_eq!(stored.txs.len(), 1);
+    assert_eq!(
+        stored.to_bytes().expect("bytes"),
+        block.to_bytes().expect("bytes")
+    );
+    let snapshot = storage.load_lact_utxos().expect("load").expect("a set");
+    assert_eq!(snapshot.len(), lact.len());
+
+    // And the undo record rewinds the set to what it was before the block.
+    let rewound = storage.lact_at(&lact, height + 1, height).expect("rewind");
+    assert_eq!(
+        rewound.len(),
+        before,
+        "the rewind removes exactly what the block made"
+    );
+}

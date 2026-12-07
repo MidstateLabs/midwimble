@@ -31,10 +31,29 @@
 //! | POST | `/mining/submit` | `{"block_hex"}` solved block (native or merged-mined) |
 //! | GET | `/co-bonds` | this node's mining key, its bond's id, and the co-bonds it signs with |
 //! | POST | `/co-bonds` | `{"script", "value", "salt"}` hand in a co-bond by its coin; the node registers it |
+//!
+//! Post-quantum routes, additive beside the ones above (a wallet that never
+//! mentions `mwpq1…` or a `LactTx` needs none of them):
+//!
+//! | method | path | purpose |
+//! |---|---|---|
+//! | GET | `/lact/state` | PQ tip, set size, pool size and bytes, capable peers |
+//! | GET | `/lact/mempool` | the PQ pool, as summaries (id, fee, bytes) |
+//! | POST | `/lact/mempool/txs` | `{"ids": [hex]}` → those transactions, hex-encoded |
+//! | POST | `/lact/tx` | `{"tx_hex": ...}` submit a PQ transaction |
+//! | GET | `/lact/utxo/{outpoint}` | whether a PQ output is unspent, and its record |
+//! | GET | `/lact/block/{height}` | a block with its PQ payload, hex-encoded |
+//! | POST | `/lact/template` | the same body as `/mining/template`, plus the PQ payload to commit to |
+//! | POST | `/lact/submit` | `{"block_hex"}` a solved block carrying PQ transactions |
 
+use crate::core::lact::ledger::LactUtxo;
+use crate::core::lact::tx::LactTx;
 use crate::core::mw::{StealthAddress, Transaction};
+use crate::core::types::{
+    LactBatch, MAX_BLOCK_WEIGHT, MAX_LACT_BLOCK_BYTES, MAX_LACT_TXS_PER_BLOCK, MAX_LACT_TX_BYTES,
+};
 use crate::network::protocol::BATCH_RESPONSE_SOFT_LIMIT;
-use crate::node::NodeHandle;
+use crate::node::{LactTxSummary, LactView, NodeHandle};
 use anyhow::{anyhow, bail, Result};
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::StatusCode;
@@ -88,6 +107,14 @@ pub fn router_with(node: NodeHandle, options: &RpcOptions, index: SharedIndex) -
         .route("/relay/{height}", get(relay_at))
         .route("/merge/job", post(merge_job))
         .route("/merge/found", post(merge_found))
+        .route("/lact/state", get(lact_state))
+        .route("/lact/mempool", get(lact_mempool))
+        .route("/lact/mempool/txs", post(lact_mempool_txs))
+        .route("/lact/tx", post(lact_submit_tx))
+        .route("/lact/utxo/{outpoint}", get(lact_utxo))
+        .route("/lact/block/{height}", get(lact_block))
+        .route("/lact/template", post(lact_template))
+        .route("/lact/submit", post(lact_submit_block))
         .route("/co-bonds", get(co_bonds_list).post(co_bonds_add))
         .route("/miners/{start}/{count}", get(miners))
         .route("/headers/{start}/{count}", get(headers))
@@ -967,6 +994,201 @@ async fn merge_found(
     ))
 }
 
+// ── PQ (additive) ───────────────────────────────────────────────────────
+
+/// Most PQ transactions one `/lact/mempool/txs` request may ask for.
+pub const MAX_RPC_LACT_TXS: usize = 32;
+
+/// The PQ lane's view of this node.
+async fn lact_state(AxState(node): AxState<NodeHandle>) -> Json<Value> {
+    Json(node.lact_status())
+}
+
+/// The pool as summaries: an id, a fee and a size, never the polynomials.
+async fn lact_mempool(AxState(node): AxState<NodeHandle>) -> Json<Value> {
+    Json(lact_mempool_json(&node.lact_view()))
+}
+
+#[derive(Deserialize)]
+struct LactIdsBody {
+    ids: Vec<String>,
+}
+
+async fn lact_mempool_txs(
+    AxState(node): AxState<NodeHandle>,
+    Json(body): Json<LactIdsBody>,
+) -> ApiResult {
+    if body.ids.len() > MAX_RPC_LACT_TXS {
+        return Err(bad(format!(
+            "at most {MAX_RPC_LACT_TXS} transactions per request"
+        )));
+    }
+    let ids = body
+        .ids
+        .iter()
+        .map(|s| hex32_of(s))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let txs = node.lact_txs(ids).await.map_err(bad)?;
+    let transactions: Vec<Value> = txs.iter().map(lact_tx_json).collect();
+    Ok(Json(json!({ "transactions": transactions })))
+}
+
+#[derive(Deserialize)]
+struct LactTxBody {
+    tx_hex: String,
+}
+
+async fn lact_submit_tx(
+    AxState(node): AxState<NodeHandle>,
+    Json(body): Json<LactTxBody>,
+) -> ApiResult {
+    let tx = decode_lact_tx_body(&body.tx_hex).map_err(bad)?;
+    let id = node.submit_lact_tx(tx).await.map_err(bad)?;
+    Ok(Json(json!({ "accepted": true, "tx_id": hex::encode(id) })))
+}
+
+async fn lact_utxo(AxState(node): AxState<NodeHandle>, Path(outpoint): Path<String>) -> ApiResult {
+    let op = hex32_of(&outpoint)?;
+    let view = node.lact_view();
+    Ok(Json(lact_utxo_json(op, view.utxos.get(&op))))
+}
+
+async fn lact_block(AxState(node): AxState<NodeHandle>, Path(height): Path<u64>) -> ApiResult {
+    match node.storage().load_lact_batch(height).map_err(bad)? {
+        Some(block) => {
+            let root = block.pq_root().map_err(bad)?;
+            Ok(Json(json!({
+                "height": height,
+                "block_hex": hex::encode(block.to_bytes().map_err(bad)?),
+                "lact_txs": block.txs.len(),
+                "lact_root": root.map(hex::encode),
+            })))
+        }
+        None => Err(bad(format!("no block at height {height}"))),
+    }
+}
+
+/// The same body as `/mining/template`, plus the PQ payload this node would
+/// commit to: a miner that seals and submits it mines both halves at once.
+async fn lact_template(
+    AxState(node): AxState<NodeHandle>,
+    Json(body): Json<TemplateBody>,
+) -> ApiResult {
+    let (template, _receipts, orphans) = build_mining_template(&node, body).await?;
+    let lact_txs = node
+        .lact_select(MAX_LACT_TXS_PER_BLOCK, MAX_LACT_BLOCK_BYTES)
+        .await
+        .map_err(bad)?;
+    let template = template.with_lact(lact_txs).map_err(bad)?;
+    let envelope = LactBatch {
+        batch: template.batch.clone(),
+        txs: template.lact_txs.clone(),
+    };
+    Ok(Json(json!({
+        "template": hex::encode(envelope.to_bytes().map_err(bad)?),
+        "mining_hash": hex::encode(template.mining_hash),
+        "height": template.height,
+        "reward": template.subsidy.saturating_add(template.fees),
+        "lact_txs": envelope.txs.len(),
+        "lact_bytes": envelope.pq_bytes(),
+        "lact_root": envelope.pq_root().map_err(bad)?.map(hex::encode),
+        "orphans": orphans,
+    })))
+}
+
+#[derive(Deserialize)]
+struct LactBlockBody {
+    block_hex: String,
+}
+
+async fn lact_submit_block(
+    AxState(node): AxState<NodeHandle>,
+    Json(body): Json<LactBlockBody>,
+) -> ApiResult {
+    let block = decode_lact_block_body(&body.block_hex).map_err(bad)?;
+    let hash = block.batch.extension.final_hash;
+    let merged = block.batch.aux_pow.is_some();
+    node.submit_lact_block(block).await.map_err(bad)?;
+    Ok(Json(
+        json!({ "accepted": true, "hash": hex::encode(hash), "merged_mined": merged }),
+    ))
+}
+
+/// Decodes a `/lact/tx` body.
+///
+/// The consensus size budget is checked before the decode, so a payload no
+/// block could carry is refused before a transaction is even parsed — the same
+/// reason `/tx` checks its hex against the block weight first.
+fn decode_lact_tx_body(body: &str) -> Result<LactTx> {
+    let bytes = hex::decode(body.trim())?;
+    if bytes.len() as u64 > MAX_LACT_TX_BYTES {
+        bail!(
+            "PQ transaction is {} bytes, over {MAX_LACT_TX_BYTES}",
+            bytes.len()
+        );
+    }
+    LactTx::from_bytes(&bytes).map_err(|e| anyhow!("not a PQ transaction: {e}"))
+}
+
+/// Decodes a `/lact/submit` body, bounded by a block's whole budget (legacy
+/// weight plus the PQ payload).
+fn decode_lact_block_body(body: &str) -> Result<LactBatch> {
+    let bytes = hex::decode(body.trim())?;
+    let cap = MAX_LACT_BLOCK_BYTES as usize + MAX_BLOCK_WEIGHT as usize;
+    if bytes.len() > cap {
+        bail!("PQ block is {} bytes, over {cap}", bytes.len());
+    }
+    LactBatch::from_bytes(&bytes).map_err(|e| anyhow!("not a PQ block: {e}"))
+}
+
+/// One pool entry as JSON.
+fn lact_tx_json(tx: &LactTx) -> Value {
+    json!({
+        "id": tx.id().map(hex::encode).unwrap_or_default(),
+        "fee": tx.fee,
+        "bytes": tx.wire_len(),
+        "inputs": tx.inputs.len(),
+        "outputs": tx.outputs.len(),
+        "tx_hex": tx.to_bytes().map(hex::encode).unwrap_or_default(),
+    })
+}
+
+/// The pool as JSON.
+fn lact_mempool_json(view: &LactView) -> Value {
+    let transactions: Vec<Value> = view.mempool.iter().map(summary_json).collect();
+    json!({
+        "count": transactions.len(),
+        "bytes": view.mempool_bytes,
+        "height": view.tip,
+        "peers": view.peers,
+        "transactions": transactions,
+    })
+}
+
+fn summary_json(s: &LactTxSummary) -> Value {
+    json!({
+        "id": hex::encode(s.id),
+        "fee": s.fee,
+        "bytes": s.bytes,
+        "inputs": s.inputs,
+        "outputs": s.outputs,
+    })
+}
+
+fn lact_utxo_json(outpoint: [u8; 32], record: Option<&LactUtxo>) -> Value {
+    match record {
+        Some(r) => json!({
+            "outpoint": hex::encode(outpoint),
+            "found": true,
+            "spend_pk": hex::encode(&r.spend_pk),
+            "value": r.value,
+            "height": r.height,
+            "commitment_rows": r.commitment.len(),
+        }),
+        None => json!({ "outpoint": hex::encode(outpoint), "found": false }),
+    }
+}
+
 /// This node's mining key and the co-bonds it signs with: what a pool shows
 /// the people who would co-bond with it (`co_bonds`).
 async fn co_bonds_list(AxState(node): AxState<NodeHandle>) -> ApiResult {
@@ -1556,5 +1778,78 @@ mod tests {
             status(Some("rebound.evil.example:9434")).await.unwrap(),
             403
         );
+    }
+
+    // ── PQ routes: what the handlers parse and shape ────────────────────
+
+    /// A PQ body is bounded by the consensus budget before it is decoded, and
+    /// a block envelope round-trips through the same encoder a miner submits.
+    #[test]
+    fn pq_bodies_are_bounded_before_they_are_decoded() {
+        // Over the per-transaction budget: refused without parsing.
+        let huge = "00".repeat(MAX_LACT_TX_BYTES as usize + 1);
+        let err = decode_lact_tx_body(&huge).expect_err("over budget");
+        assert!(format!("{err}").contains("over"), "{err}");
+        // Not hex, and not a transaction, are different failures.
+        assert!(decode_lact_tx_body("zz").is_err());
+        assert!(decode_lact_tx_body("").is_err());
+
+        // A block envelope: a legacy block encodes and comes back as one.
+        let envelope = LactBatch::legacy(crate::core::Batch::genesis().clone());
+        let hexed = hex::encode(envelope.to_bytes().expect("bytes"));
+        let back = decode_lact_block_body(&hexed).expect("decodes");
+        assert!(back.is_legacy());
+
+        // And an envelope over the whole block budget is refused.
+        let cap = MAX_LACT_BLOCK_BYTES as usize + MAX_BLOCK_WEIGHT as usize;
+        let over = "00".repeat(cap + 1);
+        assert!(decode_lact_block_body(&over).is_err());
+    }
+
+    /// The pool and UTXO views carry what a wallet needs and nothing that is
+    /// megabytes: no commitment rows in a listing, no polynomials anywhere.
+    #[test]
+    fn pq_views_are_shaped_for_a_wallet() {
+        let view = LactView::default();
+        let pool = lact_mempool_json(&view);
+        assert_eq!(pool["count"], 0);
+        assert_eq!(pool["height"], 0);
+        assert_eq!(pool["peers"], 0);
+        assert!(pool["transactions"].as_array().expect("array").is_empty());
+
+        let outpoint = [0xABu8; 32];
+        let missing = lact_utxo_json(outpoint, None);
+        assert_eq!(missing["found"], false);
+        assert_eq!(missing["outpoint"].as_str().expect("hex"), hex::encode(outpoint));
+
+        let mut record =
+            crate::core::lact::ledger::LactUtxo::new(vec![[1i64; crate::core::lact::params::N]], Vec::new())
+                .expect("record");
+        record.value = Some(7);
+        record.height = Some(3);
+        let found = lact_utxo_json(outpoint, Some(&record));
+        assert_eq!(found["found"], true);
+        assert_eq!(found["value"], 7);
+        assert_eq!(found["height"], 3);
+        assert_eq!(found["commitment_rows"], 1);
+        assert_eq!(found["spend_pk"].as_str().expect("hex"), "");
+    }
+
+    /// A pool entry is summarised by id, fee and size — the transaction itself
+    /// only comes from `/lact/mempool/txs`, which is the whole point of the
+    /// split.
+    #[test]
+    fn a_pool_entry_is_summarised() {
+        let summary = summary_json(&LactTxSummary {
+            id: [4u8; 32],
+            fee: 12,
+            bytes: 58_000,
+            inputs: 1,
+            outputs: 2,
+        });
+        assert_eq!(summary["id"].as_str().expect("hex"), hex::encode([4u8; 32]));
+        assert_eq!(summary["fee"], 12);
+        assert_eq!(summary["bytes"], 58_000);
+        assert!(summary.get("tx_hex").is_none(), "a listing carries no payload");
     }
 }

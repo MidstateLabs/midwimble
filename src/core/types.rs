@@ -1262,6 +1262,25 @@ impl LactBatch {
         header.post_tx_midstate = self.post_tx_midstate(&self.batch.prev_midstate)?;
         Ok(header)
     }
+
+    /// Attaches a solved extension, keeping the payload.
+    ///
+    /// Exists for a miner that received the envelope (`/lact/template`), ground
+    /// `mining_hash`, and has to hand back the same block with its work
+    /// attached — the payload is what the work commits to, so it cannot be
+    /// re-derived from the legacy half.
+    ///
+    /// # Postconditions
+    /// - The returned block's header is the one `mining_hash` was computed
+    ///   from, with `extension` in place of the template's zeroed one.
+    pub fn seal(&self, extension: Extension) -> LactBatch {
+        let mut batch = self.batch.clone();
+        batch.extension = extension;
+        LactBatch {
+            batch,
+            txs: self.txs.clone(),
+        }
+    }
 }
 
 impl Batch {

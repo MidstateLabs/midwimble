@@ -267,6 +267,39 @@ impl LactMempool {
         removed
     }
 
+    /// Drops queued transactions the confirmed set no longer admits: their
+    /// inputs were spent by a block, or a commitment they name changed.
+    ///
+    /// Exists because a block confirms a set of outpoints, and any queued
+    /// transaction spending one of them became a double spend the moment that
+    /// block applied. Their proofs were checked on admission and a covering
+    /// set cannot invalidate them, so only the cheap ledger binding is re-run.
+    ///
+    /// # Postconditions
+    /// - Every remaining transaction passes
+    ///   [`LactUtxoSet::check_unspent_and_bound`] against `utxos`.
+    /// - Returns how many were dropped.
+    pub fn retain_valid(&mut self, utxos: &LactUtxoSet) -> usize {
+        let stale: Vec<[u8; 32]> = self
+            .txs
+            .iter()
+            .filter(|(_, tx)| utxos.check_unspent_and_bound(tx).is_err())
+            .map(|(id, _)| *id)
+            .collect();
+        let dropped = stale.len();
+        for id in stale {
+            if let Some(tx) = self.txs.remove(&id) {
+                self.bytes = self.bytes.saturating_sub(tx.wire_len() as u64);
+                for input in &tx.inputs {
+                    if self.spends.get(&input.outpoint) == Some(&id) {
+                        self.spends.remove(&input.outpoint);
+                    }
+                }
+            }
+        }
+        dropped
+    }
+
     /// Up to `max_txs` transactions within `max_bytes`, highest fee first.
     ///
     /// Exists as the only thing a template builder needs from a pool: a
@@ -524,6 +557,37 @@ mod tests {
         let mut tight = LactMempool::with_limits(ctx.clone(), 16, first.wire_len() as u64);
         tight.insert(&first, &set).expect("exactly fits");
         assert_eq!(tight.insert(&second, &set), Err(MempoolError::Full));
+    }
+
+    /// A block that spends a queued transaction's input takes it out of the
+    /// pool, and a block that confirms one removes it by id.
+    #[test]
+    fn a_block_evicts_what_it_confirms_and_spends() {
+        let mut rng = TestRng { state: 8_106 };
+        let ctx = LactContext::lab();
+        let (alice, alice_key) = wallet(13);
+        let (bob, _) = wallet(14);
+        let (mut set, outpoint_a, coin_a, opening_a) = funded(&ctx, 1_000_000, &alice, &mut rng);
+        let (outpoint_b, coin_b, opening_b) = fund(&mut set, &ctx, 1_000_000, &alice, &mut rng);
+        let mut pool = LactMempool::new(ctx.clone());
+        let first = transfer(&ctx, outpoint_a, &coin_a, &opening_a, &alice_key, &bob, 1_000_000, &mut rng);
+        let second = transfer(&ctx, outpoint_b, &coin_b, &opening_b, &alice_key, &bob, 1_000_000, &mut rng);
+        pool.insert(&first, &set).expect("first admitted");
+        pool.insert(&second, &set).expect("second admitted");
+
+        // A block confirms the first: the pool drops it by id, and the second
+        // is untouched because nothing it names was spent.
+        set.validate_and_apply(&first).expect("the block applies");
+        assert_eq!(pool.retain_valid(&set), 1, "the confirmed one is stale now");
+        assert_eq!(pool.len(), 1);
+        assert!(pool.contains(&second.id().expect("id")));
+
+        // The next block spends the second: with it gone from the set, the
+        // pool drops it too.
+        set.validate_and_apply(&second).expect("applies");
+        assert_eq!(pool.retain_valid(&set), 1);
+        assert!(pool.is_empty());
+        assert_eq!(pool.bytes(), 0);
     }
 
     /// Selection respects both limits and is deterministic.
