@@ -300,6 +300,13 @@ pub enum Command {
     SubmitLactTx(LactTx, oneshot::Sender<Result<[u8; 32]>>),
     /// A solved block carrying PQ transactions.
     SubmitLactBlock(LactBatch, oneshot::Sender<Result<()>>),
+    /// A migration's two halves: the legacy burn and the PQ mint that receives
+    /// it, offered as one indivisible pair.
+    SubmitMigration {
+        burn: Transaction,
+        mint: LactTx,
+        reply: oneshot::Sender<Result<[u8; 32]>>,
+    },
     /// The PQ payloads stored for a range of heights, for a wallet syncing its
     /// own coin set. `None` where the block carried no payload, or is not
     /// stored.
@@ -471,6 +478,26 @@ impl NodeHandle {
         let (back, rx) = oneshot::channel();
         self.commands
             .send(Command::SubmitLactTx(tx, back))
+            .map_err(|_| anyhow!("node stopped"))?;
+        rx.await.map_err(|_| anyhow!("node stopped"))?
+    }
+
+    /// Offers a migration as one pair.
+    ///
+    /// # Postconditions
+    /// - Resolves `Ok(burn_commitment)` once the node has checked the pair and
+    ///   queued it, and `Err` with the reason if it refused. A mint without its
+    ///   burn is always refused, and so is a burn without its mint.
+    /// - Queued bundles are placed into a block whole: the burn in the legacy
+    ///   body, the mint in the PQ payload, or neither.
+    pub async fn submit_migration(&self, burn: Transaction, mint: LactTx) -> Result<[u8; 32]> {
+        let (back, rx) = oneshot::channel();
+        self.commands
+            .send(Command::SubmitMigration {
+                burn,
+                mint,
+                reply: back,
+            })
             .map_err(|_| anyhow!("node stopped"))?;
         rx.await.map_err(|_| anyhow!("node stopped"))?
     }
@@ -970,6 +997,8 @@ pub struct Node {
     /// The PQ payload the current mining template commits to (empty for a
     /// legacy template), kept so the mined block can be handed back with it.
     mining_lact: Vec<LactTx>,
+    /// Migration pairs waiting for a block, held whole.
+    migration_pool: crate::core::lact::migration::MigrationPool,
     /// PQ payload requests in flight, by the height asked for, so a response
     /// that arrives during sync is stored where the chunk will look.
     lact_requests: HashMap<OutboundRequestId, u64>,
@@ -1209,6 +1238,7 @@ impl Node {
             lact_error: None,
             lact_tx_replies: HashMap::new(),
             mining_lact: Vec::new(),
+            migration_pool: crate::core::lact::migration::MigrationPool::new(),
             lact_requests: HashMap::new(),
             reorg_cache: ReorgCache::default(),
             stem_pool: HashMap::new(),
@@ -1637,6 +1667,23 @@ impl Node {
                 // a refusal rather than a timeout.
                 self.lact_tx_replies.insert(id, reply);
                 self.on_lact_tx(tx, None);
+            }
+            Command::SubmitMigration { burn, mint, reply } => {
+                let bundle = crate::core::lact::migration::MigrationBundle { burn, mint };
+                let admitted = self.migration_pool.insert(
+                    bundle,
+                    &self.state,
+                    &crate::core::turnstile::Turnstile::default(),
+                );
+                match &admitted {
+                    Ok(burn) => tracing::info!(
+                        "queued migration of {} (burn {})",
+                        hex::encode(&burn[..8]),
+                        ""
+                    ),
+                    Err(e) => tracing::debug!("migration refused: {e:#}"),
+                }
+                let _ = reply.send(admitted);
             }
             Command::LactBlocks {
                 start,
@@ -2498,6 +2545,11 @@ impl Node {
             }
             None => {}
         }
+        // A block that carried a migration leaves its bundle stale — its inputs
+        // are spent — and a reorg can revive or kill one the same way. Either
+        // answer is `retain_valid`'s, so it runs on every adoption.
+        self.migration_pool
+            .retain_valid(&self.state, &crate::core::turnstile::Turnstile::default());
         let mut confirmed = 0;
         for (i, _) in blocks.iter().enumerate() {
             if let Ok(Some(pq)) = self.storage.load_lact_batch(first + i as u64) {
@@ -4951,8 +5003,8 @@ impl Node {
         let orphaning = base.as_ref().and_then(|b| {
             orphan_template(b, &pool, &payouts, [0u8; 32], bond.as_ref(), Some(&feed))
         });
-        let template = match orphaning {
-            Some((t, _)) => Ok(t),
+        let (template, migrations) = match orphaning {
+            Some((t, _)) => (Ok(t), Vec::new()),
             None => {
                 if base.is_some() {
                     self.orphan.declined = true;
@@ -4960,8 +5012,21 @@ impl Node {
                 let state = &self.state;
                 let timestamps: &[u64] = self.timestamps.make_contiguous();
                 let budget = transaction_budget(state, payouts.len(), bond.as_ref(), Some(&feed));
-                let txs = select_transactions(&pool, state.height, budget);
-                crate::core::template::build_template_relayed(
+                let mut txs = select_transactions(&pool, state.height, budget);
+                // A migration rides whole or not at all: its burn goes into this
+                // body only because its mint goes into the payload below.
+                let gates = crate::core::turnstile::Turnstile::default();
+                let migrations: Vec<crate::core::lact::migration::MigrationBundle> = self
+                    .migration_pool
+                    .select_for_block(
+                        gates.burn_budget(self.state.height),
+                        self.state.legacy_pool_remaining,
+                    )
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                txs.extend(migrations.iter().map(|m| m.burn.clone()));
+                let built = crate::core::template::build_template_relayed(
                     state,
                     timestamps,
                     &txs,
@@ -4988,7 +5053,8 @@ impl Node {
                         Some(&feed),
                     )
                 })
-                .map(|(t, _)| t)
+                .map(|(t, _)| t);
+                (built, migrations)
             }
         };
         drop(feed);
@@ -4997,7 +5063,11 @@ impl Node {
                 // PQ payload, when the pool has any: the template's mining hash
                 // then commits to it, and the miner's block is handed back with
                 // it attached. Empty is the byte-identical legacy template.
-                let lact_txs = self.lact_template_payload();
+                let mut lact_txs = self.lact_template_payload();
+                // The other half of each selected migration. `with_lact` checks
+                // every mint against the burns the body now carries, so a pair
+                // that no longer matches fails here rather than in a block.
+                lact_txs.extend(migrations.into_iter().map(|m| m.mint));
                 let t = if lact_txs.is_empty() {
                     self.mining_lact.clear();
                     t

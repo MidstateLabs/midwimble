@@ -1414,3 +1414,66 @@ fn the_pool_falls_once_and_the_undo_carries_the_old_value() {
     // `state_at` restores the pool from.
     assert_eq!(before.legacy_pool, after.legacy_pool + coin.value);
 }
+
+/// A queued bundle is selected whole and lands whole: the burn in the block's
+/// legacy body, its mint in the payload, and both UTXO sets move.
+#[test]
+fn a_queued_bundle_lands_whole() {
+    use crate::core::lact::migration::{MigrationBundle, MigrationPool};
+
+    let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
+    let mut gates = gates();
+    gates.h_pq = 1;
+    let mut rng = TestRng { state: 5_601 };
+    let (recipient, _) = wallet(26);
+
+    let (built, _burn_ref) =
+        migration_block(&ctx, &state, &ts, &coin, coin.value, &recipient, &mut rng);
+
+    // What the wallet would submit: the burn transaction and its mint, offered
+    // as a pair.
+    let mut pool = MigrationPool::with_limits(4);
+    let burn_commitment = pool
+        .insert(
+            MigrationBundle {
+                burn: built.batch.body.clone(),
+                mint: built.txs[1].clone(),
+            },
+            &state,
+            &gates,
+        )
+        .expect("the pair is admitted");
+
+    let picked = pool.select_for_block(gates.max_burn_per_block, state.legacy_pool_remaining);
+    assert_eq!(picked.len(), 1, "the pool offers the whole bundle");
+
+    // A block built from what the pool picked: the burn in the body, the mint in
+    // the payload, and the reward's PQ coinbase beside it.
+    // No legacy coinbase at or after activation, so the body is built bare and
+    // the reward rides in the payload beside the mint.
+    let block = LactBatch {
+        batch: body_only(&state, &ts, picked[0].burn.clone()),
+        txs: vec![built.txs[0].clone(), picked[0].mint.clone()],
+    };
+
+    apply_gated(&mut state, &mut lact, &block, &ts, &gates).expect("both halves land");
+
+    assert!(
+        !state.utxos.contains_key(&coin.commitment),
+        "the legacy coin is spent"
+    );
+    assert!(
+        state.utxos.contains_key(&burn_commitment),
+        "the burn is in the legacy set, unspendable"
+    );
+    assert_eq!(
+        lact.len(),
+        4,
+        "the reward coinbase and the mint each created a payment and a zero change coin"
+    );
+
+    // And the bundle goes once its burn is on chain.
+    assert_eq!(pool.remove_confirmed(&[burn_commitment]), 1);
+    assert!(pool.is_empty());
+}
+

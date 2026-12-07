@@ -247,8 +247,17 @@ pub fn is_burn_output(output: &Output) -> bool {
     is_burn_marked(output) && output.payload.len() == BURN_NOTE_LEN && BurnNote::parse(&output.payload).is_some()
 }
 
-/// Checks that a marked output really is a burn and returns what it burns.
-fn verify(output: &Output) -> Result<LegacyBurn> {
+/// Checks that an output really is a burn and returns what it burns.
+///
+/// Public because a migration bundle has to be judged before it is ever in a
+/// block: the pairing rules are about one output, and that output has to be
+/// checked on admission, not on application.
+///
+/// # Postconditions
+/// - `Ok(burn)` when the output carries the turnstile's owner key, a note that
+///   opens to its commitment, a positive value and the turnstile's recovery tag.
+/// - `Err` otherwise; [`burns_in`] is this over a whole block.
+pub fn verify(output: &Output) -> Result<LegacyBurn> {
     if !is_burn_marked(output) {
         bail!("output is not a burn");
     }

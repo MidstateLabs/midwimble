@@ -84,6 +84,7 @@ pub mod coin;
 pub mod header;
 pub mod ledger;
 pub mod mempool;
+pub mod migration;
 pub mod ntt;
 pub mod pack;
 pub mod params;
