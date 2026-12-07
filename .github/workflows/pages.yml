@@ -19,6 +19,9 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  # Only so the workflow can say which artifacts this attempt actually uploaded
+  # when the deploy step cannot find one.
+  actions: read
 
 # One deployment at a time; one that has started runs to the end.
 concurrency:
@@ -46,6 +49,24 @@ jobs:
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
+          # Named explicitly: this is the one name `deploy-pages` looks for, and
+          # a mismatch here reads as "Found 0 artifact(s)" rather than as a typo.
+          name: github-pages
           path: _site
+          # `docs/` may carry dot-files (.nojekyll); the archive excludes them
+          # by default, which silently drops files the site expects.
+          include-hidden-files: true
+      - name: Say which artifacts this attempt has
+        # Deploy is the step that fails when the artifact is missing, and its
+        # message cannot tell a missing upload from an upload in another attempt.
+        # This prints the truth before the deploy runs, so a failure here is
+        # diagnosable instead of a guess.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | "artifact: \(.name) \(.size_in_bytes) bytes, attempt " + (.workflow_run.head_sha // "")' \
+            || echo "no artifacts are visible to attempt $GITHUB_RUN_ATTEMPT ($GITHUB_RUN_ID)"
+          echo "run attempt: $GITHUB_RUN_ATTEMPT"
       - id: deployment
         uses: actions/deploy-pages@v5
