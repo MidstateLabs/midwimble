@@ -28,6 +28,8 @@ use crate::core::mw::{
 use crate::core::recovery::{derive_recovery_keypair, ClaimedOutput, RecoveryClaim};
 use crate::core::types::COINBASE_MATURITY;
 use crate::core::Batch;
+pub mod pq;
+
 use crate::rpc::RpcClient;
 use anyhow::{anyhow, bail, Context, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -129,6 +131,19 @@ struct WalletData {
     /// its own configuration instead and leaves this out of files it saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     genesis: Option<[u8; 32]>,
+    /// PQ coins found by scanning the PQ payloads. Empty in every file written
+    /// before these fields existed, which reads exactly as "never scanned".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pq_coins: Vec<pq::PqCoinRecord>,
+    /// Next PQ height to scan.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pq_scanned_height: u64,
+}
+
+/// `skip_serializing_if` for a watermark of zero, so an unscanned wallet's file
+/// is byte-identical to one written before PQ existed.
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl Drop for WalletData {
@@ -309,6 +324,8 @@ impl Wallet {
                 sent: Vec::new(),
                 next_index: 0,
                 genesis: None,
+                pq_coins: Vec::new(),
+                pq_scanned_height: 0,
             },
             keys,
             incoming: Vec::new(),
@@ -666,6 +683,22 @@ impl Wallet {
     /// waiting for a block again if the node lost them, and looks in the
     /// node's mempool for payments to it. A node behind this wallet (still
     /// syncing, say) is waited for: nothing is scanned or rolled back.
+    /// The PQ coins this file records, and how far it has scanned.
+    pub fn pq_state(&self) -> Result<pq::PqState> {
+        pq::PqState::load(&self.data.pq_coins, self.data.pq_scanned_height)
+    }
+
+    /// Replaces the file's PQ state, rewriting nothing until [`Wallet::save`].
+    pub fn set_pq_state(&mut self, state: &pq::PqState) {
+        self.data.pq_coins = state.records();
+        self.data.pq_scanned_height = state.scanned_height;
+    }
+
+    /// The recovery phrase, for deriving the PQ identity from the same words.
+    pub fn phrase(&self) -> &str {
+        &self.data.mnemonic
+    }
+
     pub fn sync(&mut self, client: &RpcClient) -> Result<SyncReport> {
         let state = client.get("/state")?;
         let tip = state["height"]

@@ -387,6 +387,19 @@ enum WalletCmd {
     Balance,
     /// List known outputs.
     Coins,
+    /// Print this wallet's post-quantum receive address (`mwpq1…`).
+    PqAddress,
+    /// Sync the PQ half and print its balance.
+    PqBalance,
+    /// Send PQ funds to a `mwpq1…` address.
+    PqSend {
+        address: String,
+        /// Amount in MDW, e.g. `0.25` (8 decimal places).
+        amount: String,
+        /// Fee in MDW (defaults to 0, since a PQ transfer must balance exactly).
+        #[arg(long)]
+        fee: Option<String>,
+    },
     /// Scan, then pay an address, or a name (`nick.mds`).
     Send {
         #[arg(long)]
@@ -1930,6 +1943,55 @@ fn run(cli: Cli) -> Result<()> {
                     let mut w = Wallet::open(&path, &password()?)?;
                     let r = w.sync(&client)?;
                     report_sync(&w, &r, true);
+                }
+                WalletCmd::PqAddress => {
+                    let w = Wallet::open(&path, &password()?)?;
+                    let id = midwimble::wallet::pq::PqIdentity::from_phrase(w.phrase())?;
+                    out!("{}", id.address_text());
+                }
+                WalletCmd::PqBalance => {
+                    let mut w = Wallet::open(&path, &password()?)?;
+                    let id = midwimble::wallet::pq::PqIdentity::from_phrase(w.phrase())?;
+                    let mut state = w.pq_state()?;
+                    let r = midwimble::wallet::pq::sync(&client, &id, &mut state)?;
+                    w.set_pq_state(&state);
+                    w.save()?;
+                    out!(
+                        "scanned:   {} .. {}\nspendable: {}\nimmature:  {}\npending:   {} tx\ncoins:     {}",
+                        r.from,
+                        r.to,
+                        format_amount(state.balance()),
+                        format_amount(0),
+                        r.pending,
+                        state.coins.len()
+                    );
+                    if r.found > 0 || r.pruned > 0 {
+                        out!("found:     {}, pruned: {}", r.found, r.pruned);
+                    }
+                }
+                WalletCmd::PqSend { address, amount, fee } => {
+                    let mut w = Wallet::open(&path, &password()?)?;
+                    let id = midwimble::wallet::pq::PqIdentity::from_phrase(w.phrase())?;
+                    let to = midwimble::core::lact::stealth::PqAddress::decode(address.trim())
+                        .map_err(|e| anyhow!("not a PQ address: {e}"))?;
+                    let amount = parse_amount(&amount)?;
+                    let fee = match fee {
+                        Some(f) => parse_amount(&f)?,
+                        None => 0,
+                    };
+                    let mut state = w.pq_state()?;
+                    midwimble::wallet::pq::sync(&client, &id, &mut state)?;
+                    w.set_pq_state(&state);
+                    w.save()?;
+                    let mut rng = midwimble::wallet::pq::os_rng();
+                    let tx = midwimble::wallet::pq::transfer(&id, &state.coins, &to, amount, fee, &mut rng)?;
+                    let body = serde_json::json!({ "tx_hex": hex::encode(tx.to_bytes()?) });
+                    let answer = client.post("/lact/tx", &body)?;
+                    out!(
+                        "sent:      {}\naccepted:  {}",
+                        format_amount(amount),
+                        answer["tx_id"].as_str().unwrap_or("(no id)")
+                    );
                 }
                 WalletCmd::Balance => {
                     let mut w = Wallet::open(&path, &password()?)?;

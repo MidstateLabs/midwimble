@@ -33,6 +33,16 @@ byte-identical: no block, encoding or hash from earlier versions changes.
   `template`, `submit`).
 - **`midwimble params`** now prints the PQ schedule: activation height, sunset
   height and the per-block turnstile cap.
+- **The standalone wallet speaks PQ.** The PQ wallet layer now lives in this crate
+  as well as in `walletd`, deriving its identity from the same recovery phrase
+  with the same derivation, so one phrase gives one `mwpq1…` address in both:
+  - `midwimble wallet pq-address` — print this wallet's PQ receive address.
+  - `midwimble wallet pq-balance` — sync the PQ set from `--rpc` and print the
+    spendable balance, the pool's pending transaction count and the coin count.
+  - `midwimble wallet pq-send <ADDRESS> <AMOUNT> [--fee <FEE>]` — sync, build,
+    sign and submit a PQ transfer to a `mwpq1…` address.
+  PQ coins are kept in the wallet file alongside the legacy ones, and a file
+  written before the PQ fields existed loads unchanged as "never scanned".
 
 ## Upgrade deadline
 
