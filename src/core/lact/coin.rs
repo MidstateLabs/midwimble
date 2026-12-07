@@ -103,6 +103,23 @@ impl LactContext {
     pub fn lab() -> Self {
         Self::init(&LAB_SEED)
     }
+
+    /// The context every production coin is built under.
+    ///
+    /// Seeded from one fixed domain string the desktop wallet (`walletd`)
+    /// shares, so a coinbase a node mines, a transfer a wallet builds and a
+    /// proof a verifier checks all commit to the same matrix. A node whose
+    /// ledger ran on a different seed would reject every wallet transaction,
+    /// and a wallet could not scan its own rewards.
+    ///
+    /// # Postconditions
+    /// - `seed = PARAMS_SEED_DOMAIN ‖ zeros` handed to [`LactContext::init`],
+    ///   identical on every node and wallet.
+    pub fn network() -> Self {
+        let mut seed = [0u8; super::params::SEED_LEN];
+        seed[..super::PARAMS_SEED_DOMAIN.len()].copy_from_slice(super::PARAMS_SEED_DOMAIN);
+        Self::init(&seed)
+    }
 }
 
 /// A coin opening: the value and the mask rows that commit to it.

@@ -65,6 +65,12 @@ enum Cmd {
         /// Mine, paying rewards to this address.
         #[arg(long)]
         mine_to: Option<String>,
+        /// The `mwpq1…` address rewards pay from `H_PQ` on. With `--mine-to`
+        /// set too, the miner keeps running across activation with no restart;
+        /// without it, mining stops at `H_PQ` because a legacy coinbase is
+        /// invalid from there.
+        #[arg(long)]
+        mine_to_pq: Option<String>,
         /// Bond file to sign blocks with (see `midwimble bond`). Mining requires
         /// one from block 1.
         #[arg(long)]
@@ -143,6 +149,10 @@ enum Cmd {
         /// midwimble address for midwimble rewards.
         #[arg(long)]
         midwimble_address: String,
+        /// The `mwpq1…` address midwimble rewards pay from `H_PQ` on.
+        /// Without it, merged mining stops at activation.
+        #[arg(long)]
+        mine_to_pq: Option<String>,
         #[arg(long, default_value_t = 0)]
         threads: usize,
         /// Where midstate coinbase outputs (and their salts) are recorded.
@@ -1433,6 +1443,7 @@ fn run(cli: Cli) -> Result<()> {
             rpc_cors,
             explorer,
             mine_to,
+            mine_to_pq,
             mining_bond,
             co_bonds,
             midstate_rpc,
@@ -1466,6 +1477,27 @@ fn run(cli: Cli) -> Result<()> {
             let mut config = NodeConfig::new(data_dir, listen.parse()?);
             config.bootstrap = peers.iter().map(|p| p.parse()).collect::<Result<_, _>>()?;
             config.mine_to = mine_to.as_deref().map(StealthAddress::decode).transpose()?;
+            // Parsed here, at startup, so a mistyped address cannot be
+            // discovered only when the chain reaches activation.
+            config.mine_to_pq = mine_to_pq
+                .as_deref()
+                .map(midwimble::core::lact::stealth::PqAddress::decode)
+                .transpose()
+                .map_err(|e| anyhow!("--mine-to-pq: not a PQ address: {e}"))?;
+            if config.mine_to_pq.is_some() && config.mine_to.is_none() {
+                tracing::warn!(
+                    "--mine-to-pq without --mine-to: nothing is mined before block {} (rewards \
+                     there are a legacy coinbase)",
+                    midwimble::core::turnstile::H_PQ
+                );
+            }
+            if config.mine_to.is_some() && config.mine_to_pq.is_none() {
+                tracing::warn!(
+                    "--mine-to without --mine-to-pq: mining stops at block {}, where rewards \
+                     become PQ-only",
+                    midwimble::core::turnstile::H_PQ
+                );
+            }
             // A bad registration or headers would make this node's blocks
             // invalid: check what each bond file carries now, once.
             let check = |path: &PathBuf,
@@ -1513,7 +1545,7 @@ fn run(cli: Cli) -> Result<()> {
                 anyhow::bail!(
                     "--co-bond needs --mining-bond: the co-bonds sign with its mining key"
                 );
-            } else if config.mine_to.is_some()
+            } else if (config.mine_to.is_some() || config.mine_to_pq.is_some())
                 && midwimble::core::bond::BONDED_MINING_FROM != u64::MAX
             {
                 anyhow::bail!(
@@ -1593,6 +1625,7 @@ fn run(cli: Cli) -> Result<()> {
             rpc,
             midstate_address,
             midwimble_address,
+            mine_to_pq,
             threads,
             coinbase_log,
             backend,
@@ -1617,6 +1650,11 @@ fn run(cli: Cli) -> Result<()> {
                 midwimble_rpc: rpc,
                 midstate_address,
                 midwimble_address: StealthAddress::decode(&midwimble_address)?,
+                pq_address: mine_to_pq
+                    .as_deref()
+                    .map(midwimble::core::lact::stealth::PqAddress::decode)
+                    .transpose()
+                    .map_err(|e| anyhow!("--mine-to-pq: not a PQ address: {e}"))?,
                 threads,
                 coinbase_log,
                 refresh: std::time::Duration::from_secs(30),
@@ -1962,12 +2000,24 @@ fn run(cli: Cli) -> Result<()> {
                     if coins.is_empty() {
                         bail!("no spendable legacy MDW to migrate");
                     }
+                    // One block may burn at most the turnstile cap, and a
+                    // migration burns whole UTXOs with no change, so the coins
+                    // are packed into bundles the chain will accept. A single
+                    // coin over the cap cannot be split once the pool is
+                    // exit-only, and `migration_chunks` says so up front.
+                    let cap = midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK;
+                    let chunks = midwimble::wallet::pq::migration_chunks(&coins, cap)?;
                     let total: u64 = coins.iter().map(|c| c.value).sum();
                     out!("");
                     out!("ONE WAY. This burns legacy MDW and mints PQ MDW:");
                     out!("  amount   {}", format_amount(total));
                     out!("  from     this wallet's spendable coins ({} coins)", coins.len());
                     out!("  to       {}", id.address_text());
+                    out!(
+                        "  bundles  {} (at most {} per block)",
+                        chunks.len(),
+                        format_amount(cap)
+                    );
                     out!("There is no path back, and no legacy change is kept.");
                     if !yes {
                         eprint!("Migrate now? [y/N] ");
@@ -1979,14 +2029,18 @@ fn run(cli: Cli) -> Result<()> {
                         }
                     }
                     let mut rng = midwimble::wallet::pq::os_rng();
-                    let m = midwimble::wallet::pq::migrate(&id, &coins, &mut rng)?;
-                    let body = serde_json::json!({ "bundle_hex": hex::encode(m.to_bytes()?) });
-                    let answer = client.post("/lact/migrate", &body)?;
-                    out!(
-                        "migrating: {}\nburn:      {}",
-                        format_amount(m.value()),
-                        answer["burn"].as_str().unwrap_or("(no burn returned)")
-                    );
+                    for (index, chunk) in chunks.iter().enumerate() {
+                        let m = midwimble::wallet::pq::migrate(&id, chunk, &mut rng)?;
+                        let body = serde_json::json!({ "bundle_hex": hex::encode(m.to_bytes()?) });
+                        let answer = client.post("/lact/migrate", &body)?;
+                        out!(
+                            "migrating {}/{}: {}\nburn:      {}",
+                            index + 1,
+                            chunks.len(),
+                            format_amount(m.value()),
+                            answer["burn"].as_str().unwrap_or("(no burn returned)")
+                        );
+                    }
                 }
                 WalletCmd::PqAddress => {
                     let w = Wallet::open(&path, &password()?)?;

@@ -989,7 +989,18 @@ async fn merge_found(
     let sealed = template.seal_aux(parent.proof(body.nonce, final_hash));
     let merged = sealed.aux_pow.is_some();
     let height = template.height;
-    node.submit_block(sealed).await.map_err(bad)?;
+    if template.lact_txs.is_empty() {
+        node.submit_block(sealed).await.map_err(bad)?;
+    } else {
+        // The job committed to a PQ payload, so the block is only valid with
+        // it attached.
+        node.submit_lact_block(LactBatch {
+            batch: sealed,
+            txs: template.lact_txs.clone(),
+        })
+        .await
+        .map_err(bad)?;
+    }
     Ok(Json(
         json!({ "accepted": true, "height": height, "merged_mined": merged }),
     ))
@@ -1099,11 +1110,18 @@ async fn lact_template(
     Json(body): Json<TemplateBody>,
 ) -> ApiResult {
     let (template, _receipts, orphans) = build_mining_template(&node, body).await?;
-    let lact_txs = node
-        .lact_select(MAX_LACT_TXS_PER_BLOCK, MAX_LACT_BLOCK_BYTES)
-        .await
-        .map_err(bad)?;
-    let template = template.with_lact(lact_txs).map_err(bad)?;
+    // At or after activation `build_mining_template` already attached the PQ
+    // coinbase payload; before it, the template carries whatever the PQ
+    // mempool holds, as it always has.
+    let template = if template.lact_txs.is_empty() {
+        let lact_txs = node
+            .lact_select(MAX_LACT_TXS_PER_BLOCK, MAX_LACT_BLOCK_BYTES)
+            .await
+            .map_err(bad)?;
+        template.with_lact(lact_txs).map_err(bad)?
+    } else {
+        template
+    };
     let envelope = LactBatch {
         batch: template.batch.clone(),
         txs: template.lact_txs.clone(),
@@ -1112,6 +1130,8 @@ async fn lact_template(
         "template": hex::encode(envelope.to_bytes().map_err(bad)?),
         "mining_hash": hex::encode(template.mining_hash),
         "height": template.height,
+        "target": hex::encode(template.batch.target),
+        "prev_hash": hex::encode(template.batch.prev_header_hash),
         "reward": template.subsidy.saturating_add(template.fees),
         "lact_txs": envelope.txs.len(),
         "lact_bytes": envelope.pq_bytes(),
@@ -1271,6 +1291,12 @@ struct TemplateBody {
     payouts: Vec<PayoutWeight>,
     #[serde(default)]
     extra: Option<String>,
+    /// The `mwpq1…` address the PQ coinbase pays, required at or after
+    /// `H_PQ` and ignored before it. One address: per-share PQ splits are not
+    /// expressible yet, and a pool that needs them must keep using the legacy
+    /// coinbase (which the chain refuses from activation on).
+    #[serde(default)]
+    payout_pq: Option<String>,
     /// `false` keeps the template on the tip even while the node would build
     /// past a run of over-cap blocks (`core::orphan`): for a caller that
     /// needs its block to follow the tip it announced, as the pool's draw
@@ -1311,6 +1337,15 @@ async fn build_mining_template(
         Some(h) => crate::core::auxpow::bytes32(&Value::String(h)).map_err(bad)?,
         None => [0u8; 32],
     };
+    // From activation the block's whole reward is a PQ coinbase, so the caller
+    // names the `mwpq1…` address it pays; below activation it is unused.
+    let payout_pq = match body.payout_pq.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(
+            crate::core::lact::stealth::PqAddress::decode(s)
+                .map_err(|e| bad(format!("payout_pq: {e}")))?,
+        ),
+        None => None,
+    };
     let info = node.info();
     if info.syncing {
         return Err(bad("node is syncing"));
@@ -1327,6 +1362,8 @@ async fn build_mining_template(
         .storage()
         .load_timestamps(state.height, crate::core::types::DIFFICULTY_LOOKBACK)
         .map_err(bad)?;
+    let height = state.height;
+    let exits_only = crate::core::turnstile::Turnstile::default().exits_only(height);
     let pool = node.mempool().await.map_err(bad)?;
     let feed = node.relay_feed();
     let built = tokio::task::spawn_blocking(move || {
@@ -1375,7 +1412,23 @@ async fn build_mining_template(
     .await
     .map_err(bad)?
     .map_err(bad)?;
-    Ok(built)
+    let (template, receipts, orphans) = built;
+    if exits_only {
+        // Rewards are PQ-only from activation: the template carries no legacy
+        // coinbase, and the payload must lead with the PQ one paying the
+        // caller's address.
+        let Some(payout) = payout_pq else {
+            return Err(bad(format!(
+                "block {height} is at or past activation ({}): rewards are paid by a PQ \
+                 coinbase, so the template needs \"payout_pq\" (an mwpq1… address)",
+                crate::core::turnstile::H_PQ
+            )));
+        };
+        let payload = node.pq_payload(payout).await.map_err(bad)?;
+        let template = template.with_lact(payload).map_err(bad)?;
+        return Ok((template, receipts, orphans));
+    }
+    Ok((template, receipts, orphans))
 }
 
 /// Recent templates by mining hash, newest last.
@@ -1431,10 +1484,18 @@ async fn mining_bind(AxState(node): AxState<NodeHandle>, Json(body): Json<BindBo
                     Some(auth) => Value::String(hex::encode(bincode::serialize(auth)?)),
                     None => Value::Null,
                 };
+                // The miner's copy including any PQ payload, ready for
+                // `/lact/submit` once it is sealed (the `Batch` alone cannot
+                // carry the coinbase the chain requires from activation).
+                let envelope = crate::core::types::LactBatch {
+                    batch: copy.batch.clone(),
+                    txs: copy.lact_txs.clone(),
+                };
                 Ok(json!({
                     "extra": hex::encode(extra),
                     "mining_hash": hex::encode(copy.mining_hash),
                     "miner": miner,
+                    "lact_template": hex::encode(envelope.to_bytes()?),
                 }))
             })
             .collect()
@@ -1469,6 +1530,14 @@ async fn mining_template(
             })
         })
         .collect();
+    // The same block with its PQ payload: from activation the reward is a PQ
+    // coinbase, so a miner must seal and submit the pair (at `/lact/submit`);
+    // the legacy `Batch` above cannot carry it.
+    let envelope = crate::core::types::LactBatch {
+        batch: template.batch.clone(),
+        txs: template.lact_txs.clone(),
+    };
+    let lact_template = hex::encode(envelope.to_bytes().map_err(bad)?);
     Ok(Json(json!({
         "height": template.height,
         "pow": crate::core::types::pow_algo_at(template.height).name(),
@@ -1479,6 +1548,8 @@ async fn mining_template(
         "reward": template.subsidy,
         "fees": template.fees,
         "template_hex": hex::encode(bincode::serialize(&template.batch).map_err(bad)?),
+        "lact_template": lact_template,
+        "lact_txs": envelope.txs.len(),
         "receipts": receipts,
     })))
 }

@@ -31,7 +31,7 @@ use crate::core::auxpow::{bytes32, merge_commitment, midstate_coin_id, ParentTem
 use crate::core::extension::MiningResult;
 use crate::core::mw::StealthAddress;
 use crate::core::types::{hash_domain, PowAlgo};
-use crate::rpc::{template_from_hex, RpcClient};
+use crate::rpc::RpcClient;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -51,6 +51,9 @@ pub struct MergeMineConfig {
     pub midstate_address: [u8; 32],
     /// midwimble address that receives midwimble rewards.
     pub midwimble_address: StealthAddress,
+    /// The `mwpq1…` address the PQ coinbase pays from `H_PQ` on. With it set
+    /// the miner keeps producing across activation without a restart.
+    pub pq_address: Option<crate::core::lact::stealth::PqAddress>,
     pub threads: usize,
     /// JSONL record of every midstate coinbase output submitted.
     pub coinbase_log: PathBuf,
@@ -151,13 +154,17 @@ fn prepare(
     nonce_seed: &[u8; 32],
 ) -> Result<Round> {
     let mw_state = mw.get("/state")?;
-    let tpl = mw.post(
-        "/mining/template",
-        &json!({ "payouts": [{ "address": cfg.midwimble_address.encode(), "weight": 1 }] }),
-    )?;
+    // `/lact/template` answers the block together with the PQ payload it
+    // commits to: from activation that payload carries the reward coinbase,
+    // and a sealed `Batch` alone would not be a valid block.
+    let mut tpl_body = json!({ "payouts": [{ "address": cfg.midwimble_address.encode(), "weight": 1 }] });
+    if let Some(pq) = &cfg.pq_address {
+        tpl_body["payout_pq"] = json!(pq.encode());
+    }
+    let tpl = mw.post("/lact/template", &tpl_body)?;
     let aux_mining_hash = hex32(&tpl["mining_hash"])?;
     let midwimble_target = hex32(&tpl["target"])?;
-    let midwimble_template = tpl["template_hex"]
+    let midwimble_template = tpl["template"]
         .as_str()
         .ok_or_else(|| anyhow!("no template"))?
         .to_string();
@@ -387,10 +394,24 @@ pub fn run(cfg: MergeMineConfig, stop: Arc<AtomicBool>, stats: Arc<MergeStats>) 
 
         if round.merged && ext.final_hash < round.midwimble_target {
             let proof = round.parent.proof(ext.nonce, ext.final_hash);
-            let sealed = template_from_hex(&round.midwimble_template, round.aux_mining_hash)?
-                .seal_aux(proof);
-            let block_hex = hex::encode(bincode::serialize(&sealed)?);
-            match mw.post("/mining/submit", &json!({ "block_hex": block_hex })) {
+            let envelope =
+                crate::core::types::LactBatch::from_bytes(&hex::decode(&round.midwimble_template)?)?;
+            let template = crate::core::template::BlockTemplate {
+                batch: envelope.batch,
+                mining_hash: round.aux_mining_hash,
+                height: round.midwimble_height,
+                // Not re-costed: the block is only sealed and submitted.
+                fees: 0,
+                subsidy: 0,
+                lact_txs: envelope.txs,
+            };
+            let sealed = template.seal_aux(proof);
+            let block = crate::core::types::LactBatch {
+                batch: sealed,
+                txs: template.lact_txs.clone(),
+            };
+            let block_hex = hex::encode(block.to_bytes()?);
+            match mw.post("/lact/submit", &json!({ "block_hex": block_hex })) {
                 Ok(_) => {
                     stats.midwimble_blocks.fetch_add(1, Ordering::Relaxed);
                     tracing::info!("merge-mine: merged-mined midwimble block accepted");
@@ -401,7 +422,7 @@ pub fn run(cfg: MergeMineConfig, stop: Arc<AtomicBool>, stats: Arc<MergeStats>) 
                             midstate_height: round.midstate_height,
                             midstate_final_hash: ext.final_hash,
                             mw_height: round.midwimble_height,
-                            mw_block_id: sealed.extension.final_hash,
+                            mw_block_id: block.batch.extension.final_hash,
                             mw_mining_hash: round.aux_mining_hash,
                             commit_address: round.parent.commit_address,
                             commit_value: round.parent.commit_value,

@@ -405,6 +405,7 @@ pub fn verify_spend(pk: &[u8], digest: &[u8; 32], sig: &[u8]) -> Result<(), Lact
 }
 
 /// A published PQ address: where to encapsulate, and which key must sign.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqAddress {
     /// ML-KEM-768 encapsulation key.
     ek: [u8; MLKEM768_EK_BYTES],

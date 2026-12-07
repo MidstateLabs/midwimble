@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::lact::burn::BurnNote;
 use crate::core::lact::coin::{Coin, LactContext, Opening};
 use crate::core::lact::ledger::{output_outpoint, LactUtxoSet};
-use crate::core::lact::params::{MASK_ROW_BYTES, M, D, N, SEED_LEN};
+use crate::core::lact::params::{MASK_ROW_BYTES, M, D, N};
 use crate::core::lact::stealth::{MasterSeed, PqAddress, ScanKey, SpendKey, MASTER_SEED_BYTES};
 use crate::core::lact::tx::{LactKind, LactTx, MintTicket, PayRef, SpendRef};
 use crate::core::lact::RngCore;
@@ -49,15 +49,21 @@ use crate::rpc::RpcClient;
 /// Domain the PQ master seed is hashed from. Shared with `walletd`.
 pub const PQ_DERIVATION_DOMAIN: &[u8] = b"midstate.pq.master.v1";
 /// Domain the ledger's parameters are seeded with. Shared with `walletd`.
-const PARAMS_DOMAIN: &[u8] = b"midstate.pq.params.v1";
+///
+/// Kept here as a re-export of the consensus constant so the wallet and the
+/// node can never drift to different matrices.
+pub use crate::core::lact::PARAMS_SEED_DOMAIN;
 /// Most heights one `/lact/block` sweep asks for before pausing for air.
 pub const SCAN_CHUNK: u64 = 32;
 
 /// The parameters every coin in this wallet is built under.
+///
+/// # Postconditions
+/// - The same context the node's ledger verifies against
+///   ([`LactContext::network`]), so a coinbase the node mines is one this
+///   wallet can scan and spend.
 pub fn context() -> LactContext {
-    let mut seed = [0u8; SEED_LEN];
-    seed[..PARAMS_DOMAIN.len()].copy_from_slice(PARAMS_DOMAIN);
-    LactContext::init(&seed)
+    LactContext::network()
 }
 
 /// The 32-byte master seed a recovery phrase implies, exactly as `walletd`
@@ -424,6 +430,50 @@ pub fn transfer(
     Ok(tx)
 }
 
+/// Packs `spend` into whole-UTXO bundles of at most `cap` each.
+///
+/// A migration burns whole UTXOs and keeps no legacy change, and one block may
+/// burn at most [`crate::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK`], so a
+/// wallet holding more than that has to move in several blocks. Coins are
+/// packed greedily in the order given; each bundle's sum is at most `cap`.
+///
+/// # Postconditions
+/// - `Ok(bundles)` with `bundles.iter().flatten().count() == spend.len()` and
+///   every bundle's total `<= cap`, or
+/// - `Err` naming the first coin larger than `cap`: a single legacy output is
+///   spent whole, so one over the cap can never be burned, before or after
+///   activation.
+pub fn migration_chunks(spend: &[Spendable], cap: u64) -> Result<Vec<Vec<Spendable>>> {
+    if let Some(coin) = spend.iter().find(|s| s.value > cap) {
+        bail!(
+            "one spendable coin is {}, over the {} a block may burn: a legacy \
+             output is burned whole and keeps no change, so it cannot be split \
+             once the turnstile closes at block {}. Split it with a legacy \
+             send-to-self into outputs of at most {} before activation, then \
+             migrate again",
+            crate::core::types::format_amount(coin.value),
+            crate::core::types::format_amount(cap),
+            crate::core::turnstile::H_PQ,
+            crate::core::types::format_amount(cap)
+        );
+    }
+    let mut bundles: Vec<Vec<Spendable>> = Vec::new();
+    let mut current: Vec<Spendable> = Vec::new();
+    let mut total = 0u64;
+    for coin in spend {
+        if !current.is_empty() && total.saturating_add(coin.value) > cap {
+            bundles.push(std::mem::take(&mut current));
+            total = 0;
+        }
+        total = total.saturating_add(coin.value);
+        current.push(coin.clone());
+    }
+    if !current.is_empty() {
+        bundles.push(current);
+    }
+    Ok(bundles)
+}
+
 /// Builds a migration of `spend` into this wallet's own PQ address.
 ///
 /// # Postconditions
@@ -524,6 +574,51 @@ mod tests {
     /// The phrase walletd's own tests use, so parity is checked against a value
     /// that wallet can also be shown to produce.
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    fn spendable(value: u64) -> Spendable {
+        Spendable {
+            commitment: [7u8; 32],
+            value,
+            blinding: crate::core::mw::crypto::random_scalar(),
+            owner_secret: crate::core::mw::crypto::random_scalar(),
+        }
+    }
+
+    /// A balance over one block's burn cap goes in several bundles, and every
+    /// coin lands in exactly one of them.
+    #[test]
+    fn a_balance_over_the_cap_is_packed_into_whole_bundles() {
+        let cap = 100 * crate::core::types::COIN;
+        let spend = [
+            spendable(60 * crate::core::types::COIN),
+            spendable(50 * crate::core::types::COIN),
+            spendable(40 * crate::core::types::COIN),
+            spendable(10 * crate::core::types::COIN),
+        ];
+        let chunks = migration_chunks(&spend, cap).expect("chunks");
+        assert_eq!(chunks.len(), 2, "60 alone, then 50+40+10");
+        let totals: Vec<u64> = chunks
+            .iter()
+            .map(|c| c.iter().map(|s| s.value).sum())
+            .collect();
+        assert_eq!(totals, vec![60 * crate::core::types::COIN, cap]);
+        assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), spend.len());
+    }
+
+    /// A single output over the cap is named before anything is built: it can
+    /// never be burned whole, so the wallet must say so rather than let the
+    /// node refuse the bundle after syncing.
+    #[test]
+    fn a_single_coin_over_the_cap_is_refused_with_the_way_out() {
+        let cap = 100 * crate::core::types::COIN;
+        let err = match migration_chunks(&[spendable(cap + 1)], cap) {
+            Ok(_) => panic!("a coin over the cap must be refused"),
+            Err(e) => e,
+        };
+        let text = format!("{err}");
+        assert!(text.contains("cannot be split"), "{text}");
+        assert!(text.contains("send-to-self"), "{text}");
+    }
 
     /// The derivation is the same one `walletd` uses: BLAKE3 over the BIP39 seed,
     /// then the PQ domain. Pinned as a value so a change to either half of that

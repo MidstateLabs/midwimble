@@ -107,6 +107,14 @@ pub use ntt::Poly;
 /// - 48 bytes, matching `LAB_SEED` in the demonstrator.
 pub const LAB_SEED: [u8; 48] = *b"MIDWIMBLE-LACT-LAB-SEED-000000000000000000000000";
 
+/// Domain the production parameters are seeded with.
+///
+/// Exists as one constant both halves of the crate read: the node's ledger,
+/// the coinbase it mines and the wallet that scans its rewards must all run on
+/// the same matrix ([`LactContext::network`]), and `walletd` derives it from
+/// this same string.
+pub const PARAMS_SEED_DOMAIN: &[u8] = b"midstate.pq.params.v1";
+
 /// Minimal cryptographically-secure generator interface.
 ///
 /// Exists because `core::lact` must stay dependency-free, so it cannot name

@@ -527,26 +527,25 @@ fn fees_after_the_last_coin_still_need_a_coinbase() {
     after.height = end + 1;
     after.supply = issued_before(after.height);
 
-    let template = build_template(
-        &after,
-        &chain.timestamps,
-        &[tx.clone()],
-        &alice.address(),
-        None,
-    )
-    .unwrap();
-    let cb = template
-        .batch
-        .coinbase
-        .as_ref()
-        .expect("a fee-paying block still pays the miner");
+    // From `H_PQ` the template never builds a legacy coinbase — the reward is
+    // the PQ one, and a legacy fee has nobody to claim it — so the surviving
+    // rule is the contents check. It is applied to this body with and without
+    // a coinbase that claims the fee.
+    let body = Transaction::aggregate(&[tx.clone()]).unwrap();
+    let template = build_template(&after, &chain.timestamps, &[], &alice.address(), None).unwrap();
+    let (cb, _) =
+        super::mw::build_coinbase_with(&[(alice.address(), fee)], [0u8; 32]).unwrap();
     cb.verify_sum(fee).expect("the coinbase claims the fees");
-    validate_block_contents(&template.batch, after.height, false, block_reward(after.height), None).unwrap();
+    let mut paying = template.batch.clone();
+    paying.body = body;
+    paying.coinbase = Some(cb);
+    paying.state_root =
+        apply_body(&after, &paying.body, paying.coinbase.as_ref(), 0).unwrap().state_root();
+    validate_block_contents(&paying, after.height, false, block_reward(after.height), None).unwrap();
 
     // Dropping the coinbase would burn the fee, and is rejected.
-    let mut stripped = template.batch.clone();
-    stripped.coinbase = None;
-    assert!(validate_block_contents(&stripped, after.height, true, block_reward(after.height), None).is_err());
+    paying.coinbase = None;
+    assert!(validate_block_contents(&paying, after.height, false, block_reward(after.height), None).is_err());
 
     // The chain itself is unaffected at ordinary heights.
     chain.mine(&[tx], &alice.address()).unwrap();

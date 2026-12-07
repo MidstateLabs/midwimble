@@ -11,7 +11,10 @@ use super::bond::{
     BONDED_MINING_FROM,
 };
 use super::extension::create_extension_at;
-use super::lact::tx::LactTx;
+use super::lact::coin::Coin;
+use super::lact::stealth::PqAddress;
+use super::lact::tx::{LactTx, PayRef};
+use super::lact::{LactContext, RngCore};
 use super::mw::{build_coinbase_with, PayoutReceipt, StealthAddress, Transaction};
 use super::relay::{
     MidstateHeaders, Relay, RelayFeed, RelayHeaders, RELAY_MAX_FUTURE, RELAY_WEIGHT_PER_HEADER,
@@ -470,7 +473,13 @@ pub fn build_template_relayed(
     if height == 0 {
         bail!("genesis is not mined");
     }
-    if payouts.is_empty() || payouts.len() > crate::core::mw::crypto::MAX_GROUP_OUTPUTS {
+    // From activation the reward is minted by the PQ coinbase the payload
+    // carries, and a legacy coinbase is invalid (`Turnstile::check_legacy_body`),
+    // so no legacy payout is built — the caller's addresses are irrelevant.
+    let legacy_reward = !crate::core::turnstile::Turnstile::default().exits_only(height);
+    if legacy_reward
+        && (payouts.is_empty() || payouts.len() > crate::core::mw::crypto::MAX_GROUP_OUTPUTS)
+    {
         bail!(
             "a coinbase pays 1..={} addresses",
             crate::core::mw::crypto::MAX_GROUP_OUTPUTS
@@ -488,9 +497,16 @@ pub fn build_template_relayed(
 
     let body = Transaction::aggregate(txs)?;
     let fees = body.fee()?;
-    let amount = block_reward(height)
-        .checked_add(fees)
-        .ok_or_else(|| anyhow!("reward overflow"))?;
+    let amount = if legacy_reward {
+        block_reward(height)
+            .checked_add(fees)
+            .ok_or_else(|| anyhow!("reward overflow"))?
+    } else {
+        // The PQ coinbase mints the reward, and it must be exactly the
+        // schedule's figure: a legacy fee or reward here would have no one to
+        // claim it.
+        0
+    };
     // After the last coin is issued, a block with no fees pays nobody and
     // carries no coinbase at all (`state::validate_block_contents`).
     let (coinbase, receipts) = if amount == 0 {
@@ -701,12 +717,18 @@ pub fn build_template_relayed(
     // remainder is burned, so the coinbase paid above -- which claimed the
     // whole scheduled reward -- has to be paid again at the lower figure, or
     // the chain rejects this producer's own block.
-    let subsidy = crate::core::bond::subsidy_for(signer, window, &bonds_after, height, timestamp);
+    let subsidy = if legacy_reward {
+        crate::core::bond::subsidy_for(signer, window, &bonds_after, height, timestamp)
+    } else {
+        // Rewards are PQ-only from activation; the legacy half mints nothing
+        // (`state::apply_batch` computes the same zero).
+        0
+    };
     // Re-pay the coinbase at the tapered figure. It can only ever shrink (a
     // smaller total drops payouts, never adds them), so the block cannot
     // outgrow the room the relay was chosen for: a lighter coinbase leaves
     // headers unrelayed, never a block over weight.
-    let (coinbase, receipts) = if subsidy == block_reward(height) {
+    let (coinbase, receipts) = if !legacy_reward || subsidy == block_reward(height) {
         (coinbase, receipts)
     } else {
         let amount = subsidy
@@ -808,6 +830,79 @@ pub fn build_template_relayed_with_lact(
     let (template, receipts) =
         build_template_relayed(state, previous_timestamps, txs, payouts, extra, timestamp, bond, feed)?;
     Ok((template.with_lact(lact_txs)?, receipts))
+}
+
+/// The PQ reward coinbase a block at `height` must carry, paying `to` exactly
+/// the scheduled reward.
+///
+/// # Postconditions
+/// - `Ok(Some(cb))` with `cb.kind == LactKind::Coinbase` and
+///   `cb.header.v_in == block_reward(height)`, built under `ctx`.
+/// - `Ok(None)` once issuance has ended (`block_reward == 0`), where
+///   validation asks for no coinbase either.
+/// - `Err` if the coin cannot be created or the transaction built.
+pub fn pq_coinbase(
+    ctx: &LactContext,
+    height: u64,
+    to: &PqAddress,
+    rng: &mut impl RngCore,
+) -> Result<Option<LactTx>> {
+    let total = block_reward(height);
+    if total == 0 {
+        return Ok(None);
+    }
+    let (coin, opening) =
+        Coin::create(ctx, total, rng).map_err(|e| anyhow!("PQ coinbase coin: {e}"))?;
+    let tx = LactTx::coinbase(
+        ctx,
+        total,
+        &PayRef {
+            coin: &coin,
+            opening: &opening,
+            to,
+        },
+        rng,
+    )
+    .map_err(|e| anyhow!("PQ coinbase: {e}"))?;
+    Ok(Some(tx))
+}
+
+/// The PQ payload a block at or after `H_PQ` carries: the reward coinbase
+/// first, then as many of `rest` as the per-block budget holds.
+///
+/// # Preconditions
+/// - `height >= H_PQ` (the block is judged by the exit-only turnstile).
+///
+/// # Postconditions
+/// - The returned payload is non-empty whenever `block_reward(height) > 0`, and
+///   its first transaction is the coinbase validation demands.
+/// - At most [`MAX_LACT_TXS_PER_BLOCK`] transactions and
+///   [`MAX_LACT_BLOCK_BYTES`] bytes; `rest` keeps its order.
+pub fn pq_payload(
+    ctx: &LactContext,
+    height: u64,
+    to: &PqAddress,
+    rest: Vec<LactTx>,
+    rng: &mut impl RngCore,
+) -> Result<Vec<LactTx>> {
+    let mut txs = Vec::new();
+    let mut bytes = 0u64;
+    if let Some(cb) = pq_coinbase(ctx, height, to, rng)? {
+        bytes = cb.wire_len() as u64;
+        txs.push(cb);
+    }
+    for tx in rest {
+        if txs.len() >= MAX_LACT_TXS_PER_BLOCK {
+            break;
+        }
+        let len = tx.wire_len() as u64;
+        if bytes.saturating_add(len) > MAX_LACT_BLOCK_BYTES {
+            continue;
+        }
+        bytes = bytes.saturating_add(len);
+        txs.push(tx);
+    }
+    Ok(txs)
 }
 
 #[cfg(test)]

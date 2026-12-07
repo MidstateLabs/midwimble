@@ -943,9 +943,21 @@ fn apply_batch_internal(
     let is_genesis = height == 0;
 
     // 0. The turnstile's phase gates. Before activation this is a no-op, which
-    //    is what keeps every historical block judged by exactly the rules it was
-    //    mined under.
+    //    is what keeps every historical block judged by exactly the rules it
+    //    was mined under.
     turns.check_legacy_body(batch, height)?;
+
+    // 0b. From activation the reward is minted by the PQ coinbase the payload
+    //     carries (`validate_lact_contents_with_burns`), and `pq_root` is
+    //     `None` exactly for a block with no PQ payload. Accepting one here
+    //     would let a producer mine empty blocks that claim nothing, freezing
+    //     issuance while every other rule still passes.
+    if turns.exits_only(height) && pq_root.is_none() && block_reward(height) > 0 {
+        bail!(
+            "block {height} pays no PQ coinbase; from {} the reward is PQ-only",
+            turns.h_pq
+        );
+    }
 
     // 1. Parent linkage.
     if batch.prev_midstate != state.mw_midstate {

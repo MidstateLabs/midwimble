@@ -1477,3 +1477,168 @@ fn a_queued_bundle_lands_whole() {
     assert!(pool.is_empty());
 }
 
+
+// ── Mining across activation (production template + real work) ────────────
+//
+// `fast-mining` keeps the genesis target at 16 bits, so `mine_blocking_lact`
+// finds a real proof in a handful of attempts. What these tests pin is the
+// production path: `build_template_relayed` builds the legacy half, `pq_payload`
+// attaches the coinbase, and `apply_lact_batch` validates the sealed block for
+// real — proof of work included.
+#[cfg(feature = "fast-mining")]
+mod across_activation {
+    use super::*;
+    use crate::core::lact::burn::BurnNote;
+    use crate::core::lact::tx::LactKind;
+    use crate::core::lact::wallet::LactWallet;
+    use crate::core::mw::builder::Spendable;
+    use crate::core::state::apply_lact_batch;
+    use crate::core::template::pq_payload;
+    use crate::core::turnstile::H_PQ;
+
+    /// A chain sitting on the genesis schedule at `H_PQ - 2`, holding one
+    /// legacy coin the migration burns. Stamping each block a minute after the
+    /// last is what ASERT reads as on time, so every target stays at the easy
+    /// fast-mining one and real work costs a handful of attempts.
+    fn chain_before_activation() -> (LactContext, State, Vec<u64>, LactUtxoSet, Spendable) {
+        let (ctx, mut state, _ts, lact, coin) = turnstile_fixture();
+        state.height = H_PQ - 2;
+        state.timestamp = GENESIS_TIMESTAMP + (H_PQ - 3) * TARGET_BLOCK_TIME;
+        state.target = GENESIS_TARGET;
+        let ts = vec![state.timestamp; MEDIAN_TIME_PAST_WINDOW];
+        (ctx, state, ts, lact, coin)
+    }
+
+    /// Builds the next block from the production template, mines it for real
+    /// and applies it through full validation.
+    fn mine_and_apply(
+        state: &mut State,
+        lact: &mut LactUtxoSet,
+        ts: &mut Vec<u64>,
+        ctx: &LactContext,
+        pq_addr: &PqAddress,
+        burn: Option<crate::core::mw::transaction::Transaction>,
+        pq: Vec<LactTx>,
+    ) -> LactBatch {
+        let height = state.height;
+        let exits_only = crate::core::turnstile::Turnstile::default().exits_only(height);
+        let payouts: Vec<(crate::core::mw::stealth::StealthAddress, u64)> = if exits_only {
+            Vec::new()
+        } else {
+            vec![(WalletKeys::random().address(), 1)]
+        };
+        let txs: Vec<crate::core::mw::transaction::Transaction> = burn.into_iter().collect();
+        let stamp = ts.last().copied().unwrap_or(state.timestamp) + TARGET_BLOCK_TIME;
+        let (template, _) = build_template_relayed(
+            state,
+            ts,
+            &txs,
+            &payouts,
+            [0u8; 32],
+            Some(stamp),
+            None,
+            None,
+        )
+        .expect("template");
+        assert_eq!(
+            template.batch.coinbase.is_none(),
+            exits_only,
+            "no legacy coinbase is built from activation on"
+        );
+        let mut rng = TestRng {
+            state: 0xA5A5_0000 + height,
+        };
+        let template = if exits_only {
+            let payload = pq_payload(ctx, height, pq_addr, pq, &mut rng).expect("payload");
+            template.with_lact(payload).expect("payload accepted")
+        } else {
+            template
+        };
+        let block = template.mine_blocking_lact();
+        apply_lact_batch(state, lact, &block, ts).expect("the block validates");
+        ts.push(block.batch.timestamp);
+        block
+    }
+
+    #[test]
+    fn a_migration_and_the_reward_cross_activation_without_a_restart() {
+        let (ctx, mut state, mut ts, mut lact, coin) = chain_before_activation();
+        let (miner_address, _) = wallet(77);
+        let (recipient, _) = wallet(78);
+
+        // Two legacy blocks: the reward is still a legacy coinbase.
+        let below = mine_and_apply(
+            &mut state, &mut lact, &mut ts, &ctx, &miner_address, None, Vec::new(),
+        );
+        assert!(below.batch.coinbase.is_some(), "a legacy coinbase below activation");
+        assert_eq!(state.height, H_PQ - 1);
+        mine_and_apply(&mut state, &mut lact, &mut ts, &ctx, &miner_address, None, Vec::new());
+        assert_eq!(state.height, H_PQ);
+
+        // Activation: the burn goes into the body and its mint into the
+        // payload, behind the reward coinbase.
+        let (burn, note) = burn_transaction(&coin, coin.value, &recipient, &WalletKeys::random().address());
+        let burn_ref = note.output().expect("burn output").commitment;
+        let mut rng = TestRng { state: 0x5EED };
+        let mint = mint_tx(
+            &ctx,
+            coin.value,
+            burn_ref,
+            BurnNote::recipient_of(&recipient),
+            &recipient,
+            &recipient,
+            &mut rng,
+        );
+        let first_pq = mine_and_apply(
+            &mut state, &mut lact, &mut ts, &ctx, &miner_address, Some(burn), vec![mint],
+        );
+        assert_eq!(first_pq.txs.len(), 2, "the coinbase and the mint");
+        let coinbase = &first_pq.txs[0];
+        assert_eq!(coinbase.kind, LactKind::Coinbase);
+        assert_eq!(coinbase.header.v_in, block_reward(H_PQ));
+
+        // The coinbase is credited to the miner's PQ address and the mint to
+        // the recipient's, both through the wallet's own scan.
+        let mut miner = LactWallet::from_seed_with_context(ctx.clone(), [77u8; 32], 1);
+        assert_eq!(miner.scan_tx(coinbase).expect("scan").received, 1);
+        assert_eq!(miner.balance(), block_reward(H_PQ));
+        let mut payee = LactWallet::from_seed_with_context(ctx.clone(), [78u8; 32], 1);
+        assert_eq!(payee.scan_tx(&first_pq.txs[1]).expect("scan").received, 1);
+        assert_eq!(payee.balance(), coin.value, "the whole burn, no change");
+        assert!(
+            lact.contains(&output_outpoint(&first_pq.txs[1].id().expect("id"), 0)),
+            "the mint's output is in the PQ set"
+        );
+
+        // And one block past activation, with nothing queued: the coinbase alone.
+        let second_pq = mine_and_apply(
+            &mut state, &mut lact, &mut ts, &ctx, &miner_address, None, Vec::new(),
+        );
+        assert_eq!(second_pq.txs.len(), 1);
+        assert_eq!(second_pq.txs[0].header.v_in, block_reward(H_PQ + 1));
+        assert!(second_pq.batch.coinbase.is_none());
+    }
+
+    /// The bypass this release closes: from activation a block with no PQ
+    /// payload is refused even when its legacy half is empty.
+    #[test]
+    fn a_payload_less_block_is_refused_from_activation() {
+        let (_, mut state, _, mut lact, _coin) = chain_before_activation();
+        state.height = H_PQ;
+        state.timestamp = GENESIS_TIMESTAMP + (H_PQ - 1) * TARGET_BLOCK_TIME;
+        state.target = GENESIS_TARGET;
+        let ts = vec![state.timestamp; MEDIAN_TIME_PAST_WINDOW];
+
+        let stamp = state.timestamp + TARGET_BLOCK_TIME;
+        let (template, _) =
+            build_template_relayed(&state, &ts, &[], &[], [0u8; 32], Some(stamp), None, None)
+                .expect("template");
+        let block = template.mine_blocking_lact();
+        let err = apply_lact_batch(&mut state, &mut lact, &block, &ts)
+            .expect_err("no PQ coinbase, no block");
+        assert!(
+            format!("{err:#}").contains("pays no PQ coinbase"),
+            "expected the missing coinbase to be named, got: {err:#}"
+        );
+    }
+}

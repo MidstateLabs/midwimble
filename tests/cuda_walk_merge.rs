@@ -85,6 +85,7 @@ async fn merged_mining_pauses_between_the_switches_and_resumes_on_the_gpus() {
         midwimble_rpc: mw_rpc,
         midstate_address: [7; 32],
         midwimble_address: WalletKeys::random().address(),
+        pq_address: None,
         threads: 1,
         coinbase_log: log_dir.path().join("coinbase.jsonl"),
         refresh: Duration::from_secs(5),

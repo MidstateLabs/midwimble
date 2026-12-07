@@ -42,7 +42,9 @@ use crate::core::auxpow::verify_pow_near;
 use crate::core::filter::CompactFilter;
 use crate::core::lact::ledger::LactUtxoSet;
 use crate::core::lact::mempool::LactMempool;
+use crate::core::lact::stealth::PqAddress;
 use crate::core::lact::tx::LactTx;
+use crate::core::lact::LactContext;
 use crate::core::mw::{Context, StealthAddress, Transaction};
 use crate::core::orphan::{
     orphan_template, orphanable_run, OrphanBase, MAX_ORPHAN_DEPTH,
@@ -136,6 +138,10 @@ pub struct NodeConfig {
     pub listen: Multiaddr,
     pub bootstrap: Vec<Multiaddr>,
     pub mine_to: Option<StealthAddress>,
+    /// The `mwpq1…` address rewards pay from `H_PQ` on. `mine_to` is the
+    /// legacy payout used below activation; with both set a producer keeps
+    /// mining across the height with no restart.
+    pub mine_to_pq: Option<PqAddress>,
     /// Mining threads; 0 means all cores.
     pub mining_threads: usize,
     /// Publish/discover through the public IPFS DHT (see `network/amino.rs`).
@@ -203,6 +209,7 @@ impl NodeConfig {
             listen,
             bootstrap: Vec::new(),
             mine_to: None,
+            mine_to_pq: None,
             mining_threads: 0,
             amino: false,
             public_address: None,
@@ -321,6 +328,12 @@ pub enum Command {
     /// What a PQ template should carry right now: at most this many
     /// transactions within this many bytes.
     LactSelect(usize, u64, oneshot::Sender<Vec<LactTx>>),
+    /// The PQ payload a block at or after `H_PQ` must carry: the reward
+    /// coinbase paying `payout`, then queued migrations and PQ transactions.
+    PqPayload {
+        payout: PqAddress,
+        reply: oneshot::Sender<Result<Vec<LactTx>>>,
+    },
 }
 
 /// One PQ transaction a pool holds, as the RPC lists it.
@@ -389,7 +402,7 @@ impl Default for LactView {
     fn default() -> Self {
         LactView {
             tip: 0,
-            utxos: Arc::new(LactUtxoSet::lab()),
+            utxos: Arc::new(LactUtxoSet::new(LactContext::network())),
             mempool: Vec::new(),
             mempool_bytes: 0,
             peers: 0,
@@ -570,6 +583,21 @@ impl NodeHandle {
             .send(Command::LactSelect(max_txs, max_bytes, back))
             .map_err(|_| anyhow!("node stopped"))?;
         rx.await.map_err(|_| anyhow!("node stopped"))
+    }
+
+    /// The PQ payload a template at or after `H_PQ` must carry: the reward
+    /// coinbase paying `payout`, then the queued migration mints and PQ
+    /// transactions that fit.
+    ///
+    /// Exists so `/mining/template`, `/lact/template` and `/merge/job` build
+    /// the payload from the same node state the miner would, rather than from
+    /// a mempool view that could disagree with the template's height.
+    pub async fn pq_payload(&self, payout: PqAddress) -> Result<Vec<LactTx>> {
+        let (back, rx) = oneshot::channel();
+        self.commands
+            .send(Command::PqPayload { payout, reply: back })
+            .map_err(|_| anyhow!("node stopped"))?;
+        rx.await.map_err(|_| anyhow!("node stopped"))?
     }
 
     pub fn storage(&self) -> &Storage {
@@ -999,6 +1027,9 @@ pub struct Node {
     mining_lact: Vec<LactTx>,
     /// Migration pairs waiting for a block, held whole.
     migration_pool: crate::core::lact::migration::MigrationPool,
+    /// Whether this producer has already said it has no `--mine-to-pq` and so
+    /// stops at activation; keeps the tick from repeating the warning.
+    warned_no_pq_payout: bool,
     /// PQ payload requests in flight, by the height asked for, so a response
     /// that arrives during sync is stored where the chunk will look.
     lact_requests: HashMap<OutboundRequestId, u64>,
@@ -1162,7 +1193,11 @@ impl Node {
         // PQ block yet. Its pool verifies against the same context, so a
         // snapshot from another network is refused at load rather than
         // producing commitments that never match.
-        let lact = Arc::new(storage.load_lact_utxos()?.unwrap_or_else(LactUtxoSet::lab));
+        let lact = Arc::new(
+            storage
+                .load_lact_utxos()?
+                .unwrap_or_else(|| LactUtxoSet::new(LactContext::network())),
+        );
         let lact_pool = LactMempool::new(lact.context().clone());
         let lact_view = Arc::new(RwLock::new(LactView {
             tip: state.height,
@@ -1239,6 +1274,7 @@ impl Node {
             lact_tx_replies: HashMap::new(),
             mining_lact: Vec::new(),
             migration_pool: crate::core::lact::migration::MigrationPool::new(),
+            warned_no_pq_payout: false,
             lact_requests: HashMap::new(),
             reorg_cache: ReorgCache::default(),
             stem_pool: HashMap::new(),
@@ -1367,7 +1403,10 @@ impl Node {
                     // payload lands; this is what picks it up when nothing else
                     // arrives to trigger it.
                     self.try_apply_next();
-                    if self.config.mine_to.is_some() && !self.miner.is_running() && !self.chain_syncing() {
+                    if (self.config.mine_to.is_some() || self.config.mine_to_pq.is_some())
+                        && !self.miner.is_running()
+                        && !self.chain_syncing()
+                    {
                         self.refresh_mining();
                     }
                     self.publish_info();
@@ -1713,6 +1752,19 @@ impl Node {
                     self.lact_pool.select_for_block(max_txs, max_bytes)
                 };
                 let _ = reply.send(txs);
+            }
+            Command::PqPayload { payout, reply } => {
+                let turns = crate::core::turnstile::Turnstile::default();
+                let mints: Vec<LactTx> = self
+                    .migration_pool
+                    .select_for_block(
+                        turns.burn_budget(self.state.height),
+                        self.state.legacy_pool_remaining,
+                    )
+                    .into_iter()
+                    .map(|b| b.mint.clone())
+                    .collect();
+                let _ = reply.send(self.pq_payload_for(self.state.height, &payout, mints));
             }
             Command::Shutdown => {}
         }
@@ -3124,6 +3176,33 @@ impl Node {
         }
         self.lact_pool
             .select_for_block(MAX_LACT_TXS_PER_BLOCK, MAX_LACT_BLOCK_BYTES)
+    }
+
+    /// The PQ payload a template at `height` must carry from activation: the
+    /// reward coinbase paying `payout`, then `rest` (the migration mints this
+    /// body carries) and the queued PQ transactions, within the block budget.
+    ///
+    /// # Postconditions
+    /// - `Err` when the PQ ledger is not in step with the chain: a coinbase
+    ///   built against a stale context would never verify, so the producer
+    ///   refuses the block instead.
+    fn pq_payload_for(
+        &self,
+        height: u64,
+        payout: &PqAddress,
+        rest: Vec<LactTx>,
+    ) -> Result<Vec<LactTx>> {
+        if let Some(why) = self.lact_ready() {
+            bail!("the PQ ledger is not ready: {why}");
+        }
+        let mut rest = rest;
+        rest.extend(
+            self.lact_pool
+                .select_for_block(MAX_LACT_TXS_PER_BLOCK, MAX_LACT_BLOCK_BYTES),
+        );
+        let ctx = self.lact.context().clone();
+        let mut rng = crate::core::lact::wallet::SystemRng;
+        crate::core::template::pq_payload(&ctx, height, payout, rest, &mut rng)
     }
 
     fn push_light_tip(&mut self, batch: &Batch) {
@@ -5002,10 +5081,31 @@ impl Node {
     // ── Mining ──────────────────────────────────────────────────────────
 
     fn refresh_mining(&mut self) {
-        let Some(payout) = self.config.mine_to else {
+        let turns = crate::core::turnstile::Turnstile::default();
+        let exits_only = turns.exits_only(self.state.height);
+        if self.config.mine_to.is_none() && self.config.mine_to_pq.is_none() {
             self.miner.stop();
             return;
-        };
+        }
+        if !exits_only && self.config.mine_to.is_none() {
+            // Below activation the reward is a legacy coinbase, so a PQ
+            // address alone has nothing to pay.
+            self.miner.stop();
+            return;
+        }
+        if exits_only && self.config.mine_to_pq.is_none() {
+            if !self.warned_no_pq_payout {
+                self.warned_no_pq_payout = true;
+                tracing::warn!(
+                    "mining stopped at block {}: from {} rewards are paid in PQ only, and no \
+                     --mine-to-pq is configured",
+                    self.state.height,
+                    turns.h_pq
+                );
+            }
+            self.miner.stop();
+            return;
+        }
         if self.chain_syncing()
             || self.state.height == 0
             || self.last_tip_change.elapsed() < self.config.min_block_interval
@@ -5019,14 +5119,21 @@ impl Node {
         // (taking room from transactions) until the chain has it, as do the
         // midstate headers the relay lacks.
         let bond = self.mining_bond.read().expect("mining bond lock poisoned").clone();
-        let payouts = [(payout, 1u64)];
+        // The legacy payout is irrelevant from activation (no legacy coinbase
+        // is built), so an empty list is what the PQ-only block passes.
+        let payouts: Vec<(StealthAddress, u64)> =
+            self.config.mine_to.map(|a| vec![(a, 1u64)]).unwrap_or_default();
         let pool = self.mempool.candidates();
         let feed = self.relay_feed.read().expect("relay feed lock poisoned");
         // Past a run of other producers' over-cap blocks, on the block before
         // it, while a block of ours there would count in full and outweigh
         // the tip (`core::orphan`). Whether it would is the same for every
         // template on this tip, so a refusal holds until the tip moves.
-        let base = self.orphan.base.clone().filter(|_| !self.orphan.declined);
+        let base = self.orphan.base.clone().filter(|_| !self.orphan.declined).filter(|b| {
+            // A PQ-only producer has no legacy payout, so it cannot build the
+            // pre-activation block an orphan replacement below `H_PQ` needs.
+            self.config.mine_to.is_some() || turns.exits_only(b.height())
+        });
         let orphaning = base.as_ref().and_then(|b| {
             orphan_template(b, &pool, &payouts, [0u8; 32], bond.as_ref(), Some(&feed))
         });
@@ -5039,7 +5146,15 @@ impl Node {
                 let state = &self.state;
                 let timestamps: &[u64] = self.timestamps.make_contiguous();
                 let budget = transaction_budget(state, payouts.len(), bond.as_ref(), Some(&feed));
-                let mut txs = select_transactions(&pool, state.height, budget);
+                // From activation the legacy pool is exit-only: anything but a
+                // turnstile burn is invalid, so nothing from the legacy
+                // mempool is selected and only the migrations (which burn)
+                // ride along.
+                let mut txs = if exits_only {
+                    Vec::new()
+                } else {
+                    select_transactions(&pool, state.height, budget)
+                };
                 // A migration rides whole or not at all: its burn goes into this
                 // body only because its mint goes into the payload below.
                 let gates = crate::core::turnstile::Turnstile::default();
@@ -5087,14 +5202,36 @@ impl Node {
         drop(feed);
         match template {
             Ok(t) => {
-                // PQ payload, when the pool has any: the template's mining hash
-                // then commits to it, and the miner's block is handed back with
-                // it attached. Empty is the byte-identical legacy template.
-                let mut lact_txs = self.lact_template_payload();
-                // The other half of each selected migration. `with_lact` checks
-                // every mint against the burns the body now carries, so a pair
-                // that no longer matches fails here rather than in a block.
-                lact_txs.extend(migrations.into_iter().map(|m| m.mint));
+                // From activation a block must lead its PQ payload with the
+                // reward coinbase, so the payload is built for the template's
+                // own height (an orphaned template can build below it) and the
+                // migrations chosen for this body follow it. Before activation
+                // the payload is the queued PQ transactions, unchanged.
+                let height = t.height;
+                let template_exits_only = turns.exits_only(height);
+                let lact_txs = if template_exits_only {
+                    let Some(payout_pq) = self.config.mine_to_pq.clone() else {
+                        self.miner.stop();
+                        return;
+                    };
+                    let mints: Vec<LactTx> = migrations.iter().map(|m| m.mint.clone()).collect();
+                    match self.pq_payload_for(height, &payout_pq, mints) {
+                        Ok(txs) => txs,
+                        Err(e) => {
+                            tracing::error!("Cannot build this block's PQ coinbase: {e:#}");
+                            self.mining_lact.clear();
+                            return;
+                        }
+                    }
+                } else {
+                    let mut txs = self.lact_template_payload();
+                    // The other half of each selected migration. `with_lact`
+                    // checks every mint against the burns the body now
+                    // carries, so a pair that no longer matches fails here
+                    // rather than in a block.
+                    txs.extend(migrations.into_iter().map(|m| m.mint));
+                    txs
+                };
                 let t = if lact_txs.is_empty() {
                     self.mining_lact.clear();
                     t

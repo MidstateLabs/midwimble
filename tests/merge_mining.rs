@@ -80,6 +80,7 @@ async fn one_search_mines_both_chains() {
         midwimble_rpc: a.rpc.clone(),
         midstate_address: [7; 32],
         midwimble_address: keys.address(),
+        pq_address: None,
         threads: 1,
         coinbase_log: log_dir.path().join("coinbase.jsonl"),
         refresh: Duration::from_secs(5),
