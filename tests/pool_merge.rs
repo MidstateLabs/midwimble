@@ -243,3 +243,116 @@ async fn a_pool_mines_midwimble_with_its_midstate_search() {
     assert_eq!(block.registrations.len(), 1, "block 1 registers the bond");
     assert_eq!(state.bonds.len(), 1);
 }
+
+/// From activation a merged job pays a single PQ coinbase: `/merge/job` takes
+/// the drawn winner's address, and `/merge/found` seals the block *with* its
+/// payload instead of dropping it.
+///
+/// The chain starts from a snapshot at `H_PQ` ([`support::seeded`]): 87,000
+/// blocks is more than a test can mine, and the activation branch is the point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_pool_mines_pq_blocks_from_activation() {
+    use midwimble::core::lact::stealth::MasterSeed;
+    use midwimble::core::lact::tx::LactKind;
+    use midwimble::core::lact::wallet::LactWallet;
+    use midwimble::core::lact::LactContext;
+    use midwimble::core::turnstile::H_PQ;
+    use midwimble::core::types::block_reward;
+
+    let dir = tempfile::tempdir().unwrap();
+    seeded::seed_at_activation(dir.path()).expect("a chain seeded at H_PQ");
+    let mut config = NodeConfig::new(
+        dir.path().join("node"),
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+    );
+    config.poll_interval = Duration::from_millis(200);
+    let (node, handle) = Node::new(config).await.unwrap();
+    let _node = tokio::spawn(node.run());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let midwimble_rpc = listener.local_addr().unwrap().to_string();
+    tokio::spawn(midwimble::rpc::serve_on(handle.clone(), listener));
+    let (midstate_rpc, _mock) = start_mock_midstate().await;
+
+    let seed = [0x51u8; 32];
+    let payout = MasterSeed::from_bytes(seed).address();
+
+    let found = tokio::task::spawn_blocking(move || {
+        let mw = RpcClient::new(midwimble_rpc);
+        let ms = RpcClient::new(midstate_rpc);
+
+        // 1. Ask what to commit to, naming the drawn winner's PQ address.
+        let job = mw
+            .post(
+                "/merge/job",
+                &json!({ "payouts": [], "payout_pq": payout.encode() }),
+            )
+            .expect("/merge/job");
+        assert_eq!(job["height"], json!(H_PQ), "{job}");
+        let commitment = hex32(&job["commitment"]);
+        let target = hex32(&job["target"]);
+        let algo = PowAlgo::from_name(job["pow"].as_str().expect("pow")).expect("a known proof");
+
+        // 2. The midstate coinbase the pool would build, commitment last.
+        let values = midwimble::merge_mine::decompose_value(REWARD);
+        let commit_index = values.len() - 1;
+        let coinbase: Vec<Value> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let salt = if i == commit_index {
+                    commitment
+                } else {
+                    hash(&(i as u64).to_le_bytes())
+                };
+                json!({
+                    "address": hex::encode([0x22u8; 32]),
+                    "value": v,
+                    "salt": hex::encode(salt),
+                })
+            })
+            .collect();
+        let tpl = ms
+            .post("/block_template", &json!({ "coinbase": coinbase }))
+            .expect("/block_template");
+        let parent_mining_hash = bytes32(&tpl["mining_midstate"]).unwrap();
+
+        // 3. One search; the parent proof carries the midwimble block.
+        let (nonce, final_hash) = (0u64..)
+            .find_map(|nonce| {
+                let ext = create_extension_with(algo, parent_mining_hash, nonce);
+                (ext.final_hash < target).then_some((nonce, ext.final_hash))
+            })
+            .expect("a nonce below the target");
+        mw.post(
+            "/merge/found",
+            &json!({
+                "mining_hash": job["mining_hash"],
+                "batch_template": tpl["batch_template"],
+                "commit_index": commit_index,
+                "nonce": nonce,
+                "final_hash": hex::encode(final_hash),
+            }),
+        )
+        .expect("/merge/found")
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(found["accepted"], true, "{found}");
+    assert_eq!(found["merged_mined"], true, "{found}");
+    assert_eq!(handle.state().height, H_PQ + 1, "the block applied");
+
+    // The stored block carries a single PQ coinbase minting the schedule's
+    // reward, and it pays the address the job named.
+    let block = handle
+        .storage()
+        .load_lact_batch(H_PQ)
+        .unwrap()
+        .expect("the block's payload is stored");
+    assert_eq!(block.txs.len(), 1, "the coinbase alone");
+    assert_eq!(block.txs[0].kind, LactKind::Coinbase);
+    assert_eq!(block.txs[0].header.v_in, block_reward(H_PQ));
+    let mut wallet = LactWallet::from_seed_with_context(LactContext::network(), seed, 1);
+    assert_eq!(wallet.scan_tx(&block.txs[0]).expect("scan").received, 1);
+    assert_eq!(wallet.balance(), block_reward(H_PQ));
+}

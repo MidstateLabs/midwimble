@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "fast-mining")]
+mod support;
+
 async fn wait_until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while !cond() {
@@ -76,6 +79,7 @@ async fn pool_pays_auditing_miners() {
     let pool_stats = Arc::new(PoolStats::default());
     let cfg = PoolConfig {
         pool_address: operator.address(),
+        pq_address: None,
         node_rpc: rpc.clone(),
         stratum_bind: format!("127.0.0.1:{stratum_port}").parse().unwrap(),
         api_bind: format!("127.0.0.1:{api_port}").parse().unwrap(),
@@ -109,6 +113,7 @@ async fn pool_pays_auditing_miners() {
         let cfg = PoolMinerConfig {
             pool,
             view: keys.view_only(),
+            pq_address: None,
             worker: name.to_string(),
             threads: 1,
             spot_checks: 4,
@@ -210,4 +215,123 @@ async fn pool_pays_auditing_miners() {
             midwimble::pool::bind_extra(&commitment, &finder)
         );
     }
+}
+
+/// A pool at activation: the node serves a template whose reward is a single
+/// PQ coinbase, the pool draws one eligible owner, and the block — submitted
+/// with its payload — applies and credits that owner.
+///
+/// The chain starts from a snapshot at `H_PQ` ([`support::seeded`]): the
+/// activation branch only runs from there, and 87,000 blocks is more than a
+/// test can mine.
+#[cfg(feature = "fast-mining")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pool_pays_a_drawn_pq_winner_from_activation() {
+    use midwimble::core::lact::stealth::MasterSeed;
+    use midwimble::core::lact::wallet::LactWallet;
+    use midwimble::core::lact::LactContext;
+    use midwimble::core::turnstile::H_PQ;
+    use midwimble::core::types::block_reward;
+
+    use crate::support::seeded;
+
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_test_writer()
+        .try_init();
+
+    let dir = tempfile::tempdir().unwrap();
+    seeded::seed_at_activation(dir.path()).expect("a chain seeded at H_PQ");
+    let mut config = NodeConfig::new(
+        dir.path().join("node"),
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+    );
+    config.poll_interval = Duration::from_millis(200);
+    let (node, handle) = Node::new(config).await.unwrap();
+    tokio::spawn(node.run());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc = listener.local_addr().unwrap().to_string();
+    tokio::spawn(midwimble::rpc::serve_on(handle.clone(), listener));
+
+    let operator_seed = [0x41u8; 32];
+    let miner_seed = [0x42u8; 32];
+    let operator_pq = MasterSeed::from_bytes(operator_seed).address();
+    let operator = WalletKeys::random();
+    let stratum_port = free_port();
+    let api_port = free_port();
+    let pool_stats = Arc::new(PoolStats::default());
+    let cfg = PoolConfig {
+        pool_address: operator.address(),
+        pq_address: Some(operator_pq),
+        node_rpc: rpc.clone(),
+        stratum_bind: format!("127.0.0.1:{stratum_port}").parse().unwrap(),
+        api_bind: format!("127.0.0.1:{api_port}").parse().unwrap(),
+        api_public: None,
+        fee_percent: 2.0,
+        share_bits: 2,
+        share_interval: Duration::from_millis(200),
+        window_blocks: 2,
+        data_dir: dir.path().join("pool"),
+        poll_interval: Duration::from_millis(200),
+        stratum_tls: None,
+    };
+    tokio::spawn(run_pool(cfg, pool_stats.clone()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let keys = WalletKeys::random();
+    let miner_stats = Arc::new(PoolMinerStats::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let miner_cfg = PoolMinerConfig {
+        pool: format!("stratum+tcp://127.0.0.1:{stratum_port}"),
+        view: keys.view_only(),
+        pq_address: Some(MasterSeed::from_bytes(miner_seed).address()),
+        worker: "alice".to_string(),
+        threads: 1,
+        spot_checks: 2,
+        node: None,
+        tls_pin: None,
+    };
+    let (stop2, stats2) = (stop.clone(), miner_stats.clone());
+    tokio::spawn(async move {
+        if let Err(e) = run_pool_miner(miner_cfg, stop2, stats2).await {
+            eprintln!("miner: {e:#}");
+        }
+    });
+
+    wait_until("two blocks past activation", 120, || {
+        handle.state().height >= H_PQ + 2
+    })
+    .await;
+    stop.store(true, Ordering::Relaxed);
+    // The miner audited the dedicated PQ jobs, so the draw it checks passed.
+    assert!(miner_stats.audits_passed.load(Ordering::Relaxed) > 0);
+    assert_eq!(miner_stats.audits_failed.load(Ordering::Relaxed), 0);
+    assert!(pool_stats.blocks_found.load(Ordering::Relaxed) >= 1);
+
+    // Every block from activation carries exactly the reward coinbase, and it
+    // pays one of the two eligible owners — found with that owner's key.
+    let ctx = LactContext::network();
+    let mut operator_wallet = LactWallet::from_seed_with_context(ctx.clone(), operator_seed, 1);
+    let mut miner_wallet = LactWallet::from_seed_with_context(ctx.clone(), miner_seed, 1);
+    let mut paid = 0u64;
+    let tip = handle.state().height;
+    for h in H_PQ..tip {
+        let block = handle
+            .storage()
+            .load_lact_batch(h)
+            .unwrap()
+            .expect("a payload at activation");
+        assert_eq!(block.txs.len(), 1, "the coinbase alone");
+        assert_eq!(block.txs[0].header.v_in, block_reward(h));
+        for wallet in [&mut operator_wallet, &mut miner_wallet] {
+            let before = wallet.balance();
+            wallet.scan_tx(&block.txs[0]).expect("scan");
+            paid += wallet.balance() - before;
+        }
+    }
+    assert_eq!(
+        paid,
+        (H_PQ..tip).map(block_reward).sum::<u64>(),
+        "every block's reward reached an eligible owner"
+    );
 }

@@ -367,6 +367,16 @@ pub fn validate_lact_contents_with_burns(
         }
         match tx.kind {
             LactKind::Coinbase => {
+                // Before activation the reward is the legacy coinbase, and the
+                // PQ set has no way to account for a subsidy of its own: a PQ
+                // coinbase there would mint value beside the scheduled reward.
+                if !turns.exits_only(height) {
+                    bail!(
+                        "block {height} carries a PQ coinbase, but until {} the reward is the \
+                         legacy coinbase",
+                        turns.h_pq
+                    );
+                }
                 coinbases += 1;
                 if index != 0 {
                     bail!("a block's PQ coinbase must be its first PQ transaction");

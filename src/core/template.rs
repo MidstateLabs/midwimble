@@ -152,19 +152,24 @@ impl BlockTemplate {
 /// same bond, and its mining hash. Pools give each miner such a copy, binding
 /// its work to the miner: a nonce found for one copy is worthless for any
 /// other. Only the coinbase's `extra` and the signature change; outputs,
-/// state root and everything else stay as they were. A template without a
-/// coinbase (a block with nothing to claim) has nothing to bind and is
-/// returned unchanged.
+/// state root and everything else stay as they were.
+///
+/// A template with no legacy coinbase (from activation the reward is the PQ
+/// one, which has no `extra` to bind) has nothing to bind, but it may still
+/// need its bond signature: every registered bond's block must be signed, so
+/// the copy is re-signed even when there is no coinbase to patch.
 pub fn rebind(
     template: &BlockTemplate,
     extra: [u8; 32],
     bond: Option<&MinerBond>,
 ) -> Result<BlockTemplate> {
     let mut batch = template.batch.clone();
-    let Some(coinbase) = batch.coinbase.as_mut() else {
+    if let Some(coinbase) = batch.coinbase.as_mut() {
+        coinbase.extra = extra;
+    } else if template.batch.miner.is_none() && template.lact_txs.is_empty() {
+        // Nothing to bind and nothing to sign: the template is its own copy.
         return Ok(template.clone());
-    };
-    coinbase.extra = extra;
+    }
     if let Some(auth) = &template.batch.miner {
         let bond =
             bond.ok_or_else(|| anyhow!("the template is signed but no mining bond is configured"))?;
@@ -960,7 +965,7 @@ mod lact_template_tests {
         BlockTemplate {
             batch,
             mining_hash: [0x11; 32],
-            height: 1,
+            height: crate::core::turnstile::H_PQ,
             fees: 0,
             subsidy: 0,
             lact_txs: Vec::new(),
@@ -994,7 +999,7 @@ mod lact_template_tests {
     fn a_payload_folds_into_the_mining_hash_and_seals_as_a_lact_batch() {
         let ctx = LactContext::lab();
         let mut rng = TestRng { state: 9_001 };
-        let tx = pq_coinbase(&ctx, block_reward(1), &mut rng);
+        let tx = pq_coinbase(&ctx, block_reward(crate::core::turnstile::H_PQ), &mut rng);
 
         let legacy = template();
         let with = legacy

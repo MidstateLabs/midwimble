@@ -36,6 +36,16 @@
 //!   reward and no fees, once issuance has ended) has no coinbase to carry
 //!   the binding, so work on such a job is verified and submitted but
 //!   credited to nobody.
+//! * **From activation: a single-winner draw.** The reward is one PQ coinbase,
+//!   which pays one address, so from `H_PQ` the pool cannot split a block
+//!   between its miners. Instead it draws **one** winner by weight from the
+//!   owners that supplied an `mwpq1…` address (the operator's fee among them),
+//!   with the same committed, `prev_hash`-seeded draw ([`pq_draw`]), and asks
+//!   the node for that address as the block's `payout_pq`. Expected payout
+//!   stays proportional over many blocks; a job's copies are all the same
+//!   header, since a PQ coinbase has no `extra` to bind one — work is credited
+//!   to the first submitter of a nonce. Miners audit the draw itself, which is
+//!   deterministic in the window and tip they already check.
 //! * **Miner audit** ([`audit_job_with_fee_limit`], [`check_window_chain`]):
 //!   the miner's copy must hash to the announced mining hash and pay the
 //!   reward at the claimed height; its `extra` must bind the published
@@ -137,6 +147,9 @@ const SHARE_LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("share_log")
 const SHARE_RECORDS: TableDefinition<u64, &[u8]> = TableDefinition::new("share_records");
 /// The payout address behind each owner id with shares in the log.
 const OWNERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("owners");
+/// The `mwpq1…` payout address each owner supplied, by owner id. A PQ address
+/// is over 3 KB, far too large for the 96-byte owner key, so it lives beside it.
+const OWNERS_PQ: TableDefinition<&[u8], &str> = TableDefinition::new("owners_pq");
 /// What it takes to recompute each job's copies' mining hashes, by job id
 /// ([`JobProof`], bincode), for as long as its shares can be paid.
 const JOB_PROOFS: TableDefinition<u64, &[u8]> = TableDefinition::new("job_proofs");
@@ -244,7 +257,10 @@ pub struct JobProof {
     pub target: [u8; 32],
     pub state_root: [u8; 32],
     pub body_midstate: [u8; 32],
-    pub coinbase: Coinbase,
+    /// The job's legacy coinbase. `None` for a job at or after activation,
+    /// whose reward is a PQ coinbase the proof does not carry.
+    #[serde(default)]
+    pub coinbase: Option<Coinbase>,
     pub registrations: Option<[u8; 32]>,
     #[serde(default)]
     pub relay: Option<[u8; 32]>,
@@ -256,19 +272,30 @@ pub struct JobProof {
     pub chain_weight: u128,
     pub paying_root: [u8; 32],
     pub next_root: [u8; 32],
+    /// The PQ commitment the job's header folds, when it carries one.
+    #[serde(default)]
+    pub pq_root: Option<[u8; 32]>,
 }
 
 impl JobProof {
-    /// The proof for a job on `batch`, or `None` if it has no coinbase and
-    /// so no work to credit.
-    pub fn of(batch: &Batch, paying_root: [u8; 32], next_root: [u8; 32]) -> Option<Self> {
+    /// The proof for a job on `batch`, or `None` if it has nothing to credit
+    /// (no coinbase and no PQ payload).
+    pub fn of(
+        batch: &Batch,
+        paying_root: [u8; 32],
+        next_root: [u8; 32],
+        pq_root: Option<[u8; 32]>,
+    ) -> Option<Self> {
+        if batch.coinbase.is_none() && pq_root.is_none() {
+            return None;
+        }
         Some(Self {
             prev_header_hash: batch.prev_header_hash,
             timestamp: batch.timestamp,
             target: batch.target,
             state_root: batch.state_root,
             body_midstate: hash_concat(&batch.prev_midstate, &batch.body.hash()),
-            coinbase: batch.coinbase.clone()?,
+            coinbase: batch.coinbase.clone(),
             registrations: (!batch.registrations.is_empty())
                 .then(|| registrations_hash(&batch.registrations)),
             relay: batch.relay.as_ref().map(|r| r.hash()),
@@ -276,15 +303,18 @@ impl JobProof {
             chain_weight: batch.chain_weight,
             paying_root,
             next_root,
+            pq_root,
         })
     }
 
     /// The mining hash of `owner`'s copy, signed with `auth` if any: what
     /// hashing that copy's whole block gives (`types::fold_block`).
     pub fn mining_hash(&self, owner: &OwnerId, auth: Option<&[u8; 32]>) -> [u8; 32] {
-        let mut coinbase = self.coinbase.clone();
-        coinbase.extra = bind_extra(&job_commitment(&self.paying_root, &self.next_root), owner);
-        let mut midstate = hash_concat(&self.body_midstate, &coinbase.hash());
+        let mut midstate = self.body_midstate;
+        if let Some(mut coinbase) = self.coinbase.clone() {
+            coinbase.extra = bind_extra(&job_commitment(&self.paying_root, &self.next_root), owner);
+            midstate = hash_concat(&midstate, &coinbase.hash());
+        }
         midstate = hash_concat(&midstate, &self.state_root);
         if let Some(registrations) = &self.registrations {
             midstate = hash_concat(&midstate, registrations);
@@ -294,6 +324,9 @@ impl JobProof {
         }
         if let Some(auth) = auth {
             midstate = hash_concat(&midstate, auth);
+        }
+        if let Some(root) = &self.pq_root {
+            midstate = hash_concat(&midstate, root);
         }
         compute_header_hash(&BatchHeader {
             height: 0,
@@ -677,6 +710,52 @@ pub fn payout_weights(
     Ok(weights)
 }
 
+/// The single owner a job at or after `H_PQ` pays.
+///
+/// The reward is one PQ coinbase, so the pool cannot split it between miners;
+/// instead one eligible owner wins the whole block's reward, in proportion to
+/// its weight. The draw is deterministic in `seed` ([`draw_seed`]: the block
+/// the job builds on and the window it pays) and in the eligible set, so any
+/// miner holding the committed window can recompute the winner and nobody can
+/// steer the result after seeing it.
+///
+/// # Postconditions
+/// - `Some(owner)` drawn from `weights` restricted to owners in `eligible`, or
+///   `None` when no owner in the window supplied a PQ address.
+/// - The same inputs always select the same owner.
+pub fn pq_draw(
+    seed: &[u8; 32],
+    weights: &[(OwnerId, u64)],
+    eligible: &HashSet<OwnerId>,
+) -> Option<OwnerId> {
+    let mut total: u128 = 0;
+    for (owner, weight) in weights {
+        if eligible.contains(owner) {
+            total = total.saturating_add(*weight as u128);
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let point = primitive_types::U256::from_big_endian(&hash_domain(
+        b"midwimble.pool.pq-winner.v1",
+        &[seed, &total.to_le_bytes()],
+    ));
+    let mut at = (point % primitive_types::U256::from(total)).as_u128();
+    for (owner, weight) in weights {
+        if !eligible.contains(owner) {
+            continue;
+        }
+        let weight = *weight as u128;
+        if at < weight {
+            return Some(*owner);
+        }
+        at -= weight;
+    }
+    // Only reachable if `total` and the walk disagree, which they cannot.
+    None
+}
+
 /// A frozen [`Window`], its root, and what only the pool knows about it: the
 /// addresses behind its owner ids, and each owner's shares in tree order, to
 /// answer spot checks from.
@@ -684,6 +763,9 @@ struct WindowSnapshot {
     window: Window,
     root: [u8; 32],
     addresses: HashMap<OwnerId, StealthAddress>,
+    /// The owners in this window that supplied an `mwpq1…` address, which is
+    /// what makes them eligible for the single-winner PQ draw from activation.
+    pq: HashMap<OwnerId, crate::core::lact::stealth::PqAddress>,
     shares: HashMap<OwnerId, Vec<Arc<ShareRecord>>>,
 }
 
@@ -696,6 +778,7 @@ impl WindowSnapshot {
         share_bits: u32,
         shares: Vec<Arc<ShareRecord>>,
         addresses: HashMap<OwnerId, StealthAddress>,
+        pq: HashMap<OwnerId, crate::core::lact::stealth::PqAddress>,
     ) -> Self {
         let mut by_owner: HashMap<OwnerId, Vec<Arc<ShareRecord>>> = HashMap::new();
         for share in shares {
@@ -728,6 +811,7 @@ impl WindowSnapshot {
             root: window.root(),
             window,
             addresses,
+            pq,
             shares: by_owner,
         }
     }
@@ -798,6 +882,9 @@ fn window_size(network_target: &[u8; 32], share_bits: u32, window_blocks: u64) -
 struct ShareLog {
     entries: VecDeque<Arc<ShareRecord>>,
     addresses: HashMap<OwnerId, StealthAddress>,
+    /// Each owner's `mwpq1…` payout address, where it supplied one. Kept apart
+    /// from [`ShareLog::addresses`] because it is only needed from activation.
+    pq: HashMap<OwnerId, crate::core::lact::stealth::PqAddress>,
     next_seq: u64,
 }
 
@@ -810,6 +897,13 @@ impl ShareLog {
             let id: OwnerId = id.value().try_into().context("corrupt owner id")?;
             let key: AddrKey = key.value().try_into().context("corrupt owner address")?;
             log.addresses.insert(id, key_addr(&key));
+        }
+        for entry in txn.open_table(OWNERS_PQ)?.iter()? {
+            let (id, address) = entry?;
+            let id: OwnerId = id.value().try_into().context("corrupt PQ owner id")?;
+            let address = crate::core::lact::stealth::PqAddress::decode(address.value())
+                .map_err(|e| anyhow!("corrupt PQ payout address: {e}"))?;
+            log.pq.insert(id, address);
         }
         for entry in txn.open_table(SHARE_RECORDS)?.iter()? {
             let (seq, value) = entry?;
@@ -848,6 +942,25 @@ impl ShareLog {
         Ok(seq)
     }
 
+    /// Records `owner`'s `mwpq1…` payout address, in `db` first, so the next
+    /// window it is part of names it among the draw's eligible owners.
+    fn set_pq(
+        &mut self,
+        db: &Database,
+        owner: OwnerId,
+        address: &crate::core::lact::stealth::PqAddress,
+    ) -> Result<()> {
+        if self.pq.get(&owner) == Some(address) {
+            return Ok(());
+        }
+        let txn = db.begin_write()?;
+        txn.open_table(OWNERS_PQ)?
+            .insert(owner.as_slice(), address.encode().as_str())?;
+        txn.commit()?;
+        self.pq.insert(owner, address.clone());
+        Ok(())
+    }
+
     /// The window of the newest shares whose weights add up to at least
     /// `size`, or of every share if there are not that many.
     fn window(&self, size: u128, share_bits: u32) -> WindowSnapshot {
@@ -855,6 +968,7 @@ impl ShareLog {
         let mut start_seq = self.next_seq;
         let mut shares = Vec::new();
         let mut addresses = HashMap::new();
+        let mut pq = HashMap::new();
         for share in self.entries.iter().rev() {
             if total >= size {
                 break;
@@ -862,9 +976,12 @@ impl ShareLog {
             total += share.weight as u128;
             start_seq = share.seq;
             addresses.insert(share.owner, self.addresses[&share.owner]);
+            if let Some(address) = self.pq.get(&share.owner) {
+                pq.insert(share.owner, address.clone());
+            }
             shares.push(share.clone());
         }
-        WindowSnapshot::new(start_seq, self.next_seq, share_bits, shares, addresses)
+        WindowSnapshot::new(start_seq, self.next_seq, share_bits, shares, addresses, pq)
     }
 
     /// Forgets shares older than `keep_from` that are also outside the newest
@@ -885,6 +1002,7 @@ impl ShareLog {
         }
         let owners: HashSet<OwnerId> = self.entries.iter().map(|s| s.owner).collect();
         self.addresses.retain(|id, _| owners.contains(id));
+        self.pq.retain(|id, _| owners.contains(id));
         (first_kept, owners)
     }
 
@@ -910,6 +1028,8 @@ fn prune_db(
     txn.open_table(JOB_HEIGHTS)?
         .retain_in(..first_job, |_, _| false)?;
     txn.open_table(OWNERS)?
+        .retain(|id, _| <OwnerId>::try_from(id).is_ok_and(|id| owners.contains(&id)))?;
+    txn.open_table(OWNERS_PQ)?
         .retain(|id, _| <OwnerId>::try_from(id).is_ok_and(|id| owners.contains(&id)))?;
     txn.commit()?;
     Ok(())
@@ -1008,8 +1128,10 @@ impl Vardiff {
 
 // ── Admission and verification ──────────────────────────────────────────────
 
-/// Longest stratum message accepted. Real ones are a few hundred bytes.
-pub const MAX_LINE: usize = 4_096;
+/// Longest stratum message accepted. Real ones are a few hundred bytes, except
+/// `mining.authorize` with an `mwpq1…` payout address: a PQ address is over
+/// 3 KB of keys, about 6.3 KB in hex, so the ceiling has to clear that.
+pub const MAX_LINE: usize = 16_384;
 /// Connections accepted at once from one IPv4 address or IPv6 /64.
 const MAX_CONNECTIONS_PER_IP: usize = 64;
 /// Connections accepted at once in total.
@@ -1326,6 +1448,10 @@ fn verify_worker(shared: &VerifierShared, lanes: usize) {
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
     pub pool_address: StealthAddress,
+    /// The operator's `mwpq1…` address, which receives its fee from activation
+    /// on. Required for the pool to keep producing past `H_PQ`: the reward is
+    /// then a single PQ coinbase, drawn for one eligible owner a block.
+    pub pq_address: Option<crate::core::lact::stealth::PqAddress>,
     pub node_rpc: String,
     pub stratum_bind: SocketAddr,
     pub api_bind: SocketAddr,
@@ -1375,6 +1501,12 @@ struct Job {
     /// whatever the per-bond cap tapered away. Miners proportion their
     /// expected payout against this, so it is published with the window.
     subsidy: u64,
+    /// From activation: the single owner the block's PQ coinbase pays, and its
+    /// address. `None` for a legacy job.
+    pq: Option<(OwnerId, crate::core::lact::stealth::PqAddress)>,
+    /// The template's PQ payload (`LactBatch` encoding), empty for a legacy
+    /// job. The block must be sealed and submitted with it.
+    lact_template: String,
     /// Each miner's copy of the job, by address.
     variants: std::sync::Mutex<HashMap<AddrKey, Arc<Variant>>>,
     /// (copy's mining hash, nonce) submitted for this job, including those
@@ -1386,6 +1518,8 @@ struct Job {
 struct Variant {
     extra: [u8; 32],
     mining_hash: [u8; 32],
+    /// The copy with its PQ payload, when the job carries one.
+    lact_template: String,
     /// The copy's signature under the pool's bond, if blocks need one.
     miner: Option<crate::core::bond::MinerAuth>,
 }
@@ -1399,6 +1533,32 @@ impl Job {
         }
         batch.miner = variant.miner.clone();
         batch
+    }
+
+    /// The header hash `variant`'s copy must meet.
+    ///
+    /// A legacy copy hashes over its batch alone. A PQ copy commits to its
+    /// payload too (`rebind` folds the PQ root into the post-transaction
+    /// midstate), so the local check has to fold the same root, from the
+    /// envelope the node returned.
+    fn copy_hash(&self, variant: &Variant) -> Result<[u8; 32]> {
+        let batch = self.bound_batch(variant);
+        let mut header = batch.header();
+        header.height = self.height;
+        if let Some(root) = self.pq_root() {
+            header.post_tx_midstate =
+                crate::core::types::fold_block_pq(&batch.prev_midstate, &batch, Some(root));
+        }
+        Ok(compute_header_hash(&header))
+    }
+
+    /// The PQ commitment this job's template carries, if any.
+    fn pq_root(&self) -> Option<[u8; 32]> {
+        let envelope = crate::core::types::LactBatch::from_bytes(
+            &hex::decode(&self.lact_template).ok()?,
+        )
+        .ok()?;
+        envelope.pq_root().ok().flatten()
     }
 }
 
@@ -1452,6 +1612,7 @@ fn open_db(path: &std::path::Path) -> Result<(Database, ShareLog, u64)> {
     {
         txn.open_table(SHARE_RECORDS)?;
         txn.open_table(OWNERS)?;
+        txn.open_table(OWNERS_PQ)?;
         txn.open_table(JOB_PROOFS)?;
         txn.open_table(JOB_HEIGHTS)?;
         txn.open_table(FOUND)?;
@@ -1787,11 +1948,12 @@ async fn job_loop(state: Arc<PoolState>) {
             }
         };
         let job_id = state.next_job_id.load(Ordering::SeqCst);
-        match build_job(&state, job_id, tip_hash, paying.clone(), next.clone()).await {
+        let height = node_state["height"].as_u64().unwrap_or(0);
+        match build_job(&state, job_id, tip_hash, height, paying.clone(), next.clone()).await {
             Ok(job) => {
                 // Anyone re-checking one of this job's shares needs its
                 // proof, for as long as the share can be paid.
-                if let Some(proof) = JobProof::of(&job.batch, job.paying.root, job.next.root) {
+                if let Some(proof) = JobProof::of(&job.batch, job.paying.root, job.next.root, job.pq_root()) {
                     let st = state.clone();
                     let height = job.height;
                     let stored = tokio::task::spawn_blocking(move || {
@@ -1880,28 +2042,37 @@ fn freeze_window(state: &PoolState, network_target: &[u8; 32]) -> Arc<WindowSnap
         state.cfg.share_bits,
         state.cfg.window_blocks,
     );
-    Arc::new(
-        state
-            .log
-            .lock()
-            .expect("share log lock")
-            .window(size, state.cfg.share_bits),
-    )
+    let mut snapshot = state
+        .log
+        .lock()
+        .expect("share log lock")
+        .window(size, state.cfg.share_bits);
+    // The operator's fee weight takes part in the PQ draw like anyone's, so its
+    // PQ address joins the window it will be paid from.
+    if let Some(pq) = &state.cfg.pq_address {
+        snapshot
+            .pq
+            .insert(owner_id(&state.cfg.pool_address), pq.clone());
+    }
+    Arc::new(snapshot)
 }
 
 async fn build_job(
     state: &Arc<PoolState>,
     job_id: u64,
     tip: [u8; 32],
+    height: u64,
     paying: Arc<WindowSnapshot>,
     next: Arc<WindowSnapshot>,
 ) -> Result<Job> {
     let fee = fee_ppm(state.cfg.fee_percent)?;
     let seed = draw_seed(&tip, &paying.root);
     let operator = owner_id(&state.cfg.pool_address);
+    let exits_only = crate::core::turnstile::Turnstile::default().exits_only(height);
     // The payouts go by owner id; only the pool knows the addresses behind
     // them, so only the node it asks for the template learns them.
-    let payouts: Vec<Value> = payout_weights(fee, &operator, &paying.window.weights(), &seed)?
+    let weights = payout_weights(fee, &operator, &paying.window.weights(), &seed)?;
+    let payouts: Vec<Value> = weights
         .iter()
         .map(|(owner, weight)| {
             let address = if *owner == operator {
@@ -1915,15 +2086,41 @@ async fn build_job(
             Ok(json!({ "address": address.encode(), "weight": weight }))
         })
         .collect::<Result<_>>()?;
+    // From activation the reward is one PQ coinbase: the pool draws a single
+    // winner from the same seeded, committed window and asks the node for that
+    // address. Nobody's fee or share is payable in a legacy coinbase then.
+    let winner = if exits_only {
+        let eligible: HashSet<OwnerId> = paying.pq.keys().copied().collect();
+        let owner = pq_draw(&seed, &weights, &eligible).ok_or_else(|| {
+            anyhow!(
+                "block {height} pays a single PQ coinbase, and no miner in the window has \
+                 supplied an mwpq1… address (and the pool has no --pq-address)"
+            )
+        })?;
+        Some((
+            owner,
+            paying
+                .pq
+                .get(&owner)
+                .expect("the draw only names eligible owners")
+                .clone(),
+        ))
+    } else {
+        None
+    };
     let extra = job_commitment(&paying.root, &next.root);
     // On the tip, never past a run of over-cap blocks (`core::orphan`): the
     // draw is seeded with the block a job builds on, and only the tip is new
     // enough that the paying window was frozen before it existed.
-    let body = json!({
+    let mut body = json!({
         "payouts": payouts,
         "extra": hex::encode(extra),
         "orphan_over_cap": false,
     });
+    if let Some((_, address)) = &winner {
+        body["payouts"] = json!([]);
+        body["payout_pq"] = json!(address.encode());
+    }
     let node = state.cfg.node_rpc.clone();
     let tpl =
         tokio::task::spawn_blocking(move || RpcClient::new(node).post("/mining/template", &body))
@@ -1932,6 +2129,9 @@ async fn build_job(
         .as_str()
         .ok_or_else(|| anyhow!("no template"))?
         .to_string();
+    // The template's PQ payload, when it has one: the block must be sealed and
+    // submitted with it, or the coinbase it pays is missing.
+    let lact_template = tpl["lact_template"].as_str().unwrap_or_default().to_string();
     // The draw is seeded with the block the job builds on; a template built
     // after the node's tip moved would draw from the wrong seed.
     let batch: Batch = bincode::deserialize(&hex::decode(&template_hex)?)?;
@@ -1951,6 +2151,8 @@ async fn build_job(
         commitment: extra,
         fee_ppm: fee,
         subsidy: tpl["reward"].as_u64().unwrap_or(0),
+        pq: winner,
+        lact_template,
         variants: Default::default(),
         seen: Default::default(),
     })
@@ -2000,13 +2202,15 @@ async fn bind_miners(state: &PoolState, job: &Job, miners: Vec<AddrKey>) -> Resu
         let variant = Variant {
             extra,
             mining_hash: crate::core::auxpow::bytes32(&copy["mining_hash"])?,
+            lact_template: copy["lact_template"]
+                .as_str()
+                .unwrap_or(&job.lact_template)
+                .to_string(),
             miner: auth,
         };
         // The copy must be what the miner will check: our own template with
         // this `extra` and signature hashes to this mining hash.
-        let mut header = job.bound_batch(&variant).header();
-        header.height = job.height;
-        if compute_header_hash(&header) != variant.mining_hash {
+        if job.copy_hash(&variant)? != variant.mining_hash {
             bail!("the node's copy does not hash to its mining hash");
         }
         variants.insert(miner, Arc::new(variant));
@@ -2132,7 +2336,10 @@ async fn finish_share(
     // Credit is for work anyone can re-check at the weight it is counted
     // at: a block that misses the share target (only possible while blocks
     // are easier than the pool's minimum share) is submitted, not credited.
-    let credited = job.batch.coinbase.is_some() && final_hash < share.share_target;
+    // A legacy job is creditable when it pays a coinbase; a PQ job's block
+    // pays one PQ coinbase for the whole window, so its work counts the same.
+    let credited = (job.batch.coinbase.is_some() || job.pq.is_some())
+        && final_hash < share.share_target;
     let seq = if credited {
         // Everything anyone needs to re-check the work later, with the
         // job's proof (`JobProof`).
@@ -2210,15 +2417,34 @@ fn submit_block(
     ext: Extension,
 ) {
     tokio::spawn(async move {
-        let mut sealed = job.bound_batch(&variant);
-        sealed.extension = ext.clone();
-        let block_hex = match bincode::serialize(&sealed) {
-            Ok(b) => hex::encode(b),
-            Err(_) => return,
+        // A PQ job's block is the template with its payload: a sealed `Batch`
+        // alone would drop the coinbase the chain requires from activation.
+        let (path, block_hex) = if job.pq.is_some() {
+            let submission = match crate::core::types::LactBatch::from_bytes(
+                &hex::decode(&variant.lact_template).unwrap_or_default(),
+            ) {
+                Ok(mut envelope) => {
+                    envelope.batch.extension = ext.clone();
+                    match envelope.to_bytes() {
+                        Ok(bytes) => ("/lact/submit", hex::encode(bytes)),
+                        Err(_) => return,
+                    }
+                }
+                Err(_) => return,
+            };
+            submission
+        } else {
+            let mut sealed = job.bound_batch(&variant);
+            sealed.extension = ext.clone();
+            let block_hex = match bincode::serialize(&sealed) {
+                Ok(b) => hex::encode(b),
+                Err(_) => return,
+            };
+            ("/mining/submit", block_hex)
         };
         let node = state.cfg.node_rpc.clone();
         let res = tokio::task::spawn_blocking(move || {
-            RpcClient::new(node).post("/mining/submit", &json!({ "block_hex": block_hex }))
+            RpcClient::new(node).post(path, &json!({ "block_hex": block_hex }))
         })
         .await;
         let rejection = match res {
@@ -2284,6 +2510,9 @@ fn notify_line(job: &Job, share_bits: u32, variant: &Variant) -> Result<String> 
             hex::encode(job.network_target),
             hex::encode(variant.extra),
             miner,
+            // The PQ commitment the template's header folds, when it has one:
+            // without it the miner cannot recompute the mining hash.
+            job.pq_root().map(hex::encode),
         ],
     })
     .to_string()
@@ -2395,6 +2624,19 @@ where
                         )?;
                         let miner = addr_key(&addr);
                         authorized = Some(miner);
+                        // A third parameter is the miner's `mwpq1…` payout
+                        // address, for the single-winner draw from activation.
+                        if let Some(text) = params.get(2).and_then(Value::as_str) {
+                            if !text.trim().is_empty() {
+                                let pq = crate::core::lact::stealth::PqAddress::decode(text.trim())
+                                    .map_err(|e| anyhow!("not a PQ payout address: {e}"))?;
+                                state
+                                    .log
+                                    .lock()
+                                    .expect("share log lock")
+                                    .set_pq(&state.db, owner_of(&miner), &pq)?;
+                            }
+                        }
                         _registered = Some(Registered::new(&state, miner));
                         // Jobs announced for another address are stale now.
                         difficulty.announced.clear();
@@ -2547,6 +2789,16 @@ async fn api_window(State(state): State<Arc<PoolState>>, Query(q): Query<JobQuer
         "window_root": hex::encode(job.paying.root),
         "next_root": hex::encode(job.next.root),
         "commitment": hex::encode(job.commitment),
+        // From activation the reward is a single PQ coinbase: these name the
+        // drawn winner and the owners the draw was made over, so a miner can
+        // recompute it from the window above.
+        "pq_winner": job.pq.as_ref().map(|(owner, _)| hex::encode(owner)),
+        "pq_eligible": job
+            .paying
+            .pq
+            .keys()
+            .map(|owner| hex::encode(owner))
+            .collect::<Vec<_>>(),
     }))
 }
 
@@ -2686,6 +2938,34 @@ fn parse_window(value: &Value) -> Result<Window> {
     })
 }
 
+/// The pool must credit every share it accepted from us inside this window.
+///
+/// Spot checks hold every share to the committed minimum difficulty, so ours
+/// must have been weighed by it too: a pool that committed an easier minimum
+/// than it credits us at could count its own shares at a discount.
+fn check_my_shares(paying: &Window, key: OwnerId, my_shares: &[(u64, u64, u32)]) -> Result<()> {
+    let listed = paying
+        .owners
+        .iter()
+        .find(|o| o.id == key)
+        .map_or(0, |o| o.weight as u128);
+    let mut ours = 0u128;
+    for (seq, weight, bits) in my_shares {
+        if !(paying.start_seq..paying.end_seq).contains(seq) {
+            continue;
+        }
+        let fair = 1u64 << bits.saturating_sub(paying.share_bits).min(MAX_WEIGHT_BITS);
+        if *weight != fair {
+            bail!("the pool credited our share {seq} at {weight}, but the committed minimum difficulty makes it {fair}");
+        }
+        ours += *weight as u128;
+    }
+    if listed < ours {
+        bail!("the window credits us {listed} but our accepted shares in it weigh {ours}");
+    }
+    Ok(())
+}
+
 /// Verifies a job before mining it: the template, the commitment to the
 /// window it pays, our own weight in that window, and that the coinbase pays
 /// us exactly what the payout rule ([`payout_weights`]) gives us, found with
@@ -2709,8 +2989,40 @@ pub fn audit_job_with_fee_limit(
     max_fee_ppm: u64,
     my_shares: &[(u64, u64, u32)],
 ) -> Result<AuditedJob> {
+    audit_job_with_pq(
+        view,
+        mining_hash,
+        template_hex,
+        window,
+        max_fee_ppm,
+        my_shares,
+        None,
+    )
+}
+
+/// [`audit_job_with_fee_limit`] for a job that commits to a PQ payload.
+///
+/// `pq_root` is the commitment the notify announced; the template's header
+/// folds it, so without it the recomputed mining hash can never match. A
+/// legacy job passes `None`, which is the fold [`audit_job_with_fee_limit`]
+/// has always used.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_job_with_pq(
+    view: &ViewKey,
+    mining_hash: &[u8; 32],
+    template_hex: &str,
+    window: &Value,
+    max_fee_ppm: u64,
+    my_shares: &[(u64, u64, u32)],
+    pq_root: Option<[u8; 32]>,
+) -> Result<AuditedJob> {
     let batch: Batch = bincode::deserialize(&hex::decode(template_hex)?)?;
-    if &compute_header_hash(&batch.header()) != mining_hash {
+    let mut header = batch.header();
+    if let Some(root) = pq_root {
+        header.post_tx_midstate =
+            crate::core::types::fold_block_pq(&batch.prev_midstate, &batch, Some(root));
+    }
+    if &compute_header_hash(&header) != mining_hash {
         bail!("template does not hash to the announced mining hash");
     }
     let height = window["height"]
@@ -2734,6 +3046,32 @@ pub fn audit_job_with_fee_limit(
         next_root,
         window: paying.clone(),
     };
+    let key = owner_id(&view.address());
+    // From activation the reward is one PQ coinbase, drawn for a single owner:
+    // there is no per-miner payout to find with a view key. What a miner can
+    // check is the draw itself — it is deterministic in this job's seed and the
+    // window the pool committed to — and that its own shares are still counted.
+    if batch.coinbase.is_none()
+        && crate::core::turnstile::Turnstile::default().exits_only(height)
+    {
+        let seed = draw_seed(&batch.prev_header_hash, &window_root);
+        let weights = payout_weights(fee, &operator, &paying.weights(), &seed)?;
+        let eligible: HashSet<OwnerId> = window["pq_eligible"]
+            .as_array()
+            .ok_or_else(|| anyhow!("the job does not publish its PQ-eligible owners"))?
+            .iter()
+            .map(|id| crate::core::auxpow::bytes32(id))
+            .collect::<Result<HashSet<_>>>()
+            .map_err(|e| anyhow!("bad pq_eligible: {e}"))?;
+        let announced = crate::core::auxpow::bytes32(&window["pq_winner"])?;
+        let drawn = pq_draw(&seed, &weights, &eligible)
+            .ok_or_else(|| anyhow!("no PQ-eligible owner to draw from"))?;
+        if drawn != announced {
+            bail!("the job pays a different PQ owner than the committed window draws");
+        }
+        check_my_shares(&paying, key, my_shares)?;
+        return Ok(audited);
+    }
     // What the block may mint. Past the mainnet switch a producer whose bond
     // is over its per-bond cap mints less than the schedule
     // (`bond::capped_subsidy`), and its coinbase commits to that lower
@@ -2770,29 +3108,7 @@ pub fn audit_job_with_fee_limit(
     }
     // A pool that drops us from the window, or shrinks our weight, is caught
     // here: the shares it told us it accepted must all be counted.
-    let listed = paying
-        .owners
-        .iter()
-        .find(|o| o.id == key)
-        .map_or(0, |o| o.weight as u128);
-    let mut ours = 0u128;
-    for (seq, weight, bits) in my_shares {
-        if !(paying.start_seq..paying.end_seq).contains(seq) {
-            continue;
-        }
-        // Spot checks hold every share to the committed minimum difficulty,
-        // so ours must have been weighed by it too: a pool that committed an
-        // easier minimum than it credits us at could count its own shares at
-        // a discount.
-        let fair = 1u64 << bits.saturating_sub(paying.share_bits).min(MAX_WEIGHT_BITS);
-        if *weight != fair {
-            bail!("the pool credited our share {seq} at {weight}, but the committed minimum difficulty makes it {fair}");
-        }
-        ours += *weight as u128;
-    }
-    if listed < ours {
-        bail!("the window credits us {listed} but our accepted shares in it weigh {ours}");
-    }
+    check_my_shares(&paying, key, my_shares)?;
     let seed = draw_seed(&batch.prev_header_hash, &window_root);
     let weights = payout_weights(fee, &operator, &paying.weights(), &seed)?;
     let expected = crate::core::template::split_by_weight(total, &weights)?
@@ -3020,6 +3336,9 @@ pub struct PoolMinerConfig {
     /// The view key of the wallet to be paid: the miner authorizes as its
     /// address and finds its own payouts with it. It never leaves the miner.
     pub view: ViewKey,
+    /// The miner's `mwpq1…` address, sent with the authorization so the pool's
+    /// single-winner draw from activation can pay it.
+    pub pq_address: Option<crate::core::lact::stealth::PqAddress>,
     pub worker: String,
     pub threads: usize,
     /// Shares of each newly paid window to re-check ([`verify_sample`]).
@@ -3093,7 +3412,15 @@ pub async fn run_pool_miner_with_fee_percent(
     let (read, mut write) = tokio::io::split(stream);
     let mut lines = BufReader::new(read).lines();
     let address = cfg.view.address().encode();
-    let hello = json!({ "id": 1, "method": "mining.authorize", "params": [address, cfg.worker] });
+    let hello = json!({
+        "id": 1,
+        "method": "mining.authorize",
+        "params": [
+            address,
+            cfg.worker,
+            cfg.pq_address.as_ref().map(|a| a.encode()),
+        ],
+    });
     write
         .write_all((hello.to_string() + "\n").as_bytes())
         .await?;
@@ -3172,6 +3499,11 @@ pub async fn run_pool_miner_with_fee_percent(
                 let template_hex = bind_template(p[2].as_str().unwrap_or_default(), extra, auth)?;
                 let share_target = crate::core::auxpow::bytes32(&p[3])?;
                 let network_target = crate::core::auxpow::bytes32(&p[4])?;
+                // The PQ commitment the template's header folds, if any.
+                let pq_root = match p.get(7).and_then(Value::as_str) {
+                    Some(h) => Some(crate::core::auxpow::bytes32(&Value::String(h.to_string()))?),
+                    None => None,
+                };
                 stats.jobs.fetch_add(1, Ordering::Relaxed);
                 job_bits.push_back((job_id, crate::core::types::count_leading_zeros(&share_target)));
                 while job_bits.len() > 16 {
@@ -3186,7 +3518,9 @@ pub async fn run_pool_miner_with_fee_percent(
                     if window["job_id"].as_u64() != Some(job_id) {
                         bail!("the audit API does not describe the announced job");
                     }
-                    audit_job_with_fee_limit(&view, &mining_hash, &th, &window, max_fee_ppm, &shares)
+                    audit_job_with_pq(
+                        &view, &mining_hash, &th, &window, max_fee_ppm, &shares, pq_root,
+                    )
                 })
                 .await?;
                 let audited = match audit
@@ -3306,6 +3640,7 @@ mod tests {
         Arc::new(PoolState {
             cfg: PoolConfig {
                 pool_address: WalletKeys::random().address(),
+                pq_address: None,
                 node_rpc: String::new(),
                 stratum_bind: "127.0.0.1:0".parse().unwrap(),
                 api_bind: "127.0.0.1:0".parse().unwrap(),
@@ -3365,7 +3700,14 @@ mod tests {
         batch: Batch,
         copy: impl Fn(&AddrKey) -> [u8; 32],
     ) -> Arc<Job> {
-        let empty = Arc::new(WindowSnapshot::new(0, 0, 0, Vec::new(), HashMap::new()));
+        let empty = Arc::new(WindowSnapshot::new(
+            0,
+            0,
+            0,
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+        ));
         let commitment = hash_domain(b"test commitment", &[&job_id.to_le_bytes()]);
         let variants = miners
             .iter()
@@ -3373,6 +3715,7 @@ mod tests {
                 let variant = Variant {
                     extra: bind_extra(&commitment, &owner_of(m)),
                     mining_hash: copy(m),
+                    lact_template: String::new(),
                     miner: None,
                 };
                 (*m, Arc::new(variant))
@@ -3391,6 +3734,8 @@ mod tests {
             commitment,
             fee_ppm: 0,
             subsidy: crate::core::types::block_reward(1),
+            pq: None,
+            lact_template: String::new(),
             variants: std::sync::Mutex::new(variants),
             seen: Default::default(),
         })
@@ -4273,6 +4618,7 @@ mod tests {
             root: window.root(),
             window,
             addresses: HashMap::new(),
+            pq: HashMap::new(),
             shares,
         }
     }
@@ -4295,7 +4641,7 @@ mod tests {
         use crate::core::types::WALK_ACTIVATION_HEIGHT as SWITCH;
         let dir = tempfile::tempdir().unwrap();
         let (db, _, _) = open_db(&dir.path().join("pool.redb")).unwrap();
-        let proof = JobProof::of(&paying_batch(), [1; 32], [2; 32]).unwrap();
+        let proof = JobProof::of(&paying_batch(), [1; 32], [2; 32], None).unwrap();
         store_job_proof(&db, 7, SWITCH, &proof).unwrap();
         let (a, b) = (id(1), id(2));
         let bits = 2;
@@ -4305,6 +4651,7 @@ mod tests {
             3,
             bits,
             real.iter().cloned().map(Arc::new).collect(),
+            HashMap::new(),
             HashMap::new(),
         );
         assert_eq!(failing_points(&db, &window), 0);
@@ -4324,7 +4671,7 @@ mod tests {
     fn spot_checks_pass_real_work_and_catch_padding() {
         let dir = tempfile::tempdir().unwrap();
         let (db, _, _) = open_db(&dir.path().join("pool.redb")).unwrap();
-        let proof = JobProof::of(&paying_batch(), [1; 32], [2; 32]).unwrap();
+        let proof = JobProof::of(&paying_batch(), [1; 32], [2; 32], None).unwrap();
         store_job_proof(&db, 7, 1, &proof).unwrap();
         let (a, b) = (id(1), id(2));
         let bits = 2;
@@ -4336,6 +4683,7 @@ mod tests {
             5,
             bits,
             real.iter().cloned().map(Arc::new).collect(),
+            HashMap::new(),
             HashMap::new(),
         );
         assert_eq!(honest.window.total(), 9);
@@ -4397,6 +4745,7 @@ mod tests {
             bits + 8,
             real.iter().cloned().map(Arc::new).collect(),
             HashMap::new(),
+            HashMap::new(),
         );
         assert!(failing_points(&db, &harder) > 0);
     }
@@ -4409,7 +4758,7 @@ mod tests {
     ) {
         let (paying_root, next_root) = ([1; 32], [2; 32]);
         let commitment = job_commitment(&paying_root, &next_root);
-        let proof = JobProof::of(&base.batch, paying_root, next_root).unwrap();
+        let proof = JobProof::of(&base.batch, paying_root, next_root, None).unwrap();
         for owner in [id(4), id(5)] {
             let copy = crate::core::template::rebind(base, bind_extra(&commitment, &owner), signer)
                 .unwrap();
@@ -4439,7 +4788,7 @@ mod tests {
             proof_matches_the_nodes_copies(&base, signer);
         }
         // No coinbase: nothing to credit, nothing to prove.
-        assert!(JobProof::of(Batch::genesis(), [0; 32], [0; 32]).is_none());
+        assert!(JobProof::of(Batch::genesis(), [0; 32], [0; 32], None).is_none());
     }
 
     /// Test builds only: a registration needs midstate headers mined at the
@@ -4694,5 +5043,113 @@ mod tests {
         // A template that is not the job.
         let hex = hex::encode(bincode::serialize(&tpl.batch).unwrap());
         assert!(audit_job(&view, &[0; 32], &hex, &api).is_err());
+    }
+
+    /// From activation the pool pays one drawn winner, and the block that
+    /// carries that coinbase applies: the draw's produce is a real block, not
+    /// just a number. `fast-mining` keeps the target at the genesis figure, so
+    /// the block's proof of work is real and cheap.
+    #[cfg(feature = "fast-mining")]
+    #[test]
+    fn the_pq_draw_produces_a_block_that_applies() {
+        use crate::core::lact::stealth::MasterSeed;
+        use crate::core::lact::tx::LactKind;
+        use crate::core::lact::wallet::LactWallet;
+        use crate::core::lact::LactContext;
+        use crate::core::state::{apply_batch, apply_lact_batch, current_timestamp};
+        use crate::core::template::{build_template_relayed, pq_payload};
+        use crate::core::turnstile::H_PQ;
+        use crate::core::types::{
+            block_reward, Batch, State, GENESIS_TARGET, MEDIAN_TIME_PAST_WINDOW,
+            TARGET_BLOCK_TIME,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, mut log, _) = open_db(&dir.path().join("pool.redb")).unwrap();
+        // Two miners with shares and PQ addresses, and the operator's seed,
+        // which is the key a drawn owner's wallet is built from.
+        let mut seeds: HashMap<OwnerId, [u8; 32]> = HashMap::new();
+        for (index, seed) in [0x31u8, 0x32].into_iter().enumerate() {
+            let keys = WalletKeys::random();
+            let owner = owner_id(&keys.address());
+            let record = ShareRecord {
+                seq: 0,
+                owner,
+                weight: 1 + index as u64,
+                job_id: 1,
+                nonce: index as u64,
+                final_hash: hash_domain(b"test share", &[&seed.to_le_bytes()]),
+                auth: None,
+            };
+            log.append(&db, &keys.address(), record).unwrap();
+            log.set_pq(&db, owner, &MasterSeed::from_bytes([seed; 32]).address())
+                .unwrap();
+            seeds.insert(owner, [seed; 32]);
+        }
+        let operator = WalletKeys::random().address();
+        let operator_seed = [0x33u8; 32];
+        log.set_pq(
+            &db,
+            owner_id(&operator),
+            &MasterSeed::from_bytes(operator_seed).address(),
+        )
+        .unwrap();
+        seeds.insert(owner_id(&operator), operator_seed);
+
+        let mut paying = log.window(1_000, 0);
+        // `freeze_window` adds the operator's address; do the same here.
+        paying.pq.insert(
+            owner_id(&operator),
+            MasterSeed::from_bytes(operator_seed).address(),
+        );
+
+        let fee = fee_ppm(1.0).unwrap();
+        let seed = draw_seed(&[0x7au8; 32], &paying.root);
+        let weights =
+            payout_weights(fee, &owner_id(&operator), &paying.window.weights(), &seed).unwrap();
+        let eligible: HashSet<OwnerId> = paying.pq.keys().copied().collect();
+        let drawn = pq_draw(&seed, &weights, &eligible).expect("an eligible owner");
+        // Deterministic in the committed seed and window.
+        assert_eq!(pq_draw(&seed, &weights, &eligible), Some(drawn));
+        let address = paying.pq[&drawn].clone();
+
+        // A block at activation paying that address, with real work.
+        let ctx = LactContext::network();
+        let mut state = State::genesis();
+        apply_batch(&mut state, Batch::genesis(), &[]).unwrap();
+        state.height = H_PQ;
+        state.timestamp = current_timestamp().saturating_sub(TARGET_BLOCK_TIME);
+        state.target = GENESIS_TARGET;
+        let ts = vec![state.timestamp; MEDIAN_TIME_PAST_WINDOW];
+        let (template, _) = build_template_relayed(
+            &state,
+            &ts,
+            &[],
+            &[],
+            [0u8; 32],
+            Some(state.timestamp + 60),
+            None,
+            None,
+        )
+        .expect("template");
+        assert!(
+            template.batch.coinbase.is_none(),
+            "no legacy coinbase at activation"
+        );
+        let mut rng = crate::core::lact::wallet::SystemRng;
+        let payload = pq_payload(&ctx, H_PQ, &address, Vec::new(), &mut rng).expect("payload");
+        let template = template.with_lact(payload).expect("payload accepted");
+        let block = template.mine_blocking_lact();
+        let mut lact = crate::core::lact::ledger::LactUtxoSet::new(ctx.clone());
+        apply_lact_batch(&mut state, &mut lact, &block, &ts).expect("the drawn block applies");
+        assert_eq!(state.height, H_PQ + 1);
+
+        // The coinbase credits the drawn address, found by that key.
+        assert_eq!(block.txs.len(), 1);
+        assert_eq!(block.txs[0].kind, LactKind::Coinbase);
+        assert_eq!(block.txs[0].header.v_in, block_reward(H_PQ));
+        let mut wallet = LactWallet::from_seed_with_context(ctx, seeds[&drawn], 1);
+        assert_eq!(wallet.scan_tx(&block.txs[0]).expect("scan").received, 1);
+        assert_eq!(wallet.balance(), block_reward(H_PQ));
     }
 }

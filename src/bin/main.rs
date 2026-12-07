@@ -171,6 +171,11 @@ enum Cmd {
         /// Address receiving the pool fee (and rewards while no miner has a score).
         #[arg(long)]
         address: String,
+        /// The operator's `mwpq1…` address, paid from `H_PQ` on. From
+        /// activation each block pays one PQ coinbase, drawn for a single
+        /// eligible owner; without this the pool cannot mine there.
+        #[arg(long)]
+        pq_address: Option<String>,
         #[arg(long, default_value = "127.0.0.1:9434")]
         rpc: String,
         #[arg(long, default_value = "0.0.0.0:3333")]
@@ -215,6 +220,10 @@ enum Cmd {
         /// coinbase with it; the pool never sees it.
         #[arg(long)]
         view_key: Option<String>,
+        /// The `mwpq1…` address to be paid by the pool's single-winner draw
+        /// from `H_PQ` on (see `wallet pq-address`).
+        #[arg(long)]
+        pq_address: Option<String>,
         #[arg(long, default_value = "worker")]
         worker: String,
         #[arg(long, default_value_t = 0)]
@@ -1682,6 +1691,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Pool {
             address,
+            pq_address,
             rpc,
             stratum,
             api,
@@ -1714,6 +1724,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             let cfg = midwimble::pool::PoolConfig {
                 pool_address: StealthAddress::decode(&address)?,
+                pq_address: pq_address
+                    .as_deref()
+                    .map(midwimble::core::lact::stealth::PqAddress::decode)
+                    .transpose()
+                    .map_err(|e| anyhow!("--pq-address: not a PQ address: {e}"))?,
                 node_rpc: rpc,
                 stratum_bind: stratum.parse()?,
                 api_bind: api.parse()?,
@@ -1732,6 +1747,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::PoolMine {
             pool,
             view_key,
+            pq_address,
             worker,
             threads,
             backend,
@@ -1759,6 +1775,11 @@ fn run(cli: Cli) -> Result<()> {
             let cfg = midwimble::pool::PoolMinerConfig {
                 pool,
                 view: midwimble::core::mw::ViewKey::decode(&view_key)?,
+                pq_address: pq_address
+                    .as_deref()
+                    .map(midwimble::core::lact::stealth::PqAddress::decode)
+                    .transpose()
+                    .map_err(|e| anyhow!("--pq-address: not a PQ address: {e}"))?,
                 worker,
                 threads,
                 spot_checks,

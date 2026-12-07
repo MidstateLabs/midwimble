@@ -546,3 +546,95 @@ pub fn mine_midstate_block(addr: &str) {
         serde_json::json!({ "nonce": nonce, "final_hash": ext.final_hash.to_vec() });
     client.post("/submit_batch", &batch).unwrap();
 }
+
+// ── A chain seeded at activation ───────────────────────────────────────────
+//
+// `H_PQ` is 87,000 blocks in, which no test can mine. The pool's and merged
+// pool's activation branches only run from there, so these tests start a node
+// from a snapshot at `H_PQ`: a fabricated but internally consistent state,
+// imported through the same `Storage::import_snapshot` a checkpoint-synced
+// node uses. Timestamps sit on the genesis schedule, which is what keeps
+// ASERT's target at the (fast-mining) genesis figure and real work cheap.
+#[cfg(feature = "fast-mining")]
+pub mod seeded {
+    use midwimble::core::anchor::Checkpoint;
+    use midwimble::core::mmr::MerkleMountainRange;
+    use midwimble::core::snapshot::{mmr_peak_values, Snapshot, SNAPSHOT_HEADERS};
+    use midwimble::core::types::{
+        hash_domain, network_anchor, BatchHeader, Extension, State, GENESIS_TARGET,
+        GENESIS_TIMESTAMP, TARGET_BLOCK_TIME,
+    };
+    use midwimble::core::turnstile::H_PQ;
+    use midwimble::storage::Storage;
+
+    /// Writes a database whose tip is block `height - 1`, so the node's first
+    /// block is `height`, and returns the state it describes.
+    pub fn seed(dir: &std::path::Path, height: u64) -> anyhow::Result<State> {
+        let storage = Storage::open(&dir.join("node"))?;
+        let mut state = State::genesis();
+        state.height = height;
+        state.timestamp = GENESIS_TIMESTAMP + (height - 1) * TARGET_BLOCK_TIME;
+        state.target = GENESIS_TARGET;
+        state.supply = midwimble::core::types::issued_before(height);
+
+        // One fabricated hash a block, so the MMR and every header agree.
+        let hash_at = |h: u64| hash_domain(b"midwimble.test.seed.v1", &[&h.to_le_bytes()]);
+        let mut mmr = MerkleMountainRange::new();
+        for h in 0..height - 1 {
+            mmr.append(&hash_at(h), true);
+        }
+        let peaks = mmr_peak_values(&mmr)?;
+        state.chain_mmr = mmr;
+        state.header_hash = hash_at(height - 1);
+        // The tip header commits to the state root before its own hash joins.
+        let tip_root = state.state_root();
+
+        let first = height.saturating_sub(SNAPSHOT_HEADERS as u64);
+        let headers: Vec<BatchHeader> = (first..height)
+            .map(|h| BatchHeader {
+                height: h,
+                prev_header_hash: if h == 0 { [0u8; 32] } else { hash_at(h - 1) },
+                prev_midstate: [0u8; 32],
+                post_tx_midstate: [0u8; 32],
+                extension: Extension {
+                    nonce: 0,
+                    final_hash: hash_at(h),
+                },
+                timestamp: GENESIS_TIMESTAMP + h * TARGET_BLOCK_TIME,
+                target: GENESIS_TARGET,
+                // The tip's own is what `load_state` checks the rebuilt state
+                // against; the older ones are only window material.
+                state_root: if h + 1 == height { tip_root } else { [0u8; 32] },
+                signer: None,
+                chain_weight: 0,
+                aux_pow: None,
+            })
+            .collect();
+        let snapshot = Snapshot {
+            checkpoint: Checkpoint {
+                version: midwimble::core::anchor::CHECKPOINT_VERSION,
+                network: network_anchor(),
+                mw_height: height,
+                mw_header_hash: state.header_hash,
+                mw_state_root: tip_root,
+                mw_cumulative_work: state.depth,
+                previous_checkpoint: [0u8; 32],
+            },
+            headers,
+            parts: state.checkpoint_parts(),
+            mmr_peaks: peaks,
+            utxos: Vec::new(),
+            groups: Vec::new(),
+            kernels: Vec::new(),
+            bonds: Vec::new(),
+            relay: state.relay.entries().copied().collect(),
+        };
+        storage.import_snapshot(&snapshot, &state)?;
+        Ok(state)
+    }
+
+    /// [`seed`] at `H_PQ`.
+    pub fn seed_at_activation(dir: &std::path::Path) -> anyhow::Result<State> {
+        seed(dir, H_PQ)
+    }
+}

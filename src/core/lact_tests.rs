@@ -15,6 +15,7 @@ use super::lact::RngCore;
 use super::mw::WalletKeys;
 use super::state::{
     apply_batch, apply_lact_batch, apply_lact_batch_skip_pow, validate_lact_contents,
+    validate_lact_contents_with_burns,
 };
 use super::template::build_template_relayed;
 use super::types::*;
@@ -51,6 +52,48 @@ fn chain() -> (State, Vec<u64>) {
     apply_batch(&mut state, Batch::genesis(), &[]).expect("genesis applies");
     let ts = vec![Batch::genesis().timestamp];
     (state, ts)
+}
+
+/// A chain whose next block is `H_PQ`, with timestamps on the genesis schedule.
+///
+/// From activation the reward is the PQ coinbase and no legacy one is built, so
+/// every block's payload must lead with it. The state is given the genesis
+/// target directly: the proof of work is taken as checked throughout these
+/// tests, and the template and `apply_*` agree on the target either way.
+fn activation_chain() -> (State, Vec<u64>) {
+    let (mut state, _) = chain();
+    state.height = crate::core::turnstile::H_PQ;
+    // Stamped against the wall clock, not the genesis schedule: on a launch
+    // build `H_PQ` lies in the future, and a block may not be stamped ahead of
+    // now. The target the next block must meet is recomputed from the
+    // timestamp on apply, which is consistent either way.
+    state.timestamp =
+        crate::core::state::current_timestamp().saturating_sub(TARGET_BLOCK_TIME);
+    state.target = GENESIS_TARGET;
+    let ts = vec![state.timestamp; MEDIAN_TIME_PAST_WINDOW];
+    (state, ts)
+}
+
+/// The reward coinbase a payload must lead with from activation.
+fn reward_coinbase(ctx: &LactContext, height: u64, to: &PqAddress, rng: &mut TestRng) -> LactTx {
+    pq_coinbase(ctx, block_reward(height), to, rng).0
+}
+
+/// Credits the PQ set directly, without a coinbase: for tests below activation,
+/// where a block may not carry one but a spend still needs funding.
+fn fund_pq(
+    ctx: &LactContext,
+    lact: &mut LactUtxoSet,
+    value: u64,
+    to: &PqAddress,
+    rng: &mut TestRng,
+) -> (Coin, Opening, [u8; 32]) {
+    let (coin, opening) = Coin::create(ctx, value, rng).expect("coin");
+    let mut outpoint = [0u8; 32];
+    rng.fill_bytes(&mut outpoint);
+    lact.credit(outpoint, &coin, to.spend_pk().to_vec())
+        .expect("credit");
+    (coin, opening, outpoint)
 }
 
 /// The next block, built from a template and carrying no PQ transactions yet.
@@ -188,13 +231,13 @@ fn pq_coinbase_then_transfer_update_the_ledger() {
     let mut rng = TestRng { state: 7_701 };
     let ctx = LactContext::lab();
     let mut lact = LactUtxoSet::new(ctx.clone());
-    let (mut state, mut ts) = chain();
+    let (mut state, mut ts) = activation_chain();
     let (alice, alice_key) = wallet(1);
     let (bob, _) = wallet(2);
 
     // Block 1: mint into the PQ set.
     let height = state.height;
-    let total = block_reward(height).min(1_000_000);
+    let total = block_reward(height);
     let (coinbase, coin, opening) = pq_coinbase(&ctx, total, &alice, &mut rng);
     let mut block = next_block(&state, &ts);
     block.txs = vec![coinbase];
@@ -217,10 +260,10 @@ fn pq_coinbase_then_transfer_update_the_ledger() {
     assert!(lact.contains(&outpoint));
     assert_eq!(lact.get(&outpoint).expect("record").spend_pk, alice.spend_pk());
 
-    // Block 2: spend it.
+    // Block 2: spend it. Every post-activation payload leads with the reward.
     let transfer = pq_transfer(&ctx, outpoint, &coin, &opening, &alice_key, &bob, total, &mut rng);
     let mut block2 = next_block(&state, &ts);
-    block2.txs = vec![transfer];
+    block2.txs = vec![reward_coinbase(&ctx, state.height, &alice, &mut rng), transfer];
     apply(&mut state, &mut lact, &block2, &mut ts).expect("PQ transfer block applies");
     assert!(!lact.contains(&outpoint), "the input is spent");
     assert_eq!(state.height, before + 2);
@@ -233,12 +276,12 @@ fn pq_double_spend_is_rejected_atomically() {
     let mut rng = TestRng { state: 7_702 };
     let ctx = LactContext::lab();
     let mut lact = LactUtxoSet::new(ctx.clone());
-    let (mut state, mut ts) = chain();
+    let (mut state, mut ts) = activation_chain();
     let (alice, alice_key) = wallet(3);
     let (bob, _) = wallet(4);
     let (carol, _) = wallet(5);
 
-    let total = block_reward(state.height).min(1_000_000);
+    let total = block_reward(state.height);
     let (coinbase, coin, opening) = pq_coinbase(&ctx, total, &alice, &mut rng);
     let mut block = next_block(&state, &ts);
     block.txs = vec![coinbase.clone()];
@@ -247,14 +290,14 @@ fn pq_double_spend_is_rejected_atomically() {
 
     let first = pq_transfer(&ctx, outpoint, &coin, &opening, &alice_key, &bob, total, &mut rng);
     let mut block2 = next_block(&state, &ts);
-    block2.txs = vec![first];
+    block2.txs = vec![reward_coinbase(&ctx, state.height, &alice, &mut rng), first];
     apply(&mut state, &mut lact, &block2, &mut ts).expect("first spend");
 
     let height = state.height;
     let len = lact.len();
     let second = pq_transfer(&ctx, outpoint, &coin, &opening, &alice_key, &carol, total, &mut rng);
     let mut block3 = next_block(&state, &ts);
-    block3.txs = vec![second];
+    block3.txs = vec![reward_coinbase(&ctx, state.height, &alice, &mut rng), second];
     assert!(apply(&mut state, &mut lact, &block3, &mut ts).is_err());
     assert_eq!(state.height, height, "no block was applied");
     assert_eq!(lact.len(), len, "the PQ set is untouched");
@@ -267,12 +310,12 @@ fn pq_substituted_spend_key_is_rejected_atomically() {
     let mut rng = TestRng { state: 7_703 };
     let ctx = LactContext::lab();
     let mut lact = LactUtxoSet::new(ctx.clone());
-    let (mut state, mut ts) = chain();
+    let (mut state, mut ts) = activation_chain();
     let (alice, _) = wallet(6);
     let (_, mallory_key) = wallet(7);
     let (bob, _) = wallet(8);
 
-    let total = block_reward(state.height).min(1_000_000);
+    let total = block_reward(state.height);
     let (coinbase, coin, opening) = pq_coinbase(&ctx, total, &alice, &mut rng);
     let mut block = next_block(&state, &ts);
     block.txs = vec![coinbase.clone()];
@@ -286,7 +329,7 @@ fn pq_substituted_spend_key_is_rejected_atomically() {
     let height = state.height;
     let len = lact.len();
     let mut block2 = next_block(&state, &ts);
-    block2.txs = vec![theft];
+    block2.txs = vec![reward_coinbase(&ctx, state.height, &alice, &mut rng), theft];
     let err = apply(&mut state, &mut lact, &block2, &mut ts).expect_err("must be refused");
     assert!(format!("{err}").contains("PQ transaction"), "{err}");
     assert_eq!(state.height, height);
@@ -369,12 +412,12 @@ fn oversized_pq_payload_is_rejected() {
 fn pq_coinbase_over_the_reward_is_rejected() {
     let mut rng = TestRng { state: 7_705 };
     let ctx = LactContext::lab();
-    let (state, _) = chain();
     let (alice, _) = wallet(11);
-    let cap = block_reward(state.height);
+    let height = crate::core::turnstile::H_PQ;
+    let cap = block_reward(height);
     let (tx, _, _) = pq_coinbase(&ctx, cap + 1, &alice, &mut rng);
     assert_eq!(tx.header.v_in, cap + 1);
-    let err = validate_lact_contents(&[tx], state.height).expect_err("over the reward");
+    let err = validate_lact_contents(&[tx], height).expect_err("over the reward");
     assert!(format!("{err}").contains("PQ coinbase mints"), "{err}");
 }
 
@@ -386,13 +429,13 @@ fn bogus_work_is_rejected_before_pq_proofs() {
     let mut rng = TestRng { state: 7_706 };
     let ctx = LactContext::lab();
     let mut lact = LactUtxoSet::new(ctx.clone());
-    let (mut state, ts) = chain();
+    let (mut state, ts) = activation_chain();
     let (alice, _) = wallet(12);
 
     // A coinbase whose proof layer is broken: `x2` no longer hashes its own
     // commitment, which the range-proof verifier checks and the canonical
     // encoding does not (so the payload still encodes and still has an id).
-    let total = block_reward(state.height).min(1_000_000);
+    let total = block_reward(state.height);
     let (mut coinbase, _, _) = pq_coinbase(&ctx, total, &alice, &mut rng);
     coinbase.outputs[0].coin.x2[0] ^= 1;
     coinbase
@@ -455,15 +498,19 @@ fn the_node_commit_sequence_persists_and_rewinds() {
         .expect("genesis commits");
 
     let mut lact = LactUtxoSet::lab();
-    let before = lact.len();
-
     let ctx = LactContext::lab();
     let mut rng = TestRng { state: 7_901 };
-    let (alice, _) = wallet(20);
-    let total = block_reward(state.height).min(1_000_000);
-    let (coinbase, _, _) = pq_coinbase(&ctx, total, &alice, &mut rng);
+    let (alice, alice_key) = wallet(20);
+    let (bob, _) = wallet(21);
+    // Below activation a payload may not carry a coinbase, so the coin the
+    // transfer spends is credited to the set directly.
+    let (coin, opening, outpoint) = fund_pq(&ctx, &mut lact, 500_000, &alice, &mut rng);
+    let before = lact.len();
+    let transfer = pq_transfer(
+        &ctx, outpoint, &coin, &opening, &alice_key, &bob, opening.value, &mut rng,
+    );
     let mut block = next_block(&state, &ts);
-    block.txs = vec![coinbase];
+    block.txs = vec![transfer];
     let height = state.height;
 
     // The node's order: record the undo against the set the block spends from,
@@ -475,7 +522,8 @@ fn the_node_commit_sequence_persists_and_rewinds() {
     let hash = compute_header_hash(&header);
     apply_lact_batch_skip_pow(&mut state, &mut lact, &block, &ts, hash)
         .expect("the block applies");
-    assert!(lact.len() > before, "the payload credited outputs");
+    assert!(!lact.contains(&outpoint), "the input is spent");
+    assert_eq!(lact.len(), before, "a transfer with no change keeps the count");
     storage
         .commit_chain_lact(
             height,
@@ -536,7 +584,8 @@ fn a_pq_block_on_a_fork_is_rewound_to_the_fork_point() {
             &state,
         )
         .expect("genesis commits");
-    let (alice, _) = wallet(1);
+    let (alice, alice_key) = wallet(1);
+    let (bob, _) = wallet(2);
 
     // Height 1: a legacy block, committed.
     let first = state.height;
@@ -554,13 +603,17 @@ fn a_pq_block_on_a_fork_is_rewound_to_the_fork_point() {
     let state_after_1 = state.clone();
     let ts_after_1 = ts.clone();
 
-    // Height 2: a PQ coinbase, committed with its payload and its undo.
+    // Height 2: a PQ payload, committed with its undo. The coin the transfer
+    // spends is credited directly: below activation a block may not mint one.
     let second = state.height;
-    let total = block_reward(second).min(1_000_000);
-    let (coinbase, _, _) = pq_coinbase(&ctx, total, &alice, &mut rng);
+    let (coin, opening, outpoint) = fund_pq(&ctx, &mut lact, 500_000, &alice, &mut rng);
+    let funded = lact.clone();
+    let transfer = pq_transfer(
+        &ctx, outpoint, &coin, &opening, &alice_key, &bob, opening.value, &mut rng,
+    );
     let mut b2 = next_block(&state, &ts);
-    b2.txs = vec![coinbase];
-    let undo = LactUndo::record(&set_after_1, &b2.txs).expect("undo");
+    b2.txs = vec![transfer];
+    let undo = LactUndo::record(&funded, &b2.txs).expect("undo");
     apply(&mut state, &mut lact, &b2, &mut ts).expect("b2");
     storage
         .commit_chain_lact(
@@ -584,10 +637,10 @@ fn a_pq_block_on_a_fork_is_rewound_to_the_fork_point() {
     let base = storage
         .lact_at(&set_after_2, state.height, second)
         .expect("set at the fork point");
-    assert_eq!(base.len(), set_after_1.len(), "the fork point is before the coinbase");
+    assert_eq!(base.len(), funded.len(), "the fork point is before the transfer");
     let mut fork_state = state_after_1.clone();
     let mut fork_ts = ts_after_1.clone();
-    let mut fork_lact = set_after_1.clone();
+    let mut fork_lact = funded.clone();
     let alt = next_block(&state_after_1, &fork_ts);
     apply(&mut fork_state, &mut fork_lact, &alt, &mut fork_ts).expect("alt");
     storage
@@ -672,7 +725,6 @@ fn a_sync_chunk_tells_pq_blocks_from_legacy_ones() {
 /// payload the template commits to is the payload the ledger needs.
 #[test]
 fn the_pools_selection_seals_into_a_block_that_applies() {
-    use super::lact::ledger::output_outpoint;
     use super::lact::mempool::LactMempool;
 
     let mut rng = TestRng { state: 3_311 };
@@ -682,16 +734,11 @@ fn the_pools_selection_seals_into_a_block_that_applies() {
     let (alice, alice_key) = wallet(1);
     let (bob, _) = wallet(2);
 
-    // Block 1 mints a coin to Alice.
-    let total = block_reward(state.height).min(1_000_000);
-    let (coinbase, coin, opening) = pq_coinbase(&ctx, total, &alice, &mut rng);
-    let mut b1 = next_block(&state, &ts);
-    b1.txs = vec![coinbase];
-    apply(&mut state, &mut lact, &b1, &mut ts).expect("b1");
+    // Alice holds a coin the pool will carry. It is credited directly: a block
+    // below activation may not mint a PQ one.
+    let (coin, opening, outpoint) = fund_pq(&ctx, &mut lact, 500_000, &alice, &mut rng);
 
     // She spends it, and the pool takes the transaction.
-    let coinbase_id = b1.txs[0].id().expect("id");
-    let outpoint = output_outpoint(&coinbase_id, 0);
     let tx = pq_transfer(
         &ctx,
         outpoint,
@@ -1641,4 +1688,34 @@ mod across_activation {
             "expected the missing coinbase to be named, got: {err:#}"
         );
     }
+}
+
+/// A PQ coinbase is the *activation* reward. Before `H_PQ` the legacy coinbase
+/// is, so a hand-built payload carrying one would mint beside the schedule and
+/// is refused outright.
+#[test]
+fn a_pq_coinbase_is_refused_before_activation() {
+    let ctx = LactContext::lab();
+    let (alice, _) = wallet(31);
+    let mut rng = TestRng { state: 0x0C0B };
+    let (coinbase, _, _) = pq_coinbase(&ctx, 1_000, &alice, &mut rng);
+    let turns = crate::core::turnstile::Turnstile::default();
+    let err = validate_lact_contents_with_burns(
+        std::slice::from_ref(&coinbase),
+        crate::core::turnstile::H_PQ - 1,
+        &[],
+        &turns,
+    )
+    .expect_err("a PQ coinbase before activation");
+    assert!(format!("{err}").contains("carries a PQ coinbase"), "{err}");
+
+    // The same payload is what activation asks for, once it mints the reward.
+    let (reward, _, _) = pq_coinbase(
+        &ctx,
+        block_reward(crate::core::turnstile::H_PQ),
+        &alice,
+        &mut rng,
+    );
+    validate_lact_contents_with_burns(&[reward], crate::core::turnstile::H_PQ, &[], &turns)
+        .expect("the reward is a PQ coinbase from activation");
 }
