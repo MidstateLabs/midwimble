@@ -387,6 +387,15 @@ enum WalletCmd {
     Balance,
     /// List known outputs.
     Coins,
+    /// Sweep every spendable legacy MDW coin into this wallet's PQ address.
+    ///
+    /// One way: the coins are burned in the same block that mints their PQ
+    /// replacement, and there is no path back.
+    Migrate {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Print this wallet's post-quantum receive address (`mwpq1…`).
     PqAddress,
     /// Sync the PQ half and print its balance.
@@ -1943,6 +1952,41 @@ fn run(cli: Cli) -> Result<()> {
                     let mut w = Wallet::open(&path, &password()?)?;
                     let r = w.sync(&client)?;
                     report_sync(&w, &r, true);
+                }
+                WalletCmd::Migrate { yes } => {
+                    let mut w = Wallet::open(&path, &password()?)?;
+                    let id = midwimble::wallet::pq::PqIdentity::from_phrase(w.phrase())?;
+                    let r = w.sync(&client)?;
+                    report_sync(&w, &r, false);
+                    let coins = w.spendable(r.tip);
+                    if coins.is_empty() {
+                        bail!("no spendable legacy MDW to migrate");
+                    }
+                    let total: u64 = coins.iter().map(|c| c.value).sum();
+                    out!("");
+                    out!("ONE WAY. This burns legacy MDW and mints PQ MDW:");
+                    out!("  amount   {}", format_amount(total));
+                    out!("  from     this wallet's spendable coins ({} coins)", coins.len());
+                    out!("  to       {}", id.address_text());
+                    out!("There is no path back, and no legacy change is kept.");
+                    if !yes {
+                        eprint!("Migrate now? [y/N] ");
+                        let mut line = String::new();
+                        std::io::stdin().read_line(&mut line)?;
+                        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                            out!("cancelled");
+                            return Ok(());
+                        }
+                    }
+                    let mut rng = midwimble::wallet::pq::os_rng();
+                    let m = midwimble::wallet::pq::migrate(&id, &coins, &mut rng)?;
+                    let body = serde_json::json!({ "bundle_hex": hex::encode(m.to_bytes()?) });
+                    let answer = client.post("/lact/migrate", &body)?;
+                    out!(
+                        "migrating: {}\nburn:      {}",
+                        format_amount(m.value()),
+                        answer["burn"].as_str().unwrap_or("(no burn returned)")
+                    );
                 }
                 WalletCmd::PqAddress => {
                     let w = Wallet::open(&path, &password()?)?;

@@ -41,6 +41,11 @@ byte-identical: no block, encoding or hash from earlier versions changes.
     spendable balance, the pool's pending transaction count and the coin count.
   - `midwimble wallet pq-send <ADDRESS> <AMOUNT> [--fee <FEE>]` — sync, build,
     sign and submit a PQ transfer to a `mwpq1…` address.
+  - `midwimble wallet migrate [--yes]` — sweep every spendable legacy MDW coin
+    into this wallet's `mwpq1…` address as one atomic `MigrationBundle`: the
+    legacy burn and the `LactKind::Mint` that receives it, submitted to
+    `/lact/migrate` together. One-way, whole coins, no legacy change; it prints
+    the amount and the destination and asks before it does it.
   PQ coins are kept in the wallet file alongside the legacy ones, and a file
   written before the PQ fields existed loads unchanged as "never scanned".
 

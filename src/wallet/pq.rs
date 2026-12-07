@@ -292,7 +292,14 @@ pub fn sync(client: &RpcClient, identity: &PqIdentity, state: &mut PqState) -> R
     let status = client.get("/lact/state")?;
     let tip = status["height"].as_u64().unwrap_or(0);
     let pending = status["mempool_count"].as_u64().unwrap_or(0) as usize;
-    let from = state.scanned_height;
+    // A wallet that has never scanned starts at activation, not at genesis: no
+    // block below `H_PQ` can carry a PQ payload, and walking 80,000 of them to
+    // learn that is a first run nobody should pay for.
+    let from = if state.scanned_height == 0 {
+        crate::core::turnstile::H_PQ
+    } else {
+        state.scanned_height
+    };
     let mut report = SyncReport {
         from,
         to: tip,

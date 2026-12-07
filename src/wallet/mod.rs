@@ -1175,6 +1175,48 @@ impl Wallet {
         b
     }
 
+    /// The coins this wallet may spend at `tip_height`, largest first.
+    ///
+    /// One definition, used by every spending path: a coin that is spent, that a
+    /// pending payment already references, or whose reward has not matured is not
+    /// a candidate, and nothing that spends value may look at the coin list any
+    /// other way.
+    fn spendable_candidates(&self, tip_height: u64) -> Vec<&WalletCoin> {
+        let mut candidates: Vec<&WalletCoin> = self
+            .data
+            .coins
+            .iter()
+            .filter(|c| {
+                c.spent_height.is_none()
+                    && c.pending_tx.is_none()
+                    && (!c.coinbase || tip_height >= c.height + COINBASE_MATURITY)
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.value.cmp(&a.value));
+        candidates
+    }
+
+    /// Every spendable coin, whole, with the openings that spend them.
+    ///
+    /// This is the same selection and the same `seed` → `(blinding,
+    /// owner_secret)` derivation `build_send` uses ([`Self::scan_coin`]), so a
+    /// migration spends through the path a payment already proves: no second
+    /// opinion about what a coin is worth or who may spend it.
+    pub fn spendable(&self, tip_height: u64) -> Vec<Spendable> {
+        self.spendable_candidates(tip_height)
+            .into_iter()
+            .filter_map(|c| {
+                let owned = self.scan_coin(c)?;
+                Some(Spendable {
+                    commitment: c.output.commitment,
+                    value: owned.value,
+                    blinding: owned.blinding,
+                    owner_secret: owned.owner_secret,
+                })
+            })
+            .collect()
+    }
+
     /// Builds a payment, reserves its coins and records it: syncing
     /// broadcasts it again until a block confirms it, unless
     /// [`Self::cancel_pending`] releases it. `tip_height` is the height of
@@ -1190,17 +1232,7 @@ impl Wallet {
         if amount == 0 {
             bail!("amount must be positive");
         }
-        let mut candidates: Vec<&WalletCoin> = self
-            .data
-            .coins
-            .iter()
-            .filter(|c| {
-                c.spent_height.is_none()
-                    && c.pending_tx.is_none()
-                    && (!c.coinbase || tip_height >= c.height + COINBASE_MATURITY)
-            })
-            .collect();
-        candidates.sort_by(|a, b| b.value.cmp(&a.value));
+        let candidates = self.spendable_candidates(tip_height);
         let mut chosen: Vec<Spendable> = Vec::new();
         let mut total = 0u64;
         let fee_for = |n: usize| fee.unwrap_or_else(|| suggested_fee(n.max(1) as u64));
