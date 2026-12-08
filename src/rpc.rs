@@ -903,9 +903,9 @@ async fn finality(AxState(node): AxState<NodeHandle>) -> ApiResult {
 }
 
 #[derive(Deserialize)]
-struct PayoutWeight {
-    address: String,
-    weight: u64,
+pub(crate) struct PayoutWeight {
+    pub(crate) address: String,
+    pub(crate) weight: u64,
 }
 
 /// Templates handed to a merged-mining pool, kept by mining hash until the
@@ -1287,22 +1287,22 @@ fn hex32_of(s: &str) -> std::result::Result<[u8; 32], (StatusCode, Json<Value>)>
 }
 
 #[derive(Deserialize)]
-struct TemplateBody {
-    payouts: Vec<PayoutWeight>,
+pub(crate) struct TemplateBody {
+    pub(crate) payouts: Vec<PayoutWeight>,
     #[serde(default)]
-    extra: Option<String>,
+    pub(crate) extra: Option<String>,
     /// The `mwpq1…` address the PQ coinbase pays, required at or after
     /// `H_PQ` and ignored before it. One address: per-share PQ splits are not
     /// expressible yet, and a pool that needs them must keep using the legacy
     /// coinbase (which the chain refuses from activation on).
     #[serde(default)]
-    payout_pq: Option<String>,
+    pub(crate) payout_pq: Option<String>,
     /// `false` keeps the template on the tip even while the node would build
     /// past a run of over-cap blocks (`core::orphan`): for a caller that
     /// needs its block to follow the tip it announced, as the pool's draw
     /// does. Absent, the node's own setting stands.
     #[serde(default)]
-    orphan_over_cap: Option<bool>,
+    pub(crate) orphan_over_cap: Option<bool>,
 }
 
 /// The tip, and the bond, for which a block on the base was found not to
@@ -1316,7 +1316,7 @@ static ORPHAN_DECLINED: std::sync::Mutex<Declined> = std::sync::Mutex::new(None)
 /// over-cap blocks, it builds on the block before the run where the node's
 /// bond counts in full there (`core::orphan`), as the node's own miner does;
 /// the caller hears how many blocks it would replace.
-async fn build_mining_template(
+pub(crate) async fn build_mining_template(
     node: &NodeHandle,
     body: TemplateBody,
 ) -> std::result::Result<
@@ -1399,6 +1399,7 @@ async fn build_mining_template(
         }
         None => (Vec::new(), None),
     };
+    let drew_migrations = !migrations.is_empty();
     let built = tokio::task::spawn_blocking(move || {
         let feed = feed.read().expect("relay feed lock poisoned");
         if let Some(base) = &base {
@@ -1411,7 +1412,11 @@ async fn build_mining_template(
                 Some(&feed),
             );
             match orphaning {
-                Some((template, receipts)) => return Ok((template, receipts, base.replaces())),
+                // The orphan body is the mempool's: it holds none of the drawn
+                // migrations' burns, so the caller must not attach their mints.
+                Some((template, receipts)) => {
+                    return Ok((template, receipts, base.replaces(), false))
+                }
                 None => {
                     if let Ok(mut d) = ORPHAN_DECLINED.lock() {
                         *d = Some((base.tip, signer));
@@ -1454,19 +1459,45 @@ async fn build_mining_template(
         } else {
             build(&txs).or_else(|_| build(&[]))
         };
-        built.map(|(template, receipts)| (template, receipts, 0))
+        built.map(|(template, receipts)| (template, receipts, 0, !migrations.is_empty()))
     })
     .await
     .map_err(bad)?
     .map_err(bad)?;
-    let (template, receipts, orphans) = built;
+    let (template, receipts, orphans, carried_migrations) = built;
     if let Some(payload) = payload {
         // The payload leads with the PQ coinbase paying the caller's address and
         // carries the mints of the burns this body holds; `with_lact` checks
         // every mint against them, so a body and payload that disagree fail here
         // rather than in a block.
+        //
+        // An orphan replacement's body holds none of the burns the draw named,
+        // so its mints are dropped — the payload `refresh_mining` builds for its
+        // orphan branch. Every `Mint` in a payload comes from that draw (the PQ
+        // mempool refuses a minted kind, `LactMempool::insert`), so dropping
+        // them leaves the coinbase and the queued transfers. Attaching them
+        // anyway refused every such template with a body/payload mismatch.
+        let payload = if drew_migrations && !carried_migrations {
+            payload
+                .into_iter()
+                .filter(|tx| tx.kind != crate::core::lact::tx::LactKind::Mint)
+                .collect()
+        } else {
+            payload
+        };
         let template = template.with_lact(payload).map_err(bad)?;
         return Ok((template, receipts, orphans));
+    }
+    // A block with no PQ payload is a legacy one, and a legacy block may not
+    // carry a burn: the apply path refuses it. The mempool no longer admits
+    // one, so this cannot normally be reached; refusing here keeps the
+    // producer from handing out a template no node accepts.
+    if let Some(burn) = crate::core::lact::burn::first_in_batch(&template.batch) {
+        return Err(bad(format!(
+            "a legacy template cannot carry turnstile burn {}: a burn is only valid in a \
+             block whose PQ payload mints it",
+            hex::encode(burn)
+        )));
     }
     Ok((template, receipts, orphans))
 }

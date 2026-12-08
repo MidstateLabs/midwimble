@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#07070a">
   <title>Midwimble: a MimbleWimble privacy chain merge-mined with Midstate</title>
-  <meta name="description" content="Midwimble is a MimbleWimble privacy chain with post-quantum confidential transactions (LACT+), merge-mined with and anchored to Midstate. Hidden amounts, no addresses on chain, view keys, a fixed 1,000,000 coin supply. Mainnet 31 October 2026.">
+  <meta name="description" content="Midwimble is a MimbleWimble privacy chain with post-quantum confidential transactions (LACT+), merge-mined with and anchored to Midstate. Hidden amounts, no addresses on chain, view keys, a fixed 1,000,000 coin supply. Live since 16 October 2026.">
   <link rel="canonical" href="https://midwimble.xyz/">
   <meta name="robots" content="index,follow">
 
@@ -13,13 +13,13 @@
   <meta property="og:site_name" content="Midwimble">
   <meta property="og:url" content="https://midwimble.xyz/">
   <meta property="og:title" content="Midwimble: private money with a place to return to">
-  <meta property="og:description" content="A MimbleWimble privacy chain with post-quantum confidential transactions. Hidden amounts, view keys, 1,000,000 coin cap. Mainnet 31 Oct 2026; LACT+ activates at block 87,000.">
+  <meta property="og:description" content="A MimbleWimble privacy chain with post-quantum confidential transactions. Hidden amounts, view keys, 1,000,000 coin cap. Live since 16 Oct 2026, 03:41 UTC; LACT+ activates at block 87,000.">
   <meta property="og:image" content="https://midwimble.xyz/assets/midwimble-logo.png">
   <meta property="og:image:alt" content="Midwimble logo">
 
   <meta name="twitter:card" content="summary">
   <meta name="twitter:title" content="Midwimble: private money with a place to return to">
-  <meta name="twitter:description" content="A MimbleWimble privacy chain merge-mined with and anchored to Midstate. Mainnet 31 Oct 2026; post-quantum LACT+ from block 87,000.">
+  <meta name="twitter:description" content="A MimbleWimble privacy chain merge-mined with and anchored to Midstate. Live since 16 Oct 2026; post-quantum LACT+ from block 87,000.">
   <meta name="twitter:image" content="https://midwimble.xyz/assets/midwimble-logo.png">
 
   <link rel="icon" href="assets/midwimble-logo.svg" type="image/svg+xml">
@@ -240,9 +240,9 @@
       {"@type": "Question", "name": "What is a view key for?",
        "acceptedAnswer": {"@type": "Answer", "text": "It lets someone see the payments to your address and their amounts without being able to spend anything, for example an accountant, an auditor or your mining pool."}},
       {"@type": "Question", "name": "Is Midwimble quantum-safe?",
-       "acceptedAnswer": {"@type": "Answer", "text": "Yes, for value held in the post-quantum layer. Since v2.0.0, LACT+ carries lattice-based confidential transactions with no elliptic curves, and v2.0.2 is the release every node, miner and pool must run before block 87,000, when the legacy pool becomes exit-only and rewards are PQ-only. Value left on the legacy chain keeps a dormant hash-based recovery claim anchored in Midstate but should be migrated before block 130,200."}},
+       "acceptedAnswer": {"@type": "Answer", "text": "Yes, for value held in the post-quantum layer. Since v2.0.0, LACT+ carries lattice-based confidential transactions with no elliptic curves, and v2.0.3 is the release every node, miner and pool must run before block 87,000, when the legacy pool becomes exit-only and rewards are PQ-only. Value left on the legacy chain keeps a dormant hash-based recovery claim anchored in Midstate but should be migrated before block 130,200."}},
       {"@type": "Question", "name": "What do I have to do before block 87,000?",
-       "acceptedAnswer": {"@type": "Answer", "text": "Run v2.0.2 on every node, miner and pool before block 87,000 (scheduled 15 December 2026, 13:41 UTC). Miners add --mine-to-pq <mwpq1…> to midwimble node or merge-mine, and --pq-address <mwpq1…> to midwimble pool and pool-mine; a pool refuses miners without one from that height. Legacy holders migrate before block 130,200, and split any single coin over 100 MDW with a legacy send-to-self before block 87,000, because a migration burns whole coins and keeps no legacy change."}},
+       "acceptedAnswer": {"@type": "Answer", "text": "Run v2.0.3 on every node, miner and pool before block 87,000 (scheduled 15 December 2026, 13:41 UTC). Miners add --mine-to-pq <mwpq1…> to midwimble node or merge-mine, and --pq-address <mwpq1…> to midwimble pool and pool-mine; a pool refuses miners without one from that height. Legacy holders migrate before block 130,200, and split any single coin over 100 MDW with a legacy send-to-self before block 87,000, because a migration burns whole coins and keeps no legacy change."}},
       {"@type": "Question", "name": "What does release on a pending payment do?",
        "acceptedAnswer": {"@type": "Answer", "text": "It stops your wallet waiting on that payment and makes the coins spendable again in the wallet. It does not cancel anything on the network: if the transaction was broadcast it can still confirm."}},
       {"@type": "Question", "name": "Can I speed up or cancel a payment?",
@@ -299,7 +299,7 @@
 
         <div class="status-line">
           <span class="dot"></span>
-          <span>Mainnet 31 Oct 2026, 00:00 UTC · v2.0.2 · GPL-3.0 · experimental, not audited</span>
+          <span>Live since 16 Oct 2026, 03:41 UTC · v2.0.3 · GPL-3.0 · experimental, not audited</span>
         </div>
       </div>
 
@@ -313,13 +313,17 @@
     <section class="sec" style="padding-top:0">
       <p class="note warn">
         <b>Upgrade required before block 87,000.</b> Every node, miner and pool
-        must run <b>v2.0.2</b> before the post-quantum activation, scheduled for
+        must run <b>v2.0.3</b> before the post-quantum activation, scheduled for
         <b>15 December 2026, 13:41 UTC</b>. v2.0.0 built its PQ ledger from the
         laboratory seed (<code>LAB_SEED</code>) instead of the network
         parameters, so it rejects every v2.0.1+ block at that height and leaves
-        the network; v2.0.2 also refuses to load a v2.0.0 database's PQ set
-        rather than run on the wrong parameters. Details:
-        <a href="https://github.com/ciphernom/midwimble/blob/main/docs/releases/v2.0.2.md">v2.0.2 release notes</a>.
+        the network; v2.0.3 also refuses to load a v2.0.0 database's PQ set
+        rather than run on the wrong parameters, and it refuses while the node
+        opens its database — before <code>--checkpoint</code> can run — so a
+        v2.0.0 data directory is upgraded by starting a fresh
+        <code>--data-dir</code> and resyncing from a checkpoint (or from
+        peers). Details:
+        <a href="https://github.com/ciphernom/midwimble/blob/main/docs/releases/v2.0.3.md">v2.0.3 release notes</a>.
       </p>
     </section>
 
@@ -481,7 +485,7 @@
             <tr><th scope="row">Genesis</th><td>16 Oct 2026, 03:41 UTC. Anchored to Bitcoin block 971,656 and Midstate block 334,607.</td></tr>
             <tr><th scope="row">Genesis block</th><td><code>7c45a2ef9d2f76134fe35f6016ef7df0dfef8d4f29dd5d02d4ae8144a10139b5</code></td></tr>
             <tr><th scope="row">Network magic</th><td><code>MIDWIMBLE_TESTNET_V3</code> <small>(kept for good on mainnet)</small></td></tr>
-            <tr><th scope="row">Mainnet</th><td>31 Oct 2026, 00:00 UTC, in place, with no restart</td></tr>
+            <tr><th scope="row">Mainnet switch (bond rules)</th><td>31 Oct 2026, 00:00 UTC, in place, with no restart</td></tr>
             <tr><th scope="row">Licence</th><td>GPL-3.0-or-later</td></tr>
             <tr><th scope="row">Audit</th><td>None yet</td></tr>
           </tbody>
@@ -644,7 +648,7 @@
         <b>Browser mining is legacy-only.</b> The wallet page's miner mines midstate
         shares for a Midwimble <em>legacy</em> address and pays through the pool's
         coinbase split, which stops at block 87,000. From activation the pool pays
-        one drawn PQ winner, so browser mining needs a <b>v2.0.2</b>-compatible pool
+        one drawn PQ winner, so browser mining needs a <b>v2.0.3</b>-compatible pool
         and an <code>mwpq1…</code> address, which the browser wallet cannot
         currently supply. Until then, mine to a PQ address with the CLI or
         <code>midstate-desktop</code>.
@@ -695,7 +699,7 @@ finality   1,000 midstate confs + 100 blocks</code></pre>
       <div class="grid2">
         <div class="card">
           <span class="tag" style="color:var(--purple2)">POST-QUANTUM, NOW</span>
-          <p><strong>v2.0.0 made this a post-quantum chain, not a chain with a plan; v2.0.2 is the release to run before it matters.</strong> A lattice-based layer (LACT+) carries confidential transactions whose payload is committed into the block's midstate, so the proof of work covers it. From block 87,000 new value enters it and the legacy pool becomes exit-only; from block 130,200 legacy spends are sealed. Nothing about the old chain is discarded: legacy blocks stay byte-for-byte what they were.</p>
+          <p><strong>v2.0.0 made this a post-quantum chain, not a chain with a plan; v2.0.3 is the release to run before it matters.</strong> A lattice-based layer (LACT+) carries confidential transactions whose payload is committed into the block's midstate, so the proof of work covers it. From block 87,000 new value enters it and the legacy pool becomes exit-only; from block 130,200 legacy spends are sealed. Nothing about the old chain is discarded: legacy blocks stay byte-for-byte what they were.</p>
           <p>Migrations move at most 100 coins per block and one per block, so <code>midwimble wallet migrate</code> packs a balance into bundles of that size and refuses a single legacy coin over the cap before it builds anything.</p>
           <p>For coins still on the legacy side, and for the records of everything before the turnstile, every output carries a hidden recovery commitment tied to the recipient's hash-based (MSS) key, part of every v1 address.</p>
           <p>If curves are ever broken, a future hard fork can activate a recovery epoch at an anchored checkpoint from before the break. Owners reclaim their coins with hash-based signatures. Elliptic-curve keys aren't consulted, so an attacker holding every curve secret still can't claim them, and total claims are capped at the checkpoint's supply.</p>
@@ -751,7 +755,7 @@ finality   1,000 midstate confs + 100 blocks</code></pre>
         <ol class="timeline">
           <li class="done"><b>16 Oct 2026, 03:41 UTC: genesis.</b><br><span class="dim">It commits to Bitcoin block 971,656 and Midstate block 334,607, both mined after the code freeze. Nobody could compute the genesis, or quietly pre-mine against it, before those blocks existed.</span></li>
           <li class="done"><b>Slow start.</b><br><span class="dim">The reward ramps over the first 30 days. About 1,270 coins, an eighth of a percent of the supply, are issued before mainnet.</span></li>
-          <li><b>31 Oct 2026, 00:00 UTC: mainnet.</b><br><span class="dim">Only the bond changes. Blocks stamped from then on need mainnet's 128 gMDS bond. Every node must run a build with the early phase before then; older builds split off at the first block after the switch.</span></li>
+          <li><b>31 Oct 2026, 00:00 UTC: mainnet switch.</b><br><span class="dim">Only the bond changes. Blocks stamped from then on need mainnet's 128 gMDS bond. Every node must run a build with the early phase before then; older builds split off at the first block after the switch.</span></li>
           <li><b>After the switch: anchor.</b><br><span class="dim">A checkpoint from past the switch is anchored in Midstate. Once it's final, the early history is settled for good.</span></li>
           <li><b>About 10 Nov 2026: Midstate Walk.</b><br><span class="dim">From block 37,300 the proof of work is Midstate Walk, a few hours before Midstate switches at its block 371,500. Every node must run v1.3-DIMEBAG or later before then, and any Midstate node v6.2.0 or later; older builds reject the first Walk block. Merged mining pauses between the two switches.</span></li>
         </ol>
@@ -860,7 +864,7 @@ midwimble wallet view-key</code></pre></div>
             <li>Browser wallet, explorer, view keys</li>
             <li>Launch parameters set and published</li>
           </ul>
-          <p class="dim" style="margin:18px 0 0;font-size:14px">Tests: 585 unit tests with <code>fast-mining</code> (518 with production constants), 38 integration tests and 11 doc tests. The integration tests run real nodes through sync, reorgs, lying peers, Dandelion++ payments, merged mining, the pool, the block-87,000 activation, quantum-recovery attacks and pruning.</p>
+          <p class="dim" style="margin:18px 0 0;font-size:14px">Tests: 588 unit tests with <code>fast-mining</code> (519 with production constants), 38 integration tests and 11 doc tests. The integration tests run real nodes through sync, reorgs, lying peers, Dandelion++ payments, merged mining, the pool, the block-87,000 activation, quantum-recovery attacks and pruning.</p>
         </div>
 
         <div class="status-card planned">
@@ -934,7 +938,7 @@ midwimble wallet view-key</code></pre></div>
         <details><summary>How private is it?</summary><div><p>Amounts are hidden, there are no addresses on chain, and Dandelion++ obscures where a payment started. Which outputs a transaction spends is visible, outputs in one proof group are linked, and there's no classic cut-through. See <a href="#privacy">Privacy</a>.</p></div></details>
         <details><summary>What's a view key for?</summary><div><p>Letting someone see the payments to your address and their amounts without being able to spend anything: an accountant, an auditor, or your mining pool.</p></div></details>
         <details><summary>Is it quantum-safe?</summary><div><p>For value in the post-quantum layer, yes. LACT+ carries lattice-based confidential transactions with no elliptic curves, and from block 87,000 new value enters it while rewards become PQ-only. Legacy coins are still elliptic-curve until you migrate them: run <code>midwimble wallet migrate</code> (or use <code>midstate-desktop</code>) before block 130,200, after which legacy spends are sealed. Every legacy output also keeps a dormant hash-based recovery claim anchored in Midstate, which a future hard fork could activate after a curve break.</p></div></details>
-        <details><summary>What do I have to do before block 87,000?</summary><div><p>Run <b>v2.0.2</b> on every node, miner and pool before block 87,000 (scheduled 15 December 2026, 13:41 UTC). If you mine, add <code>--mine-to-pq &lt;mwpq1…&gt;</code> to <code>midwimble node</code> / <code>midwimble merge-mine</code>, and <code>--pq-address &lt;mwpq1…&gt;</code> to <code>midwimble pool</code> and <code>midwimble pool-mine</code>; a pool refuses miners without one from that height. If you hold legacy MDW, migrate it before block 130,200, and split any single coin over 100 MDW with a legacy send-to-self before block 87,000 (a migration burns whole coins and keeps no change). v2.0.0 nodes reject every v2.0.1+ block at that height, because they derive their PQ ledger from the laboratory seed.</p></div></details>
+        <details><summary>What do I have to do before block 87,000?</summary><div><p>Run <b>v2.0.3</b> on every node, miner and pool before block 87,000 (scheduled 15 December 2026, 13:41 UTC). If you mine, add <code>--mine-to-pq &lt;mwpq1…&gt;</code> to <code>midwimble node</code> / <code>midwimble merge-mine</code>, and <code>--pq-address &lt;mwpq1…&gt;</code> to <code>midwimble pool</code> and <code>midwimble pool-mine</code>; a pool refuses miners without one from that height. If you hold legacy MDW, migrate it before block 130,200, and split any single coin over 100 MDW with a legacy send-to-self before block 87,000 (a migration burns whole coins and keeps no change). v2.0.0 nodes reject every v2.0.1+ block at that height, because they derive their PQ ledger from the laboratory seed.</p></div></details>
         <details><summary>What does "release" on a pending payment do?</summary><div><p>It stops your wallet waiting on that payment and makes the coins spendable again in the wallet. It doesn't cancel anything on the network: if the transaction was broadcast it can still confirm.</p></div></details>
         <details><summary>Can I speed up or cancel a payment?</summary><div><p>Not yet. The mempool is first-seen and doesn't accept fee-bumped replacements.</p></div></details>
         <details><summary>Why is the pool fee 12.5%?</summary><div><p>It's temporary, while Midwimble gets going.</p></div></details>
@@ -973,7 +977,7 @@ midwimble wallet view-key</code></pre></div>
       <h2>Private present.<br>Durable past.</h2>
       <p>
         A privacy chain that knows what to do when cryptography changes.
-        Mainnet 31 October 2026.
+        Live since 16 October 2026, with full bond rules from 31 October.
       </p>
       <a class="button primary" href="wallet/">Open the wallet</a>
     </section>

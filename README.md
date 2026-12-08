@@ -13,17 +13,22 @@ block **87,000** new value enters that layer and the legacy pool becomes
 exit-only; from block **130,200** the legacy pool is sealed. What is left of the
 old chain has a dormant hash-based recovery claim under it either way.
 
-**Status:** Mainnet since 31 October 2026. Not audited.
+**Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
+31 October 2026. Not audited.
 
-The current release is **v2.0.2**. **Every node, miner and pool must run v2.0.2
+The current release is **v2.0.3**. **Every node, miner and pool must run v2.0.3
 before block 87,000** (scheduled for 15 December 2026, 13:41 UTC, if blocks
 arrive on time): from that height a v2.0.0 node rejects every block the new
 rules accept and leaves the network. v2.0.0 derived its PQ ledger from the
 laboratory seed (`LAB_SEED`); v2.0.1 and later derive every commitment from
 `midstate.pq.params.v1`, so the two disagree about what a valid PQ block is
-from `87,000` on, and a v2.0.0 database is refused rather than loaded by v2.0.2
-(`PQ snapshot was written under the laboratory seed`). Notes:
-`docs/releases/v2.0.2.md`. `midwimble --version` prints the release;
+from `87,000` on, and a v2.0.0 database is refused rather than loaded by v2.0.3
+(`PQ snapshot was written under the laboratory seed`). That refusal fires while
+the node opens its database, before `--checkpoint` can run, so an operator
+upgrading a v2.0.0 data directory must start with a fresh `--data-dir` and
+resync from a checkpoint (or from peers); the old directory can stay on disk
+untouched. Notes: `docs/releases/v2.0.3.md`. `midwimble --version` prints the
+release;
 `midwimble params` prints the schedule, including the activation height, the
 sunset height (block 130,200, 30 days later) and the per-block turnstile cap.
 
@@ -435,7 +440,7 @@ Each hash is exactly its nonce's walk (`core/walk.rs`, midstate's, whole).
 ## Usage
 
 ```sh
-midwimble --version                               # 2.0.2
+midwimble --version                               # 2.0.3
 midwimble params                                  # launch parameters, emission, activation height, turnstile cap
 export MIDWIMBLE_PASSWORD=...
 midwimble wallet --wallet w.mww create            # prints a v1 address + 24 words (recovery key: ~seconds to a minute)
@@ -514,7 +519,7 @@ not scheduled yet.
 - `POST /mining/template` (weighted payouts, `extra`, receipts; `payout_pq` is required at or after `87,000` and the reply carries a `lact_template` envelope to submit at `/lact/submit`; `prev_hash` and `orphans` say whether it builds past over-cap blocks)
 - `POST /mining/bind` (copies of a template with their own `extra`, re-signed, one per pool miner)
 - `POST /mining/submit`
-- `POST /merge/job`, `POST /merge/found` (both take `payout_pq` from `87,000`)
+- `POST /merge/job` (takes `payout_pq` from `87,000`; the node keeps the template and its PQ payload), `POST /merge/found` (seals the job the node kept and submits it)
 - `POST /peers`
 - `GET /utxos` (unspent outputs, for wallets on pruned nodes)
 - `GET /anchors`, `POST /anchors`
@@ -597,8 +602,12 @@ known discrete log — and a `LactKind::Mint` in the same block receives them at
 
 From **block 87,000** (`H_PQ`, scheduled 15 December 2026, 13:41 UTC) the
 legacy pool becomes exit-only: no legacy payments, no legacy change, no legacy
-coinbase, and rewards are PQ-only. The legacy mempool refuses anything that is
-not a burn, and crossing the height purges what it held. From **block 130,200**
+coinbase, and rewards are PQ-only. The legacy mempool closes at the height —
+every transaction waiting is purged at the crossing and nothing new is accepted
+after it, so it cannot fill with work that can never be mined — and migrations
+enter only through `/lact/migrate`, as a burn and its mint drawn together. A
+burn is never relayed as a standalone legacy transaction, at any height: only a
+block whose PQ payload mints it may carry one. From **block 130,200**
 (`H_SUNSET`, 30 days later) it is sealed: no legacy spend of any kind is valid.
 A per-block velocity cap of **100 MDW** bounds how much one block may burn, on
 top of a hard supply cap, so a curve break cannot drain the pool in a block.
@@ -646,11 +655,12 @@ Upcoming:
   retarget described under **Bond retarget** above.
 - **Block 87,000 (`H_PQ`, scheduled 15 December 2026, 13:41 UTC):** the legacy
   pool becomes exit-only and rewards are PQ-only. **Every node, miner and pool
-  must run v2.0.2 before this height.** A v2.0.0 node builds its PQ ledger from
+  must run v2.0.3 before this height.** A v2.0.0 node builds its PQ ledger from
   `LAB_SEED` instead of `midstate.pq.params.v1`, so it rejects every v2.0.1+
-  block at this height and leaves the network; v2.0.2 also refuses to load a
-  v2.0.0 database's PQ set rather than run on the wrong parameters
-  (`docs/releases/v2.0.2.md`).
+  block at this height and leaves the network; v2.0.3 also refuses to load a
+  v2.0.0 database's PQ set rather than run on the wrong parameters, and that
+  refusal happens at startup, so the upgrade path is a fresh `--data-dir`
+  resynced from a checkpoint (`docs/releases/v2.0.3.md`).
 - **Block 130,200 (`H_SUNSET`, 14 January 2027, 13:41 UTC):** the legacy pool is
   sealed for good. Any legacy value not migrated by then is unspendable.
 

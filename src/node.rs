@@ -2587,6 +2587,14 @@ impl Node {
             .retain(|_, (tx, _)| {
                 crate::core::state::apply_body(&self.state, tx, None, 0).is_ok()
             });
+        // A migration whose coins this block spent can never be built again:
+        // the burn it carries would spend an output the chain no longer holds,
+        // and every template that selected it would fail. Re-checking here, on
+        // every adoption, is what keeps a stale bundle out of the next
+        // template — including a bundle queued before activation whose coin an
+        // ordinary legacy block spent.
+        self.migration_pool
+            .retain_valid(&self.state, &crate::core::turnstile::Turnstile::default());
         self.cache_state();
         self.push_light_tip(batch);
         self.publish_info();
@@ -2823,16 +2831,14 @@ impl Node {
         self.resolve_block(&hash, Ok(()));
         self.adopt_block(state, &block.batch, height);
         // A block that carried a migration leaves its bundle stale — the burn is
-        // on chain and the coin it spent is gone — so the pool drops it by burn
-        // and re-checks the rest against the state this block left. Without
-        // this the next template would select a bundle whose input no longer
-        // exists and build a block no node accepts.
+        // on chain and the coin it spent is gone. `adopt_block`'s re-check
+        // already drops it by that spent input; removing it by burn here is the
+        // precise form, so its removal does not rest on a rule that happens to
+        // catch it.
         if let Ok(burns) = crate::core::lact::burn::burns_in(&block.batch) {
             let moved: Vec<[u8; 32]> = burns.iter().map(|b| b.commitment).collect();
             self.migration_pool.remove_confirmed(&moved);
         }
-        self.migration_pool
-            .retain_valid(&self.state, &crate::core::turnstile::Turnstile::default());
         self.network
             .broadcast_except(from, Message::Batch(block.batch.clone()));
         if let Some(msg) = LactMessage::block(&block) {
@@ -5220,7 +5226,7 @@ impl Node {
                 // A migration rides whole or not at all: its burn goes into this
                 // body only because its mint goes into the payload below.
                 let gates = crate::core::turnstile::Turnstile::default();
-                let migrations: Vec<crate::core::lact::migration::MigrationBundle> = self
+                let mut migrations: Vec<crate::core::lact::migration::MigrationBundle> = self
                     .migration_pool
                     .select_for_block(
                         gates.burn_budget(self.state.height),
@@ -5230,34 +5236,36 @@ impl Node {
                     .cloned()
                     .collect();
                 txs.extend(migrations.iter().map(|m| m.burn.clone()));
-                let built = crate::core::template::build_template_relayed(
-                    state,
-                    timestamps,
-                    &txs,
-                    &payouts,
-                    [0u8; 32],
-                    None,
-                    bond.as_ref(),
-                    Some(&feed),
-                )
-                .or_else(|e| {
-                    tracing::warn!(
-                        "Template with {} transactions failed ({:#}); mining an empty block",
-                        txs.len(),
-                        e
-                    );
+                let build = |txs: &[crate::core::mw::Transaction]| {
                     crate::core::template::build_template_relayed(
                         state,
                         timestamps,
-                        &[],
+                        txs,
                         &payouts,
                         [0u8; 32],
                         None,
                         bond.as_ref(),
                         Some(&feed),
                     )
-                })
-                .map(|(t, _)| t);
+                    .map(|(t, _)| t)
+                };
+                let built = match build(&txs) {
+                    Ok(t) => Ok(t),
+                    Err(e) => {
+                        tracing::warn!(
+                            "Template with {} transactions failed ({:#}); mining an empty block",
+                            txs.len(),
+                            e
+                        );
+                        // The fallback body carries none of the migrations'
+                        // burns, so their mints must not ride in the payload:
+                        // `with_lact` refuses a mint whose burn the body does
+                        // not hold, and keeping the selection here left the
+                        // miner stopped on every tick instead of mining.
+                        migrations.clear();
+                        build(&[])
+                    }
+                };
                 (built, migrations)
             }
         };
@@ -5304,15 +5312,33 @@ impl Node {
                             t
                         }
                         Err(e) => {
-                            // Only an over-budget payload can get here, which
-                            // `select_for_block` does not produce: refuse this
-                            // template rather than mine a hash no node accepts.
+                            // A body and payload that disagree, or one over the
+                            // block's PQ budget: refuse this template rather
+                            // than mine a hash no node accepts. The next tick
+                            // builds a fresh selection.
                             tracing::warn!("PQ payload refused for this template: {e:#}");
                             self.mining_lact.clear();
                             return;
                         }
                     }
                 };
+                // Without a PQ payload the block is a legacy one, and a legacy
+                // block may not carry a burn: the apply path refuses it
+                // (`allow_burns`), so mining it would spend the work and leave
+                // the same body to fail again. The mempool no longer admits a
+                // burn, which is what keeps this unreachable; refusing here is
+                // the belt to that brace.
+                if t.lact_txs.is_empty() {
+                    if let Some(burn) = crate::core::lact::burn::first_in_batch(&t.batch) {
+                        tracing::error!(
+                            "Refusing to mine a legacy template carrying turnstile burn {}: a \
+                             burn is only valid in a block whose PQ payload mints it",
+                            hex::encode(burn)
+                        );
+                        self.mining_lact.clear();
+                        return;
+                    }
+                }
                 if let Some(b) = base.filter(|b| b.height() == t.height) {
                     if !self.orphan.announced {
                         self.orphan.announced = true;
@@ -5905,5 +5931,270 @@ async fn bootstrap_from_checkpoint(
                 }
             }
         }
+    }
+}
+
+/// Liveness regressions around the migration pool and the templates it feeds:
+/// a producer must never be left holding a mint whose burn its body lacks.
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+    use crate::core::lact::burn::BurnNote;
+    use crate::core::lact::coin::Coin;
+    use crate::core::lact::migration::MigrationBundle;
+    use crate::core::lact::stealth::MasterSeed;
+    use crate::core::lact::tx::{LactKind, MintTicket, PayRef};
+    use crate::core::lact::RngCore;
+    use crate::core::mw::builder::{build_transaction_with_burn, Spendable};
+    use crate::core::mw::crypto::{commit, compress, random_scalar};
+    use crate::core::mw::stealth::PAYLOAD_LEN;
+    use crate::core::mw::{Output, WalletKeys};
+    use crate::core::turnstile::H_PQ;
+    use crate::core::types::{
+        issued_before, utxo_leaf, UtxoEntry, GENESIS_TARGET, GENESIS_TIMESTAMP, TARGET_BLOCK_TIME,
+    };
+    use curve25519_dalek::ristretto::RistrettoPoint;
+    use std::time::Duration;
+
+    /// SplitMix64, for reproducible PQ proofs.
+    struct TestRng {
+        state: u64,
+    }
+
+    impl RngCore for TestRng {
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            for chunk in dst.chunks_mut(8) {
+                self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let b = z.to_le_bytes();
+                chunk.copy_from_slice(&b[..chunk.len()]);
+            }
+        }
+    }
+
+    fn pq_address(tag: u8) -> PqAddress {
+        MasterSeed::from_bytes([tag; 32]).address()
+    }
+
+    /// A legacy coin as the chain holds it: the opening a burn spends, and the
+    /// output an entry in the UTXO set is built from.
+    fn coin(value: u64) -> (Spendable, Output) {
+        let blinding = random_scalar();
+        let owner_secret = random_scalar();
+        let commitment = compress(&commit(value, &blinding));
+        let owner_key = compress(&RistrettoPoint::mul_base(&owner_secret));
+        let output = Output {
+            commitment,
+            owner_key,
+            ephemeral_key: owner_key,
+            view_tag: 0,
+            payload: vec![0u8; PAYLOAD_LEN],
+            recovery_commitment: [0u8; 32],
+        };
+        (
+            Spendable {
+                commitment,
+                value,
+                blinding,
+                owner_secret,
+            },
+            output,
+        )
+    }
+
+    /// The pair a wallet hands to `/lact/migrate`: the whole coin burned, and
+    /// the PQ mint that receives it.
+    fn bundle(spend: &Spendable, to: &PqAddress, rng: &mut TestRng) -> MigrationBundle {
+        let ctx = LactContext::network();
+        let note = BurnNote {
+            value: spend.value,
+            mask: random_scalar().to_bytes(),
+            recipient: BurnNote::recipient_of(to),
+        };
+        let burn = build_transaction_with_burn(
+            std::slice::from_ref(spend),
+            &[],
+            Some(&note),
+            &WalletKeys::random().address(),
+            0,
+            0,
+        )
+        .expect("burn transaction")
+        .tx;
+        let burn_commitment = note.output().expect("burn output").commitment;
+        let (pay, opening) = Coin::create(&ctx, spend.value, rng).expect("coin");
+        let mint = LactTx::mint(
+            &ctx,
+            MintTicket {
+                burn: burn_commitment,
+                recipient: note.recipient,
+            },
+            to,
+            &PayRef {
+                coin: &pay,
+                opening: &opening,
+                to,
+            },
+            rng,
+        )
+        .expect("mint");
+        MigrationBundle { burn, mint }
+    }
+
+    /// A node whose chain claims to be at `height`, holding `output` live. The
+    /// storage behind it is genesis only: nothing here needs history, and every
+    /// template these tests build reads what it needs from the state.
+    async fn node_at(dir: &std::path::Path, height: u64, output: &Output) -> (Node, NodeHandle) {
+        let mut config = NodeConfig::new(dir.join("node"), "/ip4/127.0.0.1/tcp/0".parse().unwrap());
+        config.poll_interval = Duration::from_secs(60);
+        config.mining_threads = 1;
+        let (mut node, handle) = Node::new(config).await.expect("node");
+        let mut state = State::genesis();
+        state.height = height;
+        state.timestamp = GENESIS_TIMESTAMP + (height - 1) * TARGET_BLOCK_TIME;
+        state.target = GENESIS_TARGET;
+        state.supply = issued_before(height);
+        let entry = UtxoEntry {
+            output_hash: output.metadata_hash(),
+            owner_key: output.owner_key,
+            recovery_commitment: output.recovery_commitment,
+            height: 1,
+            coinbase: false,
+        };
+        state
+            .utxo_set
+            .insert(utxo_leaf(&output.commitment, &entry), true);
+        state.utxos.insert(output.commitment, entry);
+        node.state = state;
+        node.timestamps = vec![node.state.timestamp].into();
+        (node, handle)
+    }
+
+    /// A bundle whose coin an ordinary legacy block spent must not stop the
+    /// miner. `refresh_mining` drops the selection when it has to fall back to
+    /// an empty body, so the payload it mines is the coinbase alone; keeping
+    /// the selection left `with_lact` refusing the template on every tick, and
+    /// the producer never started the miner again.
+    #[tokio::test]
+    async fn a_stale_migration_does_not_stop_the_miner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spend, output) = coin(1_000_000);
+        let (mut node, _handle) = node_at(dir.path(), H_PQ, &output).await;
+        node.config.mine_to_pq = Some(pq_address(1));
+        let mut rng = TestRng { state: 0x5EED };
+        let queued = bundle(&spend, &pq_address(1), &mut rng);
+        node.admit_migration(queued, None)
+            .expect("the bundle is queued while its coin is live");
+        assert_eq!(node.migration_pool.len(), 1);
+
+        // A legacy block spends the coin the bundle burns. `adopt_block` would
+        // have re-checked the pool and dropped it; removing it here keeps the
+        // stale bundle queued, which is the state a node that never revalidated
+        // would be in.
+        node.state.utxos.remove(&spend.commitment);
+
+        node.refresh_mining();
+
+        assert!(
+            node.miner.is_running(),
+            "a stale bundle must not leave the miner stopped"
+        );
+        assert_eq!(
+            node.mining_lact.len(),
+            1,
+            "the fallback payload is the coinbase alone, got {:?}",
+            node.mining_lact.iter().map(|t| t.kind).collect::<Vec<_>>()
+        );
+        assert_eq!(node.mining_lact[0].kind, LactKind::Coinbase);
+        node.miner.stop();
+    }
+
+    /// An orphan replacement's body is the mempool's, so the payload attached to
+    /// it must not carry the mints the draw produced: that mismatch used to turn
+    /// `/mining/template`, `/lact/template` and `/merge/job` into a 500 whenever
+    /// the node planned an orphan replacement with a migration queued.
+    ///
+    /// Fast-mining only: the orphan base needs a block that counts in full, and
+    /// an unsigned block is credited in full only in a test build.
+    #[cfg(feature = "fast-mining")]
+    #[tokio::test]
+    async fn an_orphan_template_drops_the_migration_it_cannot_carry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spend, output) = coin(1_000_000);
+        let (mut node, handle) = node_at(dir.path(), H_PQ, &output).await;
+        // A bond is what makes `orphan_template` consider the base at all; it
+        // needs no registration to build an unsigned block. The RPC reads the
+        // shared slot, not the config it was built from.
+        *node.mining_bond.write().expect("mining bond lock poisoned") =
+            Some(crate::core::bond::MinerBond {
+                secret: curve25519_dalek::scalar::Scalar::from(9u64),
+                bond_id: [0x19; 32],
+                registration: None,
+                midstate: None,
+                co_bonds: Vec::new(),
+            });
+        let mut rng = TestRng { state: 0xC0DE };
+        node.admit_migration(bundle(&spend, &pq_address(2), &mut rng), None)
+            .expect("the migration is queued");
+
+        // The tip ends a run of one unsigned block: the node would build past
+        // it, and reports one replacement to the caller. `info` is what the RPC
+        // reads, so the fabricated tip goes there too.
+        {
+            let mut info = node.info.write().expect("node info lock poisoned");
+            info.state = node.state.clone();
+            info.orphan_base = Some(std::sync::Arc::new(crate::core::orphan::OrphanBase {
+                state: node.state.clone(),
+                timestamps: node.timestamps.iter().copied().collect(),
+                tip: node.state.header_hash,
+                tip_weight: node.state.weight(),
+                run_signers: vec![None],
+                carried: Vec::new(),
+            }));
+        }
+
+        let body = crate::rpc::TemplateBody {
+            payouts: Vec::new(),
+            extra: None,
+            payout_pq: Some(pq_address(3).encode()),
+            orphan_over_cap: Some(true),
+        };
+        // The node's event loop is not running: drive its command channel here,
+        // so the call sees the same node state a running node would and nothing
+        // republishes `info` underneath it.
+        let mut call = Box::pin(crate::rpc::build_mining_template(&handle, body));
+        let (template, _receipts, orphans) = loop {
+            tokio::select! {
+                cmd = node.commands.recv() => {
+                    node.handle_command(cmd.expect("the handle outlives the call"));
+                }
+                result = &mut call => {
+                    break result.expect("an orphan template with a queued migration must build")
+                }
+            }
+        };
+
+        assert_eq!(orphans, 1, "the orphan base won");
+        assert!(
+            template.batch.body.body.kernels.is_empty(),
+            "the orphan body is the mempool's and carries no migration"
+        );
+        assert!(
+            template.lact_txs.iter().all(|t| t.kind != LactKind::Mint),
+            "the payload may not carry a mint its body cannot claim: {:?}",
+            template.lact_txs.iter().map(|t| t.kind).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            template
+                .lact_txs
+                .iter()
+                .filter(|t| t.kind == LactKind::Coinbase)
+                .count(),
+            1,
+            "the PQ coinbase still rides"
+        );
     }
 }

@@ -60,7 +60,7 @@ use curve25519_dalek::scalar::Scalar;
 use crate::core::lact::stealth::PqAddress;
 use crate::core::mw::crypto::{commit, compress, decompress, Point32};
 use crate::core::mw::stealth::PAYLOAD_LEN;
-use crate::core::mw::transaction::Output;
+use crate::core::mw::transaction::{Output, Transaction};
 use crate::core::types::Batch;
 
 use super::shake::shake256;
@@ -245,6 +245,36 @@ pub fn is_burn_marked(output: &Output) -> bool {
 /// Whether an output is a burn *and* carries a burn note.
 pub fn is_burn_output(output: &Output) -> bool {
     is_burn_marked(output) && output.payload.len() == BURN_NOTE_LEN && BurnNote::parse(&output.payload).is_some()
+}
+
+/// The commitment of the first burn-marked output in `tx`, if any.
+///
+/// The legacy mempool refuses a transaction that carries one: a burn is only
+/// legal in a block whose PQ payload mints it, and a transaction waiting in a
+/// pool has no payload to carry. Selecting one into a legacy body would build
+/// a block the apply path refuses (`Turnstile::check_legacy_body` /
+/// `allow_burns`), so the producer would waste its work and the same
+/// transaction would poison every template that took it.
+pub fn first_in_tx(tx: &Transaction) -> Option<[u8; 32]> {
+    tx.body
+        .outputs
+        .iter()
+        .flat_map(|g| &g.outputs)
+        .find(|o| is_burn_marked(o))
+        .map(|o| o.commitment)
+}
+
+/// The commitment of the first burn-marked output in a block's legacy body,
+/// if any.
+///
+/// The producers use this before sealing a template that carries no PQ
+/// payload, where a burn can never be claimed.
+pub fn first_in_batch(batch: &Batch) -> Option<[u8; 32]> {
+    batch
+        .body
+        .outputs()
+        .find(|o| is_burn_marked(o))
+        .map(|o| o.commitment)
 }
 
 /// Checks that an output really is a burn and returns what it burns.

@@ -41,9 +41,13 @@ impl Entry {
 /// Whether `tx` is a turnstile burn and nothing else: exactly one output, and it
 /// is a burn that carries its note (`core::lact::burn`).
 ///
-/// From `H_PQ` the legacy pool is exit-only, so this is the only shape a legacy
-/// transaction may have: the block rules refuse any other body output, any fee
-/// and any legacy reward (`core::turnstile::Turnstile::check_legacy_body`).
+/// From `H_PQ` the block rules allow a legacy body nothing but these, so this is
+/// the shape the exit-only check below names. It is not a shape admission ever
+/// accepts: a burn is only valid in a block whose PQ payload mints it, and a
+/// transaction in this pool has no payload, so `Mempool::check` refuses one at
+/// every height and `purge_non_burns` therefore empties the pool at the
+/// crossing. The test stays because the purge has to keep exactly what the block
+/// rules allow, whatever an operator's node happened to be holding.
 fn is_turnstile_burn(tx: &Transaction) -> bool {
     let mut outputs = tx.body.outputs.iter().flat_map(|g| &g.outputs);
     match (outputs.next(), outputs.next()) {
@@ -113,12 +117,11 @@ impl Mempool {
         if self.entries.contains_key(&tx.hash()) {
             bail!("transaction already in pool");
         }
-        if already_validated {
-            tx.validate_structure(Context::Relay)?;
-            tx.verify_sums()?;
-        } else {
-            tx.validate(Context::Relay)?;
-        }
+        // The shape rules come first: they are a few comparisons, while the
+        // proof layer below is the expensive part. Neither depends on anything
+        // a peer can change by making the node look at state, so a transaction
+        // the height alone refuses costs one hash and a scan of its outputs.
+        //
         // From activation nothing but a turnstile burn can be mined, so a legacy
         // payment or change output is refused here rather than filling the pool
         // with transactions no producer may put in a block.
@@ -129,6 +132,26 @@ impl Mempool {
                 state.height,
                 crate::core::turnstile::H_PQ
             );
+        }
+        // A burn is never relayed, at any height: it is only valid in a block
+        // whose PQ payload mints it, and a transaction waiting in this pool has
+        // no payload to carry. A miner that selected one would build a legacy
+        // body the apply path refuses (`allow_burns`), so the work would be
+        // wasted and the same transaction would fail every later template.
+        // Migrations enter through `/lact/migrate`, which takes the burn and
+        // its mint as one pair.
+        if let Some(burn) = crate::core::lact::burn::first_in_tx(tx) {
+            bail!(
+                "transaction carries turnstile burn {}: a burn is only valid in a block whose \
+                 PQ payload mints it, so a migration is submitted with `/lact/migrate`",
+                hex::encode(burn)
+            );
+        }
+        if already_validated {
+            tx.validate_structure(Context::Relay)?;
+            tx.verify_sums()?;
+        } else {
+            tx.validate(Context::Relay)?;
         }
         let fee = tx.fee()?;
         let min_fee = tx.weight().saturating_mul(MIN_FEE_PER_WEIGHT);
@@ -432,6 +455,58 @@ mod tests {
             .to_string()
             .contains("already spent"));
         assert_eq!(pool.len(), 1);
+    }
+
+    /// A burn-marked output is refused at admission, at any height: a burn is
+    /// only valid in a block whose PQ payload mints it, and a transaction
+    /// waiting in this pool has no payload to carry. Before this rule a burn
+    /// sat in the pool, every template that selected it built a body the apply
+    /// path refuses (`allow_burns`), and the miner stalled on it.
+    #[test]
+    fn a_legacy_burn_is_refused_at_admission() {
+        use crate::core::lact::burn::BurnNote;
+        use crate::core::lact::stealth::MasterSeed;
+        use crate::core::mw::builder::build_transaction_with_burn;
+        use crate::core::mw::crypto::random_scalar;
+        use crate::core::turnstile::H_PQ;
+
+        let s = setup();
+        assert!(s.state.height < H_PQ, "the chain is below activation");
+        let fee = 100_000;
+        let note = BurnNote {
+            value: s.coin.value - fee,
+            mask: random_scalar().to_bytes(),
+            recipient: BurnNote::recipient_of(&MasterSeed::from_bytes([0x5a; 32]).address()),
+        };
+        let burn = build_transaction_with_burn(
+            std::slice::from_ref(&s.coin),
+            &[],
+            Some(&note),
+            &s.keys.address(),
+            fee,
+            0,
+        )
+        .expect("burn transaction")
+        .tx;
+        // The shape the exit-only pool would have accepted with open arms: one
+        // output, a burn that carries its note, and a fee over the relay floor.
+        assert_eq!(
+            burn.body.outputs.iter().map(|g| g.outputs.len()).sum::<usize>(),
+            1
+        );
+        let mut pool = Mempool::new();
+        let err = pool
+            .add(burn.clone(), &s.state, false)
+            .expect_err("a legacy burn must not be admitted")
+            .to_string();
+        assert!(err.contains("turnstile burn"), "{err}");
+        assert!(err.contains("/lact/migrate"), "{err}");
+        assert!(pool.is_empty(), "nothing was admitted");
+
+        // And the same transaction cannot slip in through the pre-validated
+        // door the node uses for transactions it verified off-thread.
+        assert!(pool.add(burn, &s.state, true).is_err());
+        assert!(pool.is_empty());
     }
 
     /// From activation the pool takes burns only, and crossing into it drops

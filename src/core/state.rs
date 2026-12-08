@@ -1167,14 +1167,10 @@ fn apply_batch_internal(
     // in hand. A coinbase cannot burn either: its coins are new subsidy, and no
     // mint may be funded by them.
     if !allow_burns {
-        if let Some(burn) = batch
-            .body
-            .outputs()
-            .find(|o| crate::core::lact::burn::is_burn_marked(o))
-        {
+        if let Some(burn) = crate::core::lact::burn::first_in_batch(batch) {
             bail!(
                 "this block carries legacy burn {} with no PQ mint to receive it",
-                hex::encode(burn.commitment)
+                hex::encode(burn)
             );
         }
         if let Some(burn) = batch
