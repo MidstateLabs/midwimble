@@ -15,10 +15,13 @@
 pub mod burn;
 
 use crate::core::bond::{next_bonds_in_use, next_signer_cap, CAP_WINDOW};
+use crate::core::lact::ledger::output_outpoint;
+use crate::core::lact::tx::{LactKind, LactTx};
 use crate::core::mw::transaction::{Kernel, Output};
 use crate::core::orphan::full_weight;
 use crate::core::state::calculate_work;
-use crate::core::types::{block_reward, Batch, State, COINBASE_MATURITY};
+use crate::core::turnstile::{H_PQ, H_SUNSET, MAX_TURNSTILE_BURN_PER_BLOCK};
+use crate::core::types::{block_reward, Batch, LactBatch, State, COINBASE_MATURITY};
 use crate::node::NodeHandle;
 use crate::sync::MAX_REORG_DEPTH;
 use axum::extract::{Path, Query, State as AxState};
@@ -52,6 +55,12 @@ struct BlockLog {
     kernels: Vec<[u8; 32]>,
     registered: Vec<[u8; 32]>,
     signer: Option<[u8; 32]>,
+    /// PQ outpoints the block created and spent, and the ids of its PQ
+    /// transactions. Separate from the legacy rows above because a PQ payload
+    /// lives beside the aggregated body, not inside it (`core::types::LactBatch`).
+    pq_created: Vec<[u8; 32]>,
+    pq_spent: Vec<[u8; 32]>,
+    pq_txs: Vec<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -69,6 +78,13 @@ pub struct ExplorerIndex {
     registered: HashMap<[u8; 32], u64>,
     /// Bond id to the heights of the blocks it signed, ascending.
     signed: HashMap<[u8; 32], Vec<u64>>,
+    /// PQ outpoint to the height of the block that created it, and to the
+    /// block that spent it. A PQ output has no Pedersen commitment on the
+    /// legacy side; its chain-wide id is `ledger::output_outpoint`.
+    pq_created: HashMap<[u8; 32], u64>,
+    pq_spent: HashMap<[u8; 32], u64>,
+    /// PQ transaction id to the height of the block that carried it.
+    pq_txs: HashMap<[u8; 32], u64>,
     log: VecDeque<BlockLog>,
     /// The burn tracker's rows and report (`explorer::burn`). It keeps
     /// itself level with the chain from block records alone, so it shares
@@ -93,7 +109,19 @@ fn all_kernels(b: &Batch) -> impl Iterator<Item = &Kernel> {
 }
 
 impl ExplorerIndex {
+    #[cfg(test)]
     fn add(&mut self, height: u64, b: &Batch) {
+        self.add_with_pq(height, b, &[]);
+    }
+
+    /// Indexes a block and, when it carries one, its PQ payload.
+    ///
+    /// The legacy half is indexed exactly as before: one aggregated body, so
+    /// `created`/`spent`/`kernels` answer questions about legacy coins only.
+    /// A PQ payload is a list of whole transactions beside that body, so its
+    /// outpoints and ids go into maps of their own; folding them into the
+    /// legacy maps would claim a link aggregation does not preserve.
+    fn add_with_pq(&mut self, height: u64, b: &Batch, pq: &[LactTx]) {
         let mut log = BlockLog {
             height,
             hash: b.extension.final_hash,
@@ -102,6 +130,9 @@ impl ExplorerIndex {
             kernels: Vec::new(),
             registered: Vec::new(),
             signer: None,
+            pq_created: Vec::new(),
+            pq_spent: Vec::new(),
+            pq_txs: Vec::new(),
         };
         for input in &b.body.body.inputs {
             self.spent.insert(input.commitment, height);
@@ -123,6 +154,23 @@ impl ExplorerIndex {
         if let Some(auth) = &b.miner {
             self.signed.entry(auth.bond_id).or_default().push(height);
             log.signer = Some(auth.bond_id);
+        }
+        for tx in pq {
+            // A stored transaction encodes, so `id` is total in practice; a
+            // payload that somehow does not is left out rather than aborting
+            // the whole index build.
+            let Ok(id) = tx.id() else { continue };
+            self.pq_txs.insert(id, height);
+            log.pq_txs.push(id);
+            for input in &tx.inputs {
+                self.pq_spent.insert(input.outpoint, height);
+                log.pq_spent.push(input.outpoint);
+            }
+            for index in 0..tx.outputs.len() {
+                let outpoint = output_outpoint(&id, index);
+                self.pq_created.insert(outpoint, height);
+                log.pq_created.push(outpoint);
+            }
         }
         self.hashes.insert(log.hash, height);
         self.log.push_back(log);
@@ -150,6 +198,9 @@ impl ExplorerIndex {
         forget(&mut self.kernels, log.kernels);
         forget(&mut self.registered, log.registered);
         forget(&mut self.hashes, vec![log.hash]);
+        forget(&mut self.pq_created, log.pq_created);
+        forget(&mut self.pq_spent, log.pq_spent);
+        forget(&mut self.pq_txs, log.pq_txs);
         if let Some(signer) = log.signer {
             if let Some(heights) = self.signed.get_mut(&signer) {
                 if heights.last() == Some(&h) {
@@ -185,7 +236,11 @@ impl ExplorerIndex {
             }
             for b in &batches {
                 let height = self.next;
-                self.add(height, b);
+                // A payload lives in its own table, so this is a second lookup
+                // only on the heights that have one; the legacy fallback in
+                // `load_lact_batch` would re-read every block.
+                let pq = storage.lact_payload_at(height)?;
+                self.add_with_pq(height, b, pq.as_ref().map_or(&[], |p| p.txs.as_slice()));
             }
         }
         Ok(())
@@ -285,10 +340,25 @@ fn summary(
     prev_timestamp: Option<u64>,
     minted: Option<u64>,
     weight_before: Option<u128>,
+    pq: Option<&LactBatch>,
 ) -> Value {
     let scheduled = block_reward(height);
-    let minted = minted
-        .or_else(|| (b.timestamp < crate::core::bond::EARLY_BONDS_UNTIL).then_some(scheduled));
+    // What the block minted. Before activation this is the legacy coinbase's
+    // figure, as this node recorded it when it applied the block. From `H_PQ`
+    // the legacy half mints nothing -- supply freezes -- and the PQ coinbase
+    // mints the whole reward, so the legacy record cannot answer it: take the
+    // figure from the payload. `None` payload means this node kept no record
+    // of the block's PQ half, which is unknown, not zero.
+    let minted = if height >= H_PQ {
+        pq.map(|p| {
+            p.txs
+                .first()
+                .filter(|t| t.kind == LactKind::Coinbase)
+                .map_or(0, |t| t.header.v_out)
+        })
+    } else {
+        minted.or_else(|| (b.timestamp < crate::core::bond::EARLY_BONDS_UNTIL).then_some(scheduled))
+    };
     let credited = weight_before.map(|w| b.chain_weight.saturating_sub(w));
     json!({
         "height": height,
@@ -328,6 +398,16 @@ fn summary(
         // on the block below it would orphan it (`core::orphan`).
         "credited": credited.map(|c| c.to_string()),
         "full_weight": credited.map(|c| full_weight(c, calculate_work(&b.target))),
+        // The PQ half, which lives beside the aggregated body rather than in
+        // it. Counts are zero for every block below `H_PQ`, so a reader that
+        // ignores these fields sees the document it always saw.
+        "pq_active": height >= H_PQ,
+        "pq_txs": pq.map_or(0, |p| p.txs.len()),
+        "pq_bytes": pq.map_or(0, |p| p.pq_bytes()),
+        "pq_inputs": pq.map_or(0, |p| p.txs.iter().map(|t| t.inputs.len()).sum::<usize>()),
+        "pq_outputs": pq.map_or(0, |p| p.txs.iter().map(|t| t.outputs.len()).sum::<usize>()),
+        "pq_coinbase": pq.is_some_and(|p| p.txs.first().is_some_and(|t| t.kind == LactKind::Coinbase)),
+        "pq_mints": pq.map_or(0, |p| p.txs.iter().filter(|t| t.kind == LactKind::Mint).count()),
     })
 }
 
@@ -379,6 +459,82 @@ fn kernel_json(k: &Kernel) -> Value {
     })
 }
 
+/// The name the explorer gives a PQ transaction's kind.
+fn pq_kind(kind: LactKind) -> &'static str {
+    match kind {
+        LactKind::Transfer => "transfer",
+        LactKind::Coinbase => "coinbase",
+        LactKind::Mint => "mint",
+    }
+}
+
+/// One block's PQ payload, summarised for the explorer.
+///
+/// A [`LactTx`] is megabytes of polynomials, so the document carries what a
+/// reader can act on -- kind, fee, size, the outpoints it creates and spends,
+/// and the public totals a minted header puts in the clear -- never the
+/// commitment rows. The output outpoints are the same ids `output_outpoint`
+/// derives on chain, which is what makes `#/output/<outpoint>` work.
+///
+/// `None` (a legacy block, or one whose payload this node did not store) is
+/// published as JSON `null`, not as an empty payload: the two mean different
+/// things and a reader must be able to tell them apart.
+fn pq_json(pq: Option<&LactBatch>) -> Value {
+    let Some(pq) = pq else {
+        return Value::Null;
+    };
+    let transactions: Vec<Value> = pq
+        .txs
+        .iter()
+        .filter_map(|tx| {
+            let id = tx.id().ok()?;
+            let outpoints: Vec<String> = (0..tx.outputs.len())
+                .map(|i| hex::encode(output_outpoint(&id, i)))
+                .collect();
+            Some(json!({
+                "id": hex::encode(id),
+                "kind": pq_kind(tx.kind),
+                "fee": tx.fee,
+                "bytes": tx.wire_len(),
+                "inputs": tx.inputs.len(),
+                "outputs": tx.outputs.len(),
+                // Public totals: both are zero for a transfer, whose amounts
+                // stay in the commitments.
+                "v_in": tx.header.v_in,
+                "v_out": tx.header.v_out,
+                "burn": tx.burn.map(|b| json!({
+                    "commitment": hex::encode(b.burn),
+                    "recipient": hex::encode(b.recipient),
+                })),
+                "spends": tx.inputs.iter().map(|i| hex::encode(i.outpoint)).collect::<Vec<_>>(),
+                "outpoints": outpoints,
+                "outputs_detail": tx
+                    .outputs
+                    .iter()
+                    .zip(outpoints.iter())
+                    .map(|(o, outpoint)| json!({
+                        "outpoint": outpoint,
+                        // `Some` only for a public coin (fee, minted change);
+                        // a confidential output's amount is in its opening.
+                        "value": o.coin.value(),
+                        "commitment_rows": o.coin.u.len(),
+                        "spend_pk_bytes": o.spend_pk.len(),
+                        "kem_ct_bytes": o.kem_ct.len(),
+                        "payload_bytes": o.payload.len(),
+                    }))
+                    .collect::<Vec<_>>(),
+            }))
+        })
+        .collect();
+    json!({
+        "count": pq.txs.len(),
+        "bytes": pq.pq_bytes(),
+        "coinbase": pq.txs.first().is_some_and(|t| t.kind == LactKind::Coinbase),
+        "mints": pq.txs.iter().filter(|t| t.kind == LactKind::Mint).count(),
+        "transactions": transactions,
+    })
+}
+
 /// The coinbase's 32 spare bytes as text, when a miner put text there.
 fn printable(extra: &[u8; 32]) -> Option<String> {
     let text: String = extra
@@ -426,22 +582,25 @@ pub async fn blocks(
             .storage()
             .load_batches(from, before - from, 64 << 20)
             .map_err(internal)?;
-        let mut out: Vec<Value> = batches
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| from + *i as u64 >= start)
-            .map(|(i, b)| {
-                let prev = i.checked_sub(1).map(|p| &batches[p]);
-                let h = from + i as u64;
-                summary(
-                    h,
-                    b,
-                    prev.map(|p| p.timestamp),
-                    node.storage().subsidy_at(h).ok().flatten(),
-                    prev.map(|p| p.chain_weight),
-                )
-            })
-            .collect();
+        let mut out: Vec<Value> = Vec::new();
+        for (i, b) in batches.iter().enumerate() {
+            let h = from + i as u64;
+            if h < start {
+                continue;
+            }
+            let prev = i.checked_sub(1).map(|p| &batches[p]);
+            // The PQ half lives in its own table; `lact_payload_at` answers
+            // without re-reading the legacy block.
+            let pq = node.storage().lact_payload_at(h).map_err(internal)?;
+            out.push(summary(
+                h,
+                b,
+                prev.map(|p| p.timestamp),
+                node.storage().subsidy_at(h).ok().flatten(),
+                prev.map(|p| p.chain_weight),
+                pq.as_ref(),
+            ));
+        }
         out.reverse();
         Ok(Json(json!({ "tip": tip, "blocks": out })))
     })
@@ -477,12 +636,14 @@ pub async fn block(
         let b = load(height)?.ok_or_else(|| not_found("block"))?;
         let prev = if height > 0 { load(height - 1)? } else { None };
         let next = if height + 1 < tip { load(height + 1)? } else { None };
+        let pq = storage.lact_payload_at(height).map_err(internal)?;
         let mut v = summary(
             height,
             &b,
             prev.as_ref().map(|p| p.timestamp),
             storage.subsidy_at(height).ok().flatten(),
             prev.as_ref().map(|p| p.chain_weight),
+            pq.as_ref(),
         );
 
         let body = &b.body.body;
@@ -547,6 +708,11 @@ pub async fn block(
                 "midstate_height": r.proof.midstate_height,
             }))
             .collect::<Vec<_>>());
+        // The PQ payload, whole transactions beside the aggregated body. Null
+        // for every block below `H_PQ` and for one whose payload this node did
+        // not store, so a legacy reader sees the document it always saw.
+        v["pq"] = pq_json(pq.as_ref());
+        v["pq_active"] = json!(height >= H_PQ);
         v["relayed"] = json!(b.relay.as_ref().map(|r| json!({
             "prev": hex::encode(r.prev),
             "headers": r.headers.len(),
@@ -557,6 +723,83 @@ pub async fn block(
     .await
 }
 
+/// An output's life when the id names a PQ outpoint rather than a legacy
+/// commitment.
+///
+/// The two are different ids on purpose: a legacy output is named by its
+/// Pedersen commitment, a PQ output by `ledger::output_outpoint`. Both are 32
+/// bytes and both resolve at `/explorer/output/{id}`, so a reader follows
+/// whichever the block page linked without having to know which half of the
+/// chain it is on. Fields a legacy output always carries keep their names and
+/// types; the PQ-only ones (`pq`, `outpoint`, `tx`, `kind`, `value`, ...) are
+/// additive.
+fn pq_output(idx: &ExplorerIndex, node: &NodeHandle, key: [u8; 32]) -> ApiResult {
+    let created = *idx
+        .pq_created
+        .get(&key)
+        .ok_or_else(|| not_found("output"))?;
+    let storage = node.storage();
+    let block = storage
+        .load_batch(created)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("output"))?;
+    let payload = storage
+        .lact_payload_at(created)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("output"))?;
+    let (tx, o) = payload
+        .txs
+        .iter()
+        .find_map(|tx| {
+            let id = tx.id().ok()?;
+            tx.outputs
+                .iter()
+                .enumerate()
+                .find(|(i, _)| output_outpoint(&id, *i) == key)
+                .map(|(_, o)| (tx, o))
+        })
+        .ok_or_else(|| not_found("output"))?;
+    let spent = idx.pq_spent.get(&key).copied().filter(|&s| s >= created);
+    let spent_hash = match spent {
+        Some(s) => storage
+            .load_batch(s)
+            .map_err(internal)?
+            .map(|sb| hex::encode(sb.extension.final_hash)),
+        None => None,
+    };
+    let state = node.state();
+    let unspent = node.lact_view().utxos.contains(&key);
+    Ok(Json(json!({
+        "commitment": hex::encode(key),
+        // The ML-DSA-65 spend key, hex. Empty for a public coin (a fee or a
+        // minted change), which has no owner key yet.
+        "owner_key": hex::encode(&o.spend_pk),
+        "ephemeral_key": "",
+        "view_tag": 0,
+        "payload_bytes": o.payload.len(),
+        "recovery_commitment": "",
+        "unspent": unspent,
+        "spent_height": spent,
+        "pq": true,
+        "outpoint": hex::encode(key),
+        "tx": tx.id().map(hex::encode).unwrap_or_default(),
+        "kind": pq_kind(tx.kind),
+        "created_height": created,
+        "created_hash": hex::encode(block.extension.final_hash),
+        "coinbase": false,
+        "matures_at": Value::Null,
+        "spent_hash": spent_hash,
+        "tip": state.height,
+        // `Some` only for a public coin; a confidential output's amount is in
+        // its sealed opening, which this page cannot read.
+        "value": o.coin.value(),
+        "commitment_rows": o.coin.u.len(),
+        "spend_pk_bytes": o.spend_pk.len(),
+        "kem_ct_bytes": o.kem_ct.len(),
+        "created_burial": burial(storage, created, state.height),
+    })))
+}
+
 /// An output's life: the block that created it and the one that spent it.
 pub async fn output(
     AxState(node): AxState<NodeHandle>,
@@ -565,7 +808,11 @@ pub async fn output(
 ) -> ApiResult {
     let key = hex32(&commitment)?;
     with_index(node, index, move |idx, node| {
-        let created = *idx.created.get(&key).ok_or_else(|| not_found("output"))?;
+        let Some(&created) = idx.created.get(&key) else {
+            // Not a legacy commitment: it may be a PQ outpoint, whose life the
+            // payload answers instead.
+            return pq_output(idx, node, key);
+        };
         let storage = node.storage();
         let b = storage
             .load_batch(created)
@@ -836,12 +1083,36 @@ pub async fn mempool(AxState(node): AxState<NodeHandle>) -> ApiResult {
             .total_cmp(&a["fee_rate"].as_f64().unwrap_or(0.0))
     });
     list.truncate(MAX_MEMPOOL_LISTED);
+    // The PQ pool is separate state (`core::lact::mempool::LactMempool`): its
+    // transactions are whole envelopes with their own ids, so they are listed
+    // under `pq` rather than merged into a list priced in legacy weight.
+    let pq = node.lact_view();
+    let pq_list: Vec<Value> = pq
+        .mempool
+        .iter()
+        .map(|s| {
+            json!({
+                "id": hex::encode(s.id),
+                "fee": s.fee,
+                "bytes": s.bytes,
+                "inputs": s.inputs,
+                "outputs": s.outputs,
+            })
+        })
+        .collect();
     Ok(Json(json!({
         "count": count,
         "weight": weight,
         "fees": fees,
         "listed": list.len(),
         "transactions": list,
+        "pq": {
+            "count": pq.mempool.len(),
+            "bytes": pq.mempool_bytes,
+            "ready": pq.error.is_none(),
+            "error": pq.error,
+            "transactions": pq_list,
+        },
     })))
 }
 
@@ -881,6 +1152,9 @@ fn redact_addr(addr: &str) -> (String, String) {
 /// Dandelion++ would do with a transaction entered right now.
 pub async fn network(AxState(node): AxState<NodeHandle>) -> Json<Value> {
     let info = node.info();
+    let state = node.state();
+    let pq = node.lact_view();
+    let finality = node.storage().finality().ok();
     let d = &info.dandelion;
     let peers: Vec<Value> = info
         .peer_details
@@ -899,6 +1173,30 @@ pub async fn network(AxState(node): AxState<NodeHandle>) -> Json<Value> {
         "mempool_count": info.mempool_count,
         "listening": info.listen_addrs.len(),
         "version": env!("CARGO_PKG_VERSION"),
+        // The turnstile's timetable, from the constants consensus reads. The
+        // explorer renders the activation strip from these, so a release that
+        // moves `H_PQ` moves the page with it.
+        "h_pq": H_PQ,
+        "h_sunset": H_SUNSET,
+        "pq_active": state.height >= H_PQ,
+        "pq_sealed": state.height >= H_SUNSET,
+        "legacy_pool_remaining": state.legacy_pool_remaining,
+        "max_burn_per_block": MAX_TURNSTILE_BURN_PER_BLOCK,
+        // The PQ set as this node holds it: what a reader needs to tell an
+        // activated chain with no PQ traffic from one that has some.
+        "pq": {
+            "height": pq.tip,
+            "utxos": pq.utxos.len(),
+            "mempool_count": pq.mempool.len(),
+            "mempool_bytes": pq.mempool_bytes,
+            "peers": pq.peers,
+            "ready": pq.error.is_none(),
+            "error": pq.error,
+        },
+        "finality": {
+            "floor": finality.as_ref().map(|f| f.floor),
+            "checkpoint_id": finality.as_ref().and_then(|f| f.checkpoint_id).map(hex::encode),
+        },
         // Dandelion++ exactly as `Node::route_stem` would apply it now.
         "dandelion": {
             "fluff_percent": d.fluff_percent,
@@ -979,6 +1277,14 @@ pub async fn search(
         if idx.created.contains_key(&key) {
             return found("output", q);
         }
+        // A PQ outpoint is an output id too; a PQ transaction id names the
+        // block that carried it, which is the page that shows the payload.
+        if idx.pq_created.contains_key(&key) {
+            return found("output", q);
+        }
+        if let Some(h) = idx.pq_txs.get(&key) {
+            return found("block", h.to_string());
+        }
         if idx.kernels.contains_key(&key) {
             return found("kernel", q);
         }
@@ -1014,12 +1320,14 @@ pub async fn events(
                     } else {
                         None
                     };
+                    let pq = node.storage().lact_payload_at(height).ok().flatten();
                     let s = summary(
                         height,
                         &batch,
                         prev.as_ref().map(|p| p.timestamp),
                         node.storage().subsidy_at(height).ok().flatten(),
                         prev.as_ref().map(|p| p.chain_weight),
+                        pq.as_ref(),
                     );
                     let data = serde_json::to_string(&s).unwrap_or_default();
                     if tx
@@ -1148,6 +1456,7 @@ pub async fn api() -> Json<Value> {
             "GET /explorer/mempool": "Mempool transactions, highest fee rate first",
             "GET /explorer/network": "This node's view of the network",
             "GET /explorer/search/{q}": "What a search term names: height, hash, commitment, kernel or bond",
+            "GET /explorer/name/{name}": "The MDW address a .mds name resolves to, checked against Midstate's name registry root",
             "GET /explorer/events": "Server-Sent Events: stream block summaries as new blocks arrive",
             "GET /explorer/chart/difficulty": "Difficulty data points for chart rendering (?count=N, default 200, max 1000)",
             "GET /explorer/chart/emission": "Emission time series: scheduled vs minted vs withheld per day",
@@ -1275,6 +1584,27 @@ mod tests {
         t[1] = 0x01; // 2^(256 - 16)
         assert!((difficulty_bits(&t) - 16.0).abs() < 1e-9);
         assert_eq!(difficulty_bits(&[0xff; 32]).round(), 0.0);
+    }
+
+    /// From activation the legacy coinbase record cannot say what a block
+    /// minted: the legacy half mints nothing and the PQ coinbase pays the
+    /// reward. The figure comes from the payload, and a block with no payload
+    /// record is unknown rather than the legacy schedule.
+    #[test]
+    fn a_pq_block_takes_its_minted_figure_from_the_payload() {
+        let b = block(1, &[], &[], None);
+        let legacy = summary(1, &b, None, Some(7), None, None);
+        assert_eq!(legacy["minted"], json!(7));
+        let unknown = summary(H_PQ, &b, None, Some(7), None, None);
+        assert_eq!(unknown["minted"], Value::Null);
+        assert_eq!(unknown["pq_active"], json!(true));
+        let empty = LactBatch {
+            batch: b.clone(),
+            txs: Vec::new(),
+        };
+        let zero = summary(H_PQ, &b, None, Some(7), None, Some(&empty));
+        assert_eq!(zero["minted"], json!(0), "an empty payload mints nothing");
+        assert_eq!(zero["pq_txs"], json!(0));
     }
 
     #[test]

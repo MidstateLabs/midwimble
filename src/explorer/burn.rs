@@ -22,6 +22,7 @@
 
 use super::{internal, unix_now, ApiError, SharedIndex};
 use crate::core::bond::{next_bonds_in_use, next_signer_cap, CAP_WINDOW, EARLY_BONDS_UNTIL};
+use crate::core::turnstile::H_PQ;
 use crate::core::types::{block_reward, issued_before, State, MAX_SUPPLY};
 use crate::node::NodeHandle;
 use crate::storage::Storage;
@@ -153,8 +154,14 @@ struct Sums {
 }
 
 /// Sums `rows`, the blocks from height `start` on, counting only those
-/// stamped at or after the switch, with each period reaching back from
-/// `tip_timestamp` and each block's subsidy from `scheduled`.
+/// stamped at or after the switch *and* below `H_PQ`, with each period
+/// reaching back from `tip_timestamp` and each block's subsidy from
+/// `scheduled`.
+///
+/// The upper bound is not decoration: from `H_PQ` the legacy coinbase is gone
+/// and the reward is minted into the PQ set, so there is no legacy subsidy to
+/// taper. A row above the activation height that kept its timestamp would
+/// otherwise be counted as a fully withheld block forever.
 fn sum(rows: &[Row], start: u64, tip_timestamp: u64, scheduled: impl Fn(u64) -> u64) -> Sums {
     let mut s = Sums::default();
     for (i, (_, span)) in PERIODS.iter().enumerate() {
@@ -164,7 +171,11 @@ fn sum(rows: &[Row], start: u64, tip_timestamp: u64, scheduled: impl Fn(u64) -> 
             tip_timestamp.saturating_sub(*span).max(EARLY_BONDS_UNTIL)
         };
     }
-    for (i, row) in rows.iter().enumerate().filter(|(_, r)| r.counted()) {
+    for (i, row) in rows
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| r.counted() && start + (*i as u64) < H_PQ)
+    {
         let height = start + i as u64;
         let offered = scheduled(height);
         let signed = row.signer != UNSIGNED;
@@ -381,7 +392,11 @@ impl BurnIndex {
             .is_some_and(|r| !r.counted() || self.start <= 1);
         let covers_tip = !self.rows.is_empty() && self.end() == state.height;
         let complete = covers_switch && covers_tip && all.unknown == 0;
-        let scheduled_to_date = issued_before(state.height);
+        // The legacy schedule stops at activation: from `H_PQ` the reward is
+        // minted into the PQ set and `state.supply` (legacy supply) freezes.
+        // Measuring "scheduled to date" past that height would count every
+        // post-activation block as withheld.
+        let scheduled_to_date = issued_before(state.height.min(H_PQ));
         let consensus_withheld = scheduled_to_date.saturating_sub(state.supply);
         let (burned, source) = if complete {
             (all.withheld, "blocks")
@@ -471,6 +486,10 @@ impl BurnIndex {
             "active": all.blocks > 0,
             "tip": state.height,
             "tip_timestamp": state.timestamp,
+            // The taper is a legacy-subsidy rule and ends where that subsidy
+            // does; the page says so instead of implying it runs forever.
+            "legacy_until": H_PQ,
+            "pq_active": state.height >= H_PQ,
             "first_height": s.first_counted,
             "indexed_from": (!self.rows.is_empty()).then_some(self.start),
             "complete": complete,
@@ -631,6 +650,20 @@ mod tests {
         assert_eq!((all.blocks, all.tapered), (2, 2));
         assert_eq!((all.scheduled, all.minted, all.withheld), (2000, 650, 1350));
         assert_eq!(s.first_counted, Some(3));
+    }
+
+    /// The taper is the legacy subsidy's rule and ends where the legacy
+    /// subsidy does: a block at or after `H_PQ` is never counted, even when
+    /// its timestamp is past the switch.
+    #[test]
+    fn the_taper_ends_at_activation() {
+        let rows = [row(0, 1, Some(500)), row(60, 1, Some(500))];
+        let s = sum(&rows, H_PQ - 1, rows[1].timestamp, |_| 1000);
+        assert_eq!(s.network[0].blocks, 1, "the block below activation counts");
+        assert_eq!(s.first_counted, Some(H_PQ - 1));
+        let s = sum(&rows, H_PQ, rows[1].timestamp, |_| 1000);
+        assert_eq!(s.network[0].blocks, 0, "activation and above are PQ-only");
+        assert_eq!(s.first_counted, None);
     }
 
     /// The leaderboard adds up to the network total in every period:

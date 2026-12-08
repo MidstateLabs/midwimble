@@ -769,6 +769,25 @@ impl Storage {
         Ok(())
     }
 
+    /// The PQ payload stored at `height`, if this block carries one.
+    ///
+    /// # Postconditions
+    /// - `Some` only when the block was stored with a PQ payload; `None` for a
+    ///   legacy block and for a height with no stored block at all.
+    ///
+    /// Exists so a reader that already holds the legacy batch can ask whether
+    /// there is a payload without reading the block a second time:
+    /// [`Storage::load_lact_batch`] falls back to the legacy block, which costs
+    /// a full block read on every legacy height.
+    pub fn lact_payload_at(&self, height: u64) -> Result<Option<LactBatch>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(LACT_BATCHES)?;
+        match table.get(height)? {
+            Some(bytes) => Ok(Some(LactBatch::from_bytes(bytes.value())?)),
+            None => Ok(None),
+        }
+    }
+
     /// The block at `height` with its PQ payload.
     ///
     /// # Postconditions
@@ -776,12 +795,8 @@ impl Storage {
     ///   payload, and for a legacy block (`LactBatch::legacy`, no payload), so
     ///   a caller never has to know which kind it is reading.
     pub fn load_lact_batch(&self, height: u64) -> Result<Option<LactBatch>> {
-        {
-            let txn = self.db.begin_read()?;
-            let table = txn.open_table(LACT_BATCHES)?;
-            if let Some(bytes) = table.get(height)? {
-                return Ok(Some(LactBatch::from_bytes(bytes.value())?));
-            }
+        if let Some(block) = self.lact_payload_at(height)? {
+            return Ok(Some(block));
         }
         Ok(self.load_batch(height)?.map(LactBatch::legacy))
     }
