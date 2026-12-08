@@ -570,12 +570,58 @@ pub mod seeded {
     /// Writes a database whose tip is block `height - 1`, so the node's first
     /// block is `height`, and returns the state it describes.
     pub fn seed(dir: &std::path::Path, height: u64) -> anyhow::Result<State> {
+        seed_with_utxos(dir, height, &[])
+    }
+
+    /// A coin to plant in a seeded set: the output as the chain holds it, plus
+    /// the opening its range proof is built over.
+    pub struct SeededCoin {
+        pub output: midwimble::core::mw::Output,
+        pub value: u64,
+        pub blinding: curve25519_dalek::scalar::Scalar,
+    }
+
+    /// [`seed`] with legacy coins already in the UTXO set.
+    ///
+    /// Exists so a test can start at `H_PQ` with something to migrate: the
+    /// fabricated chain has no history, and a burn at activation needs a live
+    /// legacy output to spend. Each coin goes in with its own range-proof group,
+    /// which is what storage needs to spend it, and the entries are committed
+    /// into the state root the tip header carries, so a node loads them exactly
+    /// as it would its own.
+    pub fn seed_with_utxos(
+        dir: &std::path::Path,
+        height: u64,
+        coins: &[SeededCoin],
+    ) -> anyhow::Result<State> {
         let storage = Storage::open(&dir.join("node"))?;
         let mut state = State::genesis();
         state.height = height;
         state.timestamp = GENESIS_TIMESTAMP + (height - 1) * TARGET_BLOCK_TIME;
         state.target = GENESIS_TARGET;
         state.supply = midwimble::core::types::issued_before(height);
+        let mut utxos = Vec::new();
+        let mut groups = Vec::new();
+        for coin in coins {
+            let entry = midwimble::core::types::UtxoEntry {
+                output_hash: coin.output.metadata_hash(),
+                owner_key: coin.output.owner_key,
+                recovery_commitment: coin.output.recovery_commitment,
+                height: 1,
+                coinbase: false,
+            };
+            state
+                .utxo_set
+                .insert(midwimble::core::types::utxo_leaf(&coin.output.commitment, &entry), true);
+            state.utxos.insert(coin.output.commitment, entry);
+            utxos.push((coin.output.commitment, entry));
+            let group = midwimble::core::mw::OutputGroup::prove(
+                vec![coin.output.clone()],
+                &[coin.value],
+                &[coin.blinding],
+            )?;
+            groups.push(midwimble::core::mw::StoredGroup::from_group(&group));
+        }
 
         // One fabricated hash a block, so the MMR and every header agree.
         let hash_at = |h: u64| hash_domain(b"midwimble.test.seed.v1", &[&h.to_le_bytes()]);
@@ -623,8 +669,8 @@ pub mod seeded {
             headers,
             parts: state.checkpoint_parts(),
             mmr_peaks: peaks,
-            utxos: Vec::new(),
-            groups: Vec::new(),
+            utxos,
+            groups,
             kernels: Vec::new(),
             bonds: Vec::new(),
             relay: state.relay.entries().copied().collect(),

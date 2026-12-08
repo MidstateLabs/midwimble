@@ -53,6 +53,15 @@ use crate::core::types::{State, COINBASE_MATURITY};
 /// memory with bundles that are individually valid and collectively useless.
 pub const MAX_MIGRATIONS: usize = 256;
 
+/// The most migrations one block may carry.
+///
+/// One. Every burn output carries the turnstile's single unspendable owner key
+/// ([`burn::burn_owner_key`]), and a transaction body may not hold two outputs
+/// with the same owner key (`Transaction::check_structure`), so a body with two
+/// burns is refused by the legacy body rules themselves. Selecting in burn
+/// order keeps two nodes choosing the same one from the same pool.
+pub const MAX_MIGRATIONS_PER_BLOCK: usize = 1;
+
 /// A burn and its mint, as one object.
 ///
 /// Both halves are kept exactly as the wallet built them: the burn is a legacy
@@ -338,12 +347,17 @@ impl MigrationPool {
     /// - Returns bundles whose total value is at most `budget` (the velocity cap)
     ///   and at most `pool_remaining`, in burn order so two nodes select the same
     ///   set from the same pool.
-    /// - Never returns half a bundle, and never more than `MAX_MIGRATIONS`.
+    /// - Never returns half a bundle, and never more than
+    ///   [`MAX_MIGRATIONS_PER_BLOCK`]: two burns in one body share the turnstile's
+    ///   owner key and would be refused.
     pub fn select_for_block(&self, budget: u64, pool_remaining: u64) -> Vec<&MigrationBundle> {
         let cap = budget.min(pool_remaining);
         let mut total = 0u64;
         let mut out = Vec::new();
         for bundle in self.bundles.values() {
+            if out.len() >= MAX_MIGRATIONS_PER_BLOCK {
+                break;
+            }
             let Ok(value) = bundle.value() else { continue };
             let next = total.saturating_add(value);
             if next > cap {
@@ -575,6 +589,30 @@ mod tests {
             "the minted key must be the one the burn named"
         );
         assert!(pool.is_empty(), "nothing was admitted");
+    }
+
+    /// Only one migration is selected per block: every burn carries the
+    /// turnstile's single owner key, and a body with two of them is refused by
+    /// `Transaction::check_structure` before any proof runs.
+    #[test]
+    fn only_one_migration_is_selected_for_a_block() {
+        let (mut state, coin, to) = fixture(400_000);
+        let turns = Turnstile {
+            h_pq: 10,
+            h_sunset: 20,
+            max_burn_per_block: 1_000_000,
+        };
+        state.height = 10;
+        let mut rng = TestRng { state: 14 };
+        let mut pool = MigrationPool::with_limits(4);
+        pool.insert(bundle(&coin, &to, &mut rng), &state, &turns)
+            .expect("first bundle");
+        pool.insert(bundle(&coin, &to, &mut rng), &state, &turns)
+            .expect("second bundle");
+        assert_eq!(pool.len(), 2, "both are queued");
+        let picked = pool.select_for_block(1_000_000, 10_000_000);
+        assert_eq!(picked.len(), MAX_MIGRATIONS_PER_BLOCK);
+        assert_eq!(MAX_MIGRATIONS_PER_BLOCK, 1);
     }
 
     /// A bundle is refused when the pool has less than it burns, and selection

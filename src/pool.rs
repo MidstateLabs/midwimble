@@ -1595,6 +1595,9 @@ struct PoolState {
     submitted_job: AtomicU64,
     /// The id the next job takes.
     next_job_id: AtomicU64,
+    /// The height the next job mines, from the last `/state` poll: what decides
+    /// whether a share can be paid at all (`core::turnstile`).
+    height: AtomicU64,
 }
 
 /// Opens the pool's database, creating its tables, drops credit nobody can
@@ -1684,6 +1687,7 @@ pub async fn run_pool(cfg: PoolConfig, stats: Arc<PoolStats>) -> Result<()> {
         api_public,
         submitted_job: AtomicU64::new(0),
         next_job_id: AtomicU64::new(next_job_id),
+        height: AtomicU64::new(0),
     });
 
     let app = Router::new()
@@ -1949,6 +1953,9 @@ async fn job_loop(state: Arc<PoolState>) {
         };
         let job_id = state.next_job_id.load(Ordering::SeqCst);
         let height = node_state["height"].as_u64().unwrap_or(0);
+        // What a miner authorizing before the next job is told about the draw:
+        // the same height the job will mine.
+        state.height.store(height, Ordering::Relaxed);
         match build_job(&state, job_id, tip_hash, height, paying.clone(), next.clone()).await {
             Ok(job) => {
                 // Anyone re-checking one of this job's shares needs its
@@ -2623,19 +2630,44 @@ where
                             params.first().and_then(Value::as_str).unwrap_or_default(),
                         )?;
                         let miner = addr_key(&addr);
-                        authorized = Some(miner);
                         // A third parameter is the miner's `mwpq1…` payout
                         // address, for the single-winner draw from activation.
-                        if let Some(text) = params.get(2).and_then(Value::as_str) {
-                            if !text.trim().is_empty() {
-                                let pq = crate::core::lact::stealth::PqAddress::decode(text.trim())
-                                    .map_err(|e| anyhow!("not a PQ payout address: {e}"))?;
-                                state
-                                    .log
-                                    .lock()
-                                    .expect("share log lock")
-                                    .set_pq(&state.db, owner_of(&miner), &pq)?;
-                            }
+                        let pq_text = params
+                            .get(2)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        // From activation the reward is one PQ coinbase drawn
+                        // for a single owner, and only miners with an `mwpq1…`
+                        // address are in the draw: accepting an authorize
+                        // without one would take shares that can never win.
+                        let height = state.height.load(Ordering::Relaxed);
+                        if pq_text.is_none()
+                            && crate::core::turnstile::Turnstile::default().exits_only(height)
+                        {
+                            let reply = json!({
+                                "id": id,
+                                "result": false,
+                                "error": format!(
+                                    "block {height} is at or past activation ({}): the reward is \
+                                     a single PQ coinbase, so no share can win the draw without \
+                                     an mwpq1… address — restart the miner with \
+                                     --pq-address <mwpq1…>",
+                                    crate::core::turnstile::H_PQ
+                                ),
+                            });
+                            write.write_all((reply.to_string() + "\n").as_bytes()).await?;
+                            continue;
+                        }
+                        authorized = Some(miner);
+                        if let Some(text) = pq_text {
+                            let pq = crate::core::lact::stealth::PqAddress::decode(text)
+                                .map_err(|e| anyhow!("not a PQ payout address: {e}"))?;
+                            state
+                                .log
+                                .lock()
+                                .expect("share log lock")
+                                .set_pq(&state.db, owner_of(&miner), &pq)?;
                         }
                         _registered = Some(Registered::new(&state, miner));
                         // Jobs announced for another address are stale now.
@@ -3667,6 +3699,7 @@ mod tests {
             api_public: String::new(),
             submitted_job: AtomicU64::new(0),
             next_job_id: AtomicU64::new(next_job_id),
+            height: AtomicU64::new(0),
         })
     }
 
@@ -4216,6 +4249,59 @@ mod tests {
         assert!(connect_pool(&url, None).await.is_err());
         // Plain TCP is still plain TCP.
         assert!(connect_pool(&addr.to_string(), None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_authorize_without_a_pq_address_is_refused_at_activation() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), 0);
+        // The pool's view of the chain: the block the next job mines.
+        state
+            .height
+            .store(crate::core::turnstile::H_PQ, Ordering::Relaxed);
+        let peer: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let address = WalletKeys::random().address().encode();
+
+        // No third parameter: the miner is told what to pass instead.
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(handle_miner(server, peer, state.clone()));
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read);
+        let hello = json!({ "id": 1, "method": "mining.authorize", "params": [address, "w"] });
+        write
+            .write_all((hello.to_string() + "\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        lines.read_line(&mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"], json!(false), "{reply}");
+        let error = reply["error"].as_str().expect("an error").to_string();
+        assert!(error.contains("--pq-address <mwpq1"), "{error}");
+        assert!(error.contains("PQ coinbase"), "{error}");
+        drop(write);
+
+        // With one, the same connection is authorized.
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(handle_miner(server, peer, state.clone()));
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read);
+        let pq = crate::core::lact::stealth::MasterSeed::from_bytes([7u8; 32]).address();
+        let hello = json!({
+            "id": 1,
+            "method": "mining.authorize",
+            "params": [address, "w", pq.encode()],
+        });
+        write
+            .write_all((hello.to_string() + "\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        lines.read_line(&mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert!(reply["result"].is_object(), "{reply}");
     }
 
     #[tokio::test]

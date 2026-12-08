@@ -497,8 +497,8 @@ fn the_node_commit_sequence_persists_and_rewinds() {
         )
         .expect("genesis commits");
 
-    let mut lact = LactUtxoSet::lab();
-    let ctx = LactContext::lab();
+    let mut lact = LactUtxoSet::new(LactContext::network());
+    let ctx = LactContext::network();
     let mut rng = TestRng { state: 7_901 };
     let (alice, alice_key) = wallet(20);
     let (bob, _) = wallet(21);

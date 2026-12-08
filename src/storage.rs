@@ -829,6 +829,26 @@ impl Storage {
                 snapshot.seed.len()
             )
         })?;
+        // A snapshot is only meaningful under the matrix its seed expands
+        // (`LactContext::init`), so a set written under another seed describes
+        // commitments this chain does not have. Loading it would leave the node
+        // unable to verify a single proof — every coinbase it mines, every
+        // transfer a wallet makes — so it is refused here, by name, rather than
+        // failing later on a proof nobody can explain.
+        let network = LactContext::network().seed;
+        if seed != network {
+            let which = if seed == LactContext::lab().seed {
+                "the laboratory seed (LAB_SEED)"
+            } else {
+                "another seed"
+            };
+            anyhow::bail!(
+                "PQ snapshot was written under {which}, but this chain's parameters come from \
+                 {:?}: its commitments would not verify here. The database is from a build \
+                 before the network seed was fixed; resync from a checkpoint instead",
+                String::from_utf8_lossy(crate::core::lact::PARAMS_SEED_DOMAIN)
+            );
+        }
         let mut set = LactUtxoSet::new(LactContext::resume(&seed));
         for record in snapshot.utxos {
             set.insert(record.outpoint, LactUtxo::from_bytes(&record.record)?);
@@ -3348,7 +3368,7 @@ mod lact_storage_tests {
         let storage = Storage::open(dir.path()).expect("open");
         assert!(storage.load_lact_utxos().expect("empty").is_none());
 
-        let mut set = LactUtxoSet::lab();
+        let mut set = LactUtxoSet::new(LactContext::network());
         let record = LactUtxo::new(vec![[1i64; N]], Vec::new()).expect("record");
         set.insert([0x33u8; 32], record.clone());
         let with_value = {
@@ -3371,6 +3391,28 @@ mod lact_storage_tests {
             with_value.to_bytes()
         );
         assert_eq!(back.context().seed, set.context().seed);
+    }
+
+    /// A set written under the laboratory seed is refused rather than loaded
+    /// into a node whose chain runs on the network parameters: its commitments
+    /// would not verify, and every proof would fail afterwards.
+    #[test]
+    fn a_pq_snapshot_under_the_lab_seed_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path()).expect("open");
+        let mut lab = LactUtxoSet::lab();
+        lab.insert(
+            [0x35u8; 32],
+            LactUtxo::new(vec![[3i64; N]], Vec::new()).expect("record"),
+        );
+        storage.save_lact_utxos(&lab).expect("save");
+
+        let refused = match storage.load_lact_utxos() {
+            Ok(_) => panic!("a lab-seed snapshot must not load"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(refused.contains("LAB_SEED"), "{refused}");
+        assert!(refused.contains("midstate.pq.params.v1"), "{refused}");
     }
 
     /// A PQ undo attaches to a record an older node wrote, and rewinds the set.

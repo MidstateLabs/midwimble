@@ -1354,18 +1354,51 @@ async fn build_mining_template(
     let bond = node.mining_bond();
     let signer = bond.as_ref().map(|b| b.bond_id);
     let declined = *ORPHAN_DECLINED.lock().map_err(|e| bad(e.to_string()))?;
+    let height = state.height;
+    let exits_only = crate::core::turnstile::Turnstile::default().exits_only(height);
     let base = info
         .orphan_base
         .filter(|_| body.orphan_over_cap.unwrap_or(true))
-        .filter(|b| b.tip == state.header_hash && declined != Some((b.tip, signer)));
+        .filter(|b| b.tip == state.header_hash && declined != Some((b.tip, signer)))
+        // A template at or past activation is PQ-only, so it cannot be the
+        // pre-activation block an orphan replacement below `H_PQ` needs: the
+        // same reason the node's own miner drops such a base.
+        .filter(|b| !exits_only || crate::core::turnstile::Turnstile::default().exits_only(b.height()));
     let timestamps = node
         .storage()
         .load_timestamps(state.height, crate::core::types::DIFFICULTY_LOOKBACK)
         .map_err(bad)?;
-    let height = state.height;
-    let exits_only = crate::core::turnstile::Turnstile::default().exits_only(height);
-    let pool = node.mempool().await.map_err(bad)?;
+    // From activation the legacy pool is exit-only and nothing is selected from
+    // it, so it is not copied out of the node at all.
+    let pool = if exits_only {
+        Vec::new()
+    } else {
+        node.mempool().await.map_err(bad)?
+    };
     let feed = node.relay_feed();
+    // From activation the reward is a single PQ coinbase and the legacy pool is
+    // exit-only, so the template is only buildable with the caller's `mwpq1…`
+    // address: refuse before selecting anything rather than returning a body
+    // nothing can mint.
+    if exits_only && payout_pq.is_none() {
+        return Err(bad(format!(
+            "block {height} is at or past activation ({}): rewards are paid by a PQ \
+             coinbase, so the template needs \"payout_pq\" (an mwpq1… address)",
+            crate::core::turnstile::H_PQ
+        )));
+    }
+    // A migration rides whole or not at all: its burn goes into the legacy body
+    // only because its mint goes into the payload. Both halves are therefore
+    // drawn in one call, exactly as `refresh_mining` does, so the body holds the
+    // burns the payload's mints name.
+    let (migrations, payload) = match payout_pq.filter(|_| exits_only) {
+        Some(payout) => {
+            let (migrations, payload) =
+                node.pq_payload_with_migrations(payout).await.map_err(bad)?;
+            (migrations, Some(payload))
+        }
+        None => (Vec::new(), None),
+    };
     let built = tokio::task::spawn_blocking(move || {
         let feed = feed.read().expect("relay feed lock poisoned");
         if let Some(base) = &base {
@@ -1392,7 +1425,14 @@ async fn build_mining_template(
             bond.as_ref(),
             Some(&feed),
         );
-        let txs = crate::core::template::select_transactions(&pool, state.height, budget);
+        // From activation the legacy pool is exit-only: anything but a turnstile
+        // burn is invalid, so nothing comes from the mempool and the migrations
+        // (which burn) are the body's only transactions.
+        let txs: Vec<crate::core::mw::Transaction> = if exits_only {
+            migrations.iter().map(|m| m.burn.clone()).collect()
+        } else {
+            crate::core::template::select_transactions(&pool, state.height, budget)
+        };
         let build = |txs: &[crate::core::mw::Transaction]| {
             crate::core::template::build_template_relayed(
                 &state,
@@ -1405,26 +1445,26 @@ async fn build_mining_template(
                 Some(&feed),
             )
         };
-        build(&txs)
-            .or_else(|_| build(&[]))
-            .map(|(template, receipts)| (template, receipts, 0))
+        // Below activation a body that will not build falls back to an empty
+        // one, as it always has. At or past it the body is the migrations, and
+        // an empty fallback would leave the payload's mints naming burns the
+        // block does not carry, so the failure is reported instead.
+        let built = if exits_only {
+            build(&txs)
+        } else {
+            build(&txs).or_else(|_| build(&[]))
+        };
+        built.map(|(template, receipts)| (template, receipts, 0))
     })
     .await
     .map_err(bad)?
     .map_err(bad)?;
     let (template, receipts, orphans) = built;
-    if exits_only {
-        // Rewards are PQ-only from activation: the template carries no legacy
-        // coinbase, and the payload must lead with the PQ one paying the
-        // caller's address.
-        let Some(payout) = payout_pq else {
-            return Err(bad(format!(
-                "block {height} is at or past activation ({}): rewards are paid by a PQ \
-                 coinbase, so the template needs \"payout_pq\" (an mwpq1… address)",
-                crate::core::turnstile::H_PQ
-            )));
-        };
-        let payload = node.pq_payload(payout).await.map_err(bad)?;
+    if let Some(payload) = payload {
+        // The payload leads with the PQ coinbase paying the caller's address and
+        // carries the mints of the burns this body holds; `with_lact` checks
+        // every mint against them, so a body and payload that disagree fail here
+        // rather than in a block.
         let template = template.with_lact(payload).map_err(bad)?;
         return Ok((template, receipts, orphans));
     }

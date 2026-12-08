@@ -334,6 +334,12 @@ pub enum Command {
         payout: PqAddress,
         reply: oneshot::Sender<Result<Vec<LactTx>>>,
     },
+    /// The same payload, and the migration burns it spends: both halves drawn
+    /// in one turn so the legacy body and the PQ payload name the same bundles.
+    PqPayloadWithMigrations {
+        payout: PqAddress,
+        reply: oneshot::Sender<Result<(Vec<crate::core::lact::migration::MigrationBundle>, Vec<LactTx>)>>,
+    },
 }
 
 /// One PQ transaction a pool holds, as the RPC lists it.
@@ -596,6 +602,32 @@ impl NodeHandle {
         let (back, rx) = oneshot::channel();
         self.commands
             .send(Command::PqPayload { payout, reply: back })
+            .map_err(|_| anyhow!("node stopped"))?;
+        rx.await.map_err(|_| anyhow!("node stopped"))?
+    }
+
+    /// The PQ payload a template at or after `H_PQ` must carry *and* the
+    /// migration burns that payload spends, drawn together.
+    ///
+    /// Exists because the two halves are only valid as a pair: a mint names a
+    /// burn the block must carry, so a body built from one selection and a
+    /// payload from another could disagree — a migration admitted between the
+    /// two calls would put a mint in the payload whose burn is missing from the
+    /// body, and no node would accept the block.
+    ///
+    /// # Postconditions
+    /// - `Ok((migrations, payload))` where `payload` leads with the reward
+    ///   coinbase paying `payout`, then exactly `migrations`' mints, then the
+    ///   queued PQ transactions.
+    /// - `Err` when the PQ ledger is not in step with the chain, so a coinbase
+    ///   is never built against a stale context.
+    pub async fn pq_payload_with_migrations(
+        &self,
+        payout: PqAddress,
+    ) -> Result<(Vec<crate::core::lact::migration::MigrationBundle>, Vec<LactTx>)> {
+        let (back, rx) = oneshot::channel();
+        self.commands
+            .send(Command::PqPayloadWithMigrations { payout, reply: back })
             .map_err(|_| anyhow!("node stopped"))?;
         rx.await.map_err(|_| anyhow!("node stopped"))?
     }
@@ -1766,6 +1798,25 @@ impl Node {
                     .collect();
                 let _ = reply.send(self.pq_payload_for(self.state.height, &payout, mints));
             }
+            Command::PqPayloadWithMigrations { payout, reply } => {
+                // One draw for both halves, at the height this node would build
+                // on: `refresh_mining` selects the same way, so a template a
+                // miner gets over RPC carries what the node's own miner would
+                // have produced.
+                let turns = crate::core::turnstile::Turnstile::default();
+                let migrations: Vec<crate::core::lact::migration::MigrationBundle> = self
+                    .migration_pool
+                    .select_for_block(
+                        turns.burn_budget(self.state.height),
+                        self.state.legacy_pool_remaining,
+                    )
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                let mints: Vec<LactTx> = migrations.iter().map(|m| m.mint.clone()).collect();
+                let payload = self.pq_payload_for(self.state.height, &payout, mints);
+                let _ = reply.send(payload.map(|txs| (migrations, txs)));
+            }
             Command::Shutdown => {}
         }
     }
@@ -2771,6 +2822,17 @@ impl Node {
         self.lact_pool.retain_valid(&self.lact);
         self.resolve_block(&hash, Ok(()));
         self.adopt_block(state, &block.batch, height);
+        // A block that carried a migration leaves its bundle stale — the burn is
+        // on chain and the coin it spent is gone — so the pool drops it by burn
+        // and re-checks the rest against the state this block left. Without
+        // this the next template would select a bundle whose input no longer
+        // exists and build a block no node accepts.
+        if let Ok(burns) = crate::core::lact::burn::burns_in(&block.batch) {
+            let moved: Vec<[u8; 32]> = burns.iter().map(|b| b.commitment).collect();
+            self.migration_pool.remove_confirmed(&moved);
+        }
+        self.migration_pool
+            .retain_valid(&self.state, &crate::core::turnstile::Turnstile::default());
         self.network
             .broadcast_except(from, Message::Batch(block.batch.clone()));
         if let Some(msg) = LactMessage::block(&block) {

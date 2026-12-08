@@ -38,6 +38,25 @@ impl Entry {
     }
 }
 
+/// Whether `tx` is a turnstile burn and nothing else: exactly one output, and it
+/// is a burn that carries its note (`core::lact::burn`).
+///
+/// From `H_PQ` the legacy pool is exit-only, so this is the only shape a legacy
+/// transaction may have: the block rules refuse any other body output, any fee
+/// and any legacy reward (`core::turnstile::Turnstile::check_legacy_body`).
+fn is_turnstile_burn(tx: &Transaction) -> bool {
+    let mut outputs = tx.body.outputs.iter().flat_map(|g| &g.outputs);
+    match (outputs.next(), outputs.next()) {
+        (Some(output), None) => crate::core::lact::burn::is_burn_output(output),
+        _ => false,
+    }
+}
+
+/// Whether the legacy pool only accepts burns at `state`'s height.
+fn legacy_exit_only(state: &State) -> bool {
+    crate::core::turnstile::Turnstile::default().exits_only(state.height)
+}
+
 #[derive(Default)]
 pub struct Mempool {
     entries: HashMap<[u8; 32], Entry>,
@@ -99,6 +118,17 @@ impl Mempool {
             tx.verify_sums()?;
         } else {
             tx.validate(Context::Relay)?;
+        }
+        // From activation nothing but a turnstile burn can be mined, so a legacy
+        // payment or change output is refused here rather than filling the pool
+        // with transactions no producer may put in a block.
+        if legacy_exit_only(state) && !is_turnstile_burn(tx) {
+            bail!(
+                "block {} is at or past activation ({}): the legacy pool is exit-only, so the \
+                 only legacy transaction a block may carry is a turnstile burn with its note",
+                state.height,
+                crate::core::turnstile::H_PQ
+            );
         }
         let fee = tx.fee()?;
         let min_fee = tx.weight().saturating_mul(MIN_FEE_PER_WEIGHT);
@@ -240,6 +270,34 @@ impl Mempool {
         for h in invalid {
             self.remove(&h);
         }
+        // Crossing `H_PQ` makes every payment waiting here unmineable, so they
+        // go as the tip does rather than lingering until an eviction.
+        self.purge_non_burns(state);
+    }
+
+    /// Drops every legacy transaction that is not a turnstile burn once the
+    /// chain is exit-only, and returns how many went.
+    ///
+    /// # Postconditions
+    /// - At `state.height < H_PQ` nothing is touched: every shape is legal
+    ///   there, and this runs on every block.
+    /// - At or past `H_PQ` only burns carrying their note are left, which is
+    ///   what a block may still carry (`Turnstile::check_legacy_body`).
+    pub fn purge_non_burns(&mut self, state: &State) -> usize {
+        if !legacy_exit_only(state) {
+            return 0;
+        }
+        let doomed: Vec<[u8; 32]> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| !is_turnstile_burn(&e.tx))
+            .map(|(h, _)| *h)
+            .collect();
+        let gone = doomed.len();
+        for h in doomed {
+            self.remove(&h);
+        }
+        gone
     }
 
     /// Candidates for a block template, best fee rate first.
@@ -374,6 +432,30 @@ mod tests {
             .to_string()
             .contains("already spent"));
         assert_eq!(pool.len(), 1);
+    }
+
+    /// From activation the pool takes burns only, and crossing into it drops
+    /// what it held: a payment waiting there could never be mined again.
+    #[test]
+    fn the_pool_is_exit_only_from_activation() {
+        let s = setup();
+        let mut pool = Mempool::new();
+        let tx = pay(&s, 10, 100_000);
+        pool.add(tx.clone(), &s.state, false).unwrap();
+        assert_eq!(pool.len(), 1);
+
+        // The chain crosses into activation: the payment goes with it, as the
+        // node does on every adopted block.
+        let mut after = s.state.clone();
+        after.height = crate::core::turnstile::H_PQ;
+        pool.revalidate(&after);
+        assert!(pool.is_empty(), "a payment cannot survive the crossing");
+
+        // And it cannot come back: admission refuses it by name.
+        let refused = pool.add(tx, &after, false).unwrap_err().to_string();
+        assert!(refused.contains("exit-only"), "{refused}");
+        assert!(refused.contains("turnstile burn"), "{refused}");
+        assert!(pool.is_empty());
     }
 
     #[test]
