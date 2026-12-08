@@ -1,8 +1,16 @@
-# LACT+ architecture for Midwimble (phase-two research)
+# LACT+ architecture for Midwimble
 
-Status: **experimental**. Nothing in this document is deployed, audited, or
-proposed for mainnet. The demonstrator it describes links GPL-3.0 C code and
-lives outside the `midwimble` crate.
+Status: **live since v2.0.0, activating at block 87,000, and unaudited.** The
+accounting, delivery and wallet layer described here is consensus code:
+`src/core/lact/` (`params`, `coin`, `header`, `ntt`, `pack`, `shake`, `tx`,
+`ledger`, `stealth`, `wallet`, `mempool`, `burn`, `migration`) runs on the
+network parameters — `LactContext::network()`, seeded from
+`midstate.pq.params.v1`, never `LAB_SEED` — and its payload is folded into every
+block's midstate. The C demonstrator in `experiments/lact-lab` stays outside the
+crate: it is the pinned reference the Rust engine is cross-checked against, not
+a build input. The problems §5 lists — unlinkable post-quantum addresses,
+activity proofs, cut-through — are still research, and nothing here has been
+audited.
 
 ## 1. Threat model
 
@@ -159,23 +167,30 @@ it is a direct consequence of FIPS 204's key size.
 - **Anchoring.** The MMR of headers is unchanged in shape; only the header
   payload grows.
 
-## 5. What this iteration does not do
+## 5. What this layer does not do
 
 - **No unlinkable post-quantum stealth addresses.** A `PqAddress` can be reused,
   but every output to it carries the same ML-DSA-65 key and is therefore
   linkable on-chain (§3). Unlinkability needs a rerandomisable lattice signature
   or a zero-knowledge membership proof; neither is in scope.
-- **No legacy-to-LACT+ migration.** Moving value from curve outputs into lattice
-  outputs is the hardest problem in the whole design (it must not import
-  inflation). It stays out of scope here; the only sketched route is a
-  checkpoint mint at a recovery epoch, and it is not designed yet.
 - **No cut-through.** Removing spent outputs requires an ownership mechanism that
   survives the removal; ZK ownership proofs and proof aggregation are the
   candidates under investigation, not deliverables.
-- **No production parameters.** The reference parameter set is used unmodified
-  for measurement only.
-- **No root-crate integration.** `experiments/lact-lab` is not a workspace member
-  and is never linked into a node build; LACTv2 is GPL-3.0.
+- **No legacy-to-PQ spend path.** Value moves one way, through the turnstile
+  (§11): a burn in a legacy body and a mint in the PQ payload, as one
+  `MigrationBundle`. Once the legacy pool is sealed at block 130,200, the
+  remaining legacy value cannot move at all — recovery from an anchored
+  checkpoint is a future hard fork, not a transaction.
+- **No activity proof.** The reference's `delta` is create-only and never
+  verified, so LACT+ here is the accounting, range-proof and carry layer, not
+  the full activity argument of the paper.
+
+The two items this document once listed as open are now closed in the crate:
+legacy-to-LACT+ migration (the turnstile, `core::lact::burn` and
+`core::lact::migration`, activating at `H_PQ`) and production parameters (every
+commitment is built under `LactContext::network()`, the same matrix `walletd`
+and the desktop wallet use). `LAB_SEED` survives only for the test vectors that
+cross-check the C reference.
 
 ## 6. Findings from building the demonstrator
 
@@ -302,7 +317,7 @@ exactly as it always did — `legacy_blocks_carry_no_pq_overhead` pins both halv
 | --- | --- | --- |
 | Per transaction | `MAX_LACT_TX_BYTES = 200,000` | the largest shape the envelope can express is a 2-in/2-out transfer at 150,610 B |
 | Per block, bytes | `MAX_LACT_BLOCK_BYTES = 400,000` | 10× the legacy block weight, so a worst-case block is 40 KB legacy + 400 KB PQ |
-| Per block, count | `MAX_LACT_TXS_PER_BLOCK = 4` | bounds the number of ~9 ms verifications, not the bytes |
+| Per block, count | `MAX_LACT_TXS_PER_BLOCK = 4` | bounds the number of ~9 ms verifications, not the bytes; from `H_PQ` one of the four is the reward coinbase, leaving three for migrations and payments |
 
 They are checked before any PQ proof is computed, so an oversized payload costs
 a verifier the bytes it already had to download and nothing more.
@@ -315,19 +330,79 @@ neither the clone is committed nor is `State` touched (the legacy transition
 already commits only on success). A block with no PQ transactions takes the
 legacy path untouched.
 
-**Minting and fees, and what is not bridged yet.** A PQ transaction's fee is a
-public output inside the PQ set, and a PQ coinbase mints from the PQ mint
-account `H(binary(total))`; neither is connected to legacy `State::supply`, whose
-Pedersen audit covers only the MimbleWimble coins. For this pass:
+**Minting, fees and the one coinbase.** A PQ transaction's fee is a public
+output inside the PQ set; the PQ coinbase mints from the PQ mint account
+`H(binary(total))`. What is now fixed in consensus:
 
-- A block may carry at most one PQ coinbase, and it must be the block's first PQ
-  transaction, minting no more than `block_reward(height)` — so PQ issuance is
-  bounded by the same schedule as the chain's, and cannot outrun it.
+- Before `H_PQ` a block carries **no** PQ coinbase: the reward is the legacy
+  coinbase, and `validate_lact_contents_with_burns` refuses a `LactKind::Coinbase`
+  below activation, because a PQ one would mint beside the schedule.
+- From `H_PQ` the block's reward is **exactly one** PQ coinbase, the payload's
+  first transaction, minting exactly `block_reward(height)` — no more, no less.
+  There is no legacy coinbase in the same block (`Turnstile::check_legacy_body`
+  refuses one), so a block mints its subsidy once, in one domain.
+- A block's total PQ mint is at most `block_reward(height) + Σ burns`, each burn
+  claimed by at most one mint, and every burn in the body claimed: that is the
+  conservation rule the turnstile exists for.
 - PQ fees accumulate in the PQ set and are spendable only by whoever can open
-  them; nothing converts them into a legacy coinbase claim. A miner claiming
-  legacy fees is unaffected, and a miner that mines PQ transactions is not yet
-  paid for doing so.
-- The legacy coinbase in the same block still claims the legacy subsidy, so a
-  block that carries both mints twice across the two domains. This is the
-  temporary separation the bridging pass must remove: the end state is one
-  coinbase, paying one pool, with the legacy audit extended over the PQ set.
+  them; nothing converts them into a legacy claim, and the legacy Pedersen audit
+  (`State::verify_supply`) still covers only the MimbleWimble coins. The PQ
+  supply is bounded per block by the rule above rather than by that audit.
+
+## 11. The turnstile at block 87,000
+
+The one-way path from legacy value to PQ value, as it is enforced in
+`core::turnstile`, `core::lact::burn` and `core::lact::migration`.
+
+**The phases** (`Turnstile::default()`, printed by `midwimble params`):
+
+| Height | Phase | What the legacy body may hold |
+| --- | --- | --- |
+| `< 87,000` (`H_PQ`) | legacy | anything the legacy rules always allowed; a burn is legal at every height, but only paired with the mint that receives it |
+| `87,000 … 130,199` | **exit-only** | only turnstile burns, no fee, no legacy coinbase; rewards are PQ-only |
+| `>= 130,200` (`H_SUNSET`) | **sealed** | nothing: no inputs, no kernels, no outputs |
+
+`H_SUNSET = H_PQ + 43,200` blocks — 30 days of 60-second blocks.
+
+**The pair.** A migration is a legacy transaction whose single output is a
+burn — owner key `burn_owner_key()`, a group element with no known discrete
+log, so nothing can ever spend it — carrying a `BurnNote` that states the
+value, reveals the mask so anyone can check the commitment opens to it, and
+names the recipient commitment (`SHAKE256` of the mint's spend key). The PQ
+side is a `LactKind::Mint` that names that burn's commitment, pays that
+recipient, and mints exactly the burn's value. `MigrationBundle` carries both
+halves as one object: admitted, queued, gossiped, selected and mined together,
+or not at all.
+
+**The caps.**
+
+- **100 MDW per block** (`MAX_TURNSTILE_BURN_PER_BLOCK`), and never more than
+  `legacy_pool_remaining` (what the emission schedule issued before `H_PQ`,
+  minus everything burned since), which a curve break cannot exceed.
+- **One migration per block** (`MAX_MIGRATIONS_PER_BLOCK`). Every burn output
+  shares the turnstile's single owner key, and a body may not hold two outputs
+  with the same owner key (`Transaction::check_structure`), so two burns in a
+  block are invalid by construction. Selection is in burn order, so two nodes
+  choose the same bundle from the same pool.
+- A burn at or after `H_SUNSET` is refused, as is any block whose burns exceed
+  either cap.
+
+**Admission and templates.** From `H_PQ` the legacy mempool accepts nothing
+but a burn carrying its note — `Mempool::check` refuses a payment, a change
+output or a legacy coinbase, and crossing the height purges what the pool
+held. Templates draw a migration whole: `/mining/template`, `/lact/template`
+and `/merge/job` take the burns and the payload's mints from one call
+(`NodeHandle::pq_payload_with_migrations`), so the body holds exactly the burns
+the mints name; a block that carried a bundle drops it from the pool.
+
+**The wallet.** `wallet migrate` packs the spendable coins into bundles of at
+most 100 MDW, submits one pair per bundle, and refuses a single legacy output
+over the cap up front: a burn spends whole coins and keeps no legacy change, so
+such an output has to be split with a legacy send-to-self before `H_PQ` (and
+the split must confirm — an unconfirmed coin cannot be spent).
+
+**The parameter seed is checked.** `Storage::load_lact_utxos` compares the
+seed stored with a PQ snapshot against `LactContext::network()` and refuses a
+mismatch by name (`LAB_SEED` when that is what it finds), so a database from a
+pre-release build cannot load a ledger whose commitments the chain cannot
+verify.

@@ -58,10 +58,14 @@ pub const H_SUNSET: u64 = H_PQ + PQ_SUNSET_BLOCKS;
 
 /// The most value one block may burn.
 ///
-/// 100 coins against a pool that starts around 240,000 coins: a break of the
-/// legacy curve drains at most this much per block, so a full drain takes at
-/// least ~2,400 blocks (about 40 hours) and is visible on chain the whole way.
-/// A legitimate migration is nothing like this large.
+/// 100 coins against a pool that holds at most about 15,650 coins when it
+/// becomes exit-only (`issued_before(H_PQ)`; the per-bond taper withheld some
+/// of the schedule, so the real figure is lower): a break of the legacy curve
+/// drains at most this much per block, so a full drain takes at least ~156
+/// blocks — about 2.6 hours — and is visible on chain the whole way. That is
+/// time to see a break, not a comfortable margin to organise a response in; the
+/// hard pool cap is what bounds the loss. A legitimate migration is nothing
+/// like this large.
 pub const MAX_TURNSTILE_BURN_PER_BLOCK: u64 = 100 * COIN;
 
 /// The gates a block is judged by, and the cap it is held to.

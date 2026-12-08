@@ -6,6 +6,11 @@ Build: `-O2`, release profile, linked against the pinned LACTv2 commit
 `experiments/lact-lab` on this host; nothing is estimated or copied from the
 paper.
 
+The C demonstrator is the reference these numbers were taken from. The engine
+that runs in consensus is the pure-Rust port in `src/core/lact/` (no C, no FFI,
+no `unsafe`), checked against the same vectors; its per-block cost is what the
+verification figures in the last sections measure.
+
 ## Reproduce
 
 ```sh
@@ -346,7 +351,7 @@ against ~4.6 KB of legacy weight for a payment.
 | --- | ---: | --- |
 | Per PQ transaction | 200,000 B | the largest expressible shape is 150,610 B (2-in/2-out) |
 | PQ bytes per block | 400,000 B | 2 × 2-in/2-out, or 3 × 1-in/2-out, plus legacy 40,000 |
-| PQ transactions per block | 4 | bounds verification at 4 × ~9.3 ms |
+| PQ transactions per block | 4 | bounds verification at 4 × ~9.3 ms; from `H_PQ` one of the four is the reward coinbase, leaving three for migrations and payments |
 | Worst-case block | ~440 KB | 40,000 B legacy + 400,000 B PQ |
 
 The budget is checked before any PQ proof is computed, so a 400 KB payload costs

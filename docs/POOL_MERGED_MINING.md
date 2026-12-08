@@ -29,9 +29,11 @@ miners the fractured wallet that importing mined coinbases produces.
   bond. (Both chains switch from the BLAKE3 chain to Midstate Walk, each at
   its own height. A pool merges only jobs whose two blocks take the same
   proof of work: `/merge/job` says which in `pow`. Between the switches it
-  mines midstate alone.) A miner who registers a midwimble address with the pool is paid
-  directly in the midwimble coinbase, provably, the same way midwimble's own
-  pool pays.
+  mines midstate alone.) Below block 87,000 a miner who registers a midwimble
+  address with the pool is paid directly in the midwimble coinbase, provably,
+  the same way midwimble's own pool pays. From it the block pays one drawn PQ
+  winner, so a miner also has to register an `mwpq1…` address to be in the draw
+  at all.
 
 ## Why it works
 
@@ -53,7 +55,8 @@ Two endpoints on the midwimble node, and no new process:
 **`POST /merge/job`** — the pool asks what to commit to.
 
 ```json
-{ "payouts": [ { "address": "mw1…", "weight": 41 }, … ] }
+{ "payouts": [ { "address": "mw1…", "weight": 41 }, … ],
+  "payout_pq": "mwpq1…" }
 → { "commitment": "<32 bytes hex>", "target": "<32 bytes hex>",
     "mining_hash": "<32 bytes hex>", "height": 1234,
     "prev_hash": "<32 bytes hex>", "orphans": 0,
@@ -66,6 +69,16 @@ and returns the commitment to plant plus the target a share must beat to be a
 midwimble block. `reward` is what that block mints, subsidy plus fees, in base
 units; midstate's pool passes it on to browser miners, which estimate their
 earnings with it. `pow` is the proof of work the block takes.
+
+**`payout_pq` is required at or after block 87,000.** From activation the
+block's whole reward is one PQ coinbase paying a single `mwpq1…` address, so
+the request carries `"payouts": []` and `payout_pq`, and the node refuses a
+template at that height without it. The pool picks that address with its own
+single-winner draw over the same committed window — weight-proportional among
+the owners that supplied a PQ address, seeded by the block the job builds on —
+and asks the node to pay it. Below activation the field is ignored, the legacy
+payouts are paid as before, and the commitment and the audit are the legacy
+ones (`pool::audit_job`).
 
 `prev_hash` is the block the template builds on, normally midwimble's tip.
 While the tip is a run of other producers' over-cap blocks, the node builds
@@ -138,11 +151,19 @@ the proof itself rather than trusting the pool.
 
 ## Paying miners in midwimble
 
-The payouts the pool sends with `/merge/job` become the midwimble coinbase's
-outputs, so miners are paid directly by the block, with the same receipts and
-audit midwimble's own pool provides (`pool::audit_job`). A pool that would
-rather pay from its own wallet can send a single payout to itself instead; the
-provable path is the default worth keeping.
+Below block 87,000 the payouts the pool sends with `/merge/job` become the
+midwimble coinbase's outputs, so miners are paid directly by the block, with the
+same receipts and audit midwimble's own pool provides (`pool::audit_job`). A
+pool that would rather pay from its own wallet can send a single payout to
+itself instead; the provable path is the default worth keeping.
+
+From block 87,000 the reward is one PQ coinbase, so the pool announces
+`"payouts": []` and `payout_pq`: one address, drawn from the committed window by
+weight among the owners that supplied one. The block pays it with zero custody —
+the pool never holds the coin — and any miner can recompute the winner from the
+window the pool published. A pool that prefers to be paid itself sets
+`payout_pq` to the operator's own address and pays its miners from its wallet,
+trading the provable path for the old per-miner split it cannot have.
 
 ## Paying for bonds
 

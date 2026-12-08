@@ -15,13 +15,19 @@ old chain has a dormant hash-based recovery claim under it either way.
 
 **Status:** Mainnet since 31 October 2026. Not audited.
 
-The current release is **v2.0.0**. **Every node and miner must run it before
-block 87,000** (expected mid-December 2026 UTC, depending on block times): from
-that height an older node rejects every block the new rules accept and leaves the
-network. Notes: `docs/releases/v2.0.0.md`. `midwimble --version` prints the
-release; `midwimble params` prints the schedule.
+The current release is **v2.0.2**. **Every node, miner and pool must run v2.0.2
+before block 87,000** (scheduled for 15 December 2026, 13:41 UTC, if blocks
+arrive on time): from that height a v2.0.0 node rejects every block the new
+rules accept and leaves the network. v2.0.0 derived its PQ ledger from the
+laboratory seed (`LAB_SEED`); v2.0.1 and later derive every commitment from
+`midstate.pq.params.v1`, so the two disagree about what a valid PQ block is
+from `87,000` on, and a v2.0.0 database is refused rather than loaded by v2.0.2
+(`PQ snapshot was written under the laboratory seed`). Notes:
+`docs/releases/v2.0.2.md`. `midwimble --version` prints the release;
+`midwimble params` prints the schedule, including the activation height, the
+sunset height (block 130,200, 30 days later) and the per-block turnstile cap.
 
-About 62,000 lines of Rust. The public explorer is
+About 76,000 lines of Rust. The public explorer is
 [mw.cypherpunk.gold](https://mw.cypherpunk.gold/), the browser wallet
 [midwimble.xyz/wallet](https://midwimble.xyz/wallet/). See
 `docs/ANCHORING.md` for the anchoring and recovery design.
@@ -163,12 +169,19 @@ About 62,000 lines of Rust. The public explorer is
 
 ### Pool (`pool.rs`, after midstate's provably fair design)
 
+The pool pays miners in the coinbase for as long as the chain pays a legacy
+coinbase. From block 87,000 the block reward is a single PQ coinbase that pays
+one address, so the pool draws **one winner per block** instead.
+
+**Below `H_PQ` (legacy coinbase).**
+
 - **Payouts (PPLNS):** every block pays the newest shares worth two blocks,
-  directly in its coinbase. Miners entitled to at least 1/31 of the block are
-  paid exactly; smaller ones share the remaining outputs by systematic
-  sampling, so everyone's *expected* payout is exactly their share and
-  splitting work across addresses gains nothing. Nothing is deducted, so there
-  is nothing to settle or restore after a reorganisation.
+  directly in its coinbase. The pool's coinbase pays at most 31 addresses;
+  owners entitled to at least 1/31 of the block are paid exactly, and smaller
+  ones share the remaining outputs by systematic sampling, so everyone's
+  *expected* payout is exactly their share and splitting work across addresses
+  gains nothing. Nothing is deducted, so there is nothing to settle or restore
+  after a reorganisation.
 - **Commitment:** every job commits the window it pays and the window it
   freezes for the next tip (in the coinbase `extra` field). The sampling is
   seeded by the block the job builds on, and a job on a new tip must pay the
@@ -179,14 +192,39 @@ About 62,000 lines of Rust. The public explorer is
 - **Ownership:** each miner hashes its own copy of the job, whose `extra`
   binds the commitment to the miner's address and which the node re-signs
   under the pool's bond (`/mining/bind`). Work found on one miner's copy is
-  worthless to anyone else, so shares cannot be stolen, even by a man in the
-  middle. A block with nothing to pay (no reward and no fees, after issuance
+  worthless to anyone else, so a share cannot be replayed onto another miner's
+  address. A block with nothing to pay (no reward and no fees, after issuance
   ends) has no coinbase to bind, so work on it is credited to nobody.
-- **Miner audit:** before hashing, a miner checks the template hash, the
-  coinbase total for the claimed height, that the job is bound to its own
-  address and to the published windows, that every share the pool accepted
-  from it is counted, and, with its wallet's **view key**, that the coinbase
-  pays it exactly what the rule gives it, in outputs it can claim.
+
+**From `H_PQ` (one PQ coinbase, one winner).**
+
+- **One address is paid, and it is drawn.** The reward is a single PQ
+  coinbase, so there is no per-miner split to make. The pool draws one owner
+  by weight from the same window, restricted to owners that supplied an
+  `mwpq1…` address (the operator's own `--pq-address` is in the window too,
+  with its fee weight). The draw is seeded by
+  `hash_domain("midwimble.pool.draw.v1", prev_header_hash ‖ paying window
+  root)`, and the winner is the owner whose weight covers one point in the
+  eligible total derived from that seed, so it is fixed by the tip the job
+  builds on and by the window the pool committed to; any miner can recompute
+  it from the published window. The pool then asks the node's
+  `/mining/template` for that single address (`payouts: []`, `payout_pq`), and
+  the block pays it with zero custody: the pool never holds a coin.
+- **What that costs.** One winner per block means a miner's expected payout is
+  still proportional to its weight over many blocks, but the variance is high:
+  a small miner can wait a long time between wins. There are no per-miner
+  coinbase outputs, so every miner's copy of a job is the same header (nothing
+  to bind), and a nonce is credited to whoever submits it first. The draw, the
+  committed window and the spot checks still decide and prove the payout.
+- **No legacy-only miners.** `mining.authorize` with no `mwpq1…` address is
+  refused once the pool's chain is at `H_PQ`, with an error naming
+  `--pq-address <mwpq1…>`: without one no share can ever be in the draw. Below
+  activation the parameter is optional.
+- **Miner audit:** before hashing, a miner checks the template hash, that the
+  job is bound to its own address (legacy jobs) or pays exactly the owner the
+  committed window draws (PQ jobs), that every share the pool accepted from it
+  is counted, and, with its wallet's **view key** on a legacy job, that the
+  coinbase pays it exactly what the rule gives it.
 - **Privacy:** the window names owners by a hash of their address, and the
   pool publishes nothing that links a coinbase output to anyone. The view key
   stays with the miner; it sees payments but cannot spend them.
@@ -325,9 +363,9 @@ Midstate anchors serve as the horizon instead.
 ```sh
 cargo build --release                                  # node, wallet, pool, merged miner, anchoring
 cargo build --release --features gpu                   # + midstate's GPU miners (wgpu, CUDA for the walk)
-cargo test --features fast-mining --lib                # 392 passed, 1 ignored (fast-mining constants)
-cargo test --lib                                       # 332 passed, 1 ignored (production constants)
-cargo test --features fast-mining                      # those, plus the integration tests below
+cargo test --lib                                       # 517 passed, 1 ignored (production constants)
+cargo test --features fast-mining --lib                # 584 passed, 1 ignored (fast-mining constants)
+cargo test --features fast-mining                      # those, plus the integration tests below (38; two more need `gpu`)
 ```
 
 `fast-mining` makes proof of work trivial, moves genesis to 2023, sets
@@ -345,8 +383,9 @@ The integration tests run real nodes on localhost:
 | `bonded_mining` (5) | a bonded producer registers its own bond in its first block, every block is signed, a second node syncs it |
 | `orphan_over_cap` (3) | a node builds on the block before a run of over-cap blocks and replaces the run (local policy below height 50,000) |
 | `merge_mining` (1) | one search mines both chains against a midstate stand-in built from midstate's own types; merged-mining anchors recorded and verified; a second node syncs the merged-mined chain |
-| `pool` (1) | two auditing miners paid in coinbases; fee to the operator; supply audit holds |
-| `pool_merge` (1) | a pool merge-mines midwimble through `/merge/job` and `/merge/found` |
+| `activation_mining` (1) | at `H_PQ`, `/mining/template` and `/merge/job` carry a queued migration's burn in the legacy body and its mint in the payload, applying both; a legacy payment is purged at the crossing and refused afterwards |
+| `pool` (2) | two auditing miners paid in coinbases; fee to the operator; supply audit holds; a pool pays a drawn PQ winner from `H_PQ` |
+| `pool_merge` (2) | a pool merge-mines midwimble through `/merge/job` and `/merge/found`, on the tip and from `H_PQ` with `payout_pq` |
 | `co_bonds` (1) | a running producer takes a co-bond through `/co-bonds` and registers it |
 | `quantum_recovery` (3) | an attacker holding every elliptic-curve secret cannot claim anchored coins while owners can; a genuinely broken commitment binding still cannot inflate a claim; anchoring round trip with chained checkpoints and tamper detection |
 | `pruning` (3) | an anchored checkpoint finalizes, bodies are pruned and a new node bootstraps from the snapshot to the same state root; a heavier chain cannot reorganise below the floor; a wallet restores from a pruned node |
@@ -396,14 +435,14 @@ Each hash is exactly its nonce's walk (`core/walk.rs`, midstate's, whole).
 ## Usage
 
 ```sh
-midwimble --version                               # 1.4.1-DIMEBAG
-midwimble params                                  # launch parameters, emission, activation height
+midwimble --version                               # 2.0.2
+midwimble params                                  # launch parameters, emission, activation height, turnstile cap
 export MIDWIMBLE_PASSWORD=...
 midwimble wallet --wallet w.mww create            # prints a v1 address + 24 words (recovery key: ~seconds to a minute)
 midwimble wallet --wallet w.mww phrase            # prints the 24 words again
 midwimble node --data-dir ./node \
     --peer /dns4/rpc.cypherpunk.gold/tcp/9433/p2p/12D3KooWCvjd2SBokjWMH712NXNFWHKr7kJAeBsUQ447LHk7wrzu \
-    --mine-to <address> [--backend gpu] [--prune]
+    --mine-to <address> --mine-to-pq <mwpq1…> [--backend gpu] [--prune]
 midwimble node --data-dir ./node --checkpoint <checkpoint id>   # checkpoint verification
 midwimble wallet --wallet w.mww balance           # incoming: payments to it still waiting for a block
 midwimble wallet --wallet w.mww sync              # what changed: payments received and confirmed, reorgs
@@ -416,18 +455,32 @@ python3 scripts/join_testnet.py [--mine]                    # join mainnet: docs
 
 # merged mining against a midstate node
 midwimble merge-mine --midstate-rpc 127.0.0.1:8545 --midstate-address <hex> \
-    --midwimble-address <address> --anchor-store anchors.jsonl
+    --midwimble-address <address> --mine-to-pq <mwpq1…> --anchor-store anchors.jsonl
 
 # pool and pool miners
-midwimble pool --address <operator address> --stratum 0.0.0.0:3333 --api 0.0.0.0:8081
+midwimble pool --address <operator address> --pq-address <mwpq1…> \
+    --stratum 0.0.0.0:3333 --api 0.0.0.0:8081
 MIDWIMBLE_VIEW_KEY="$(midwimble wallet view-key)" \
-    midwimble pool-mine --pool stratum+tcp://host:3333   # the view key never leaves the miner
+    midwimble pool-mine --pool stratum+tcp://host:3333 --pq-address <mwpq1…>   # the view key never leaves the miner
 midwimble pool-mine --pool stratum+tls://host:3334 --tls-pin <sha256> --node 127.0.0.1:9434
 
 # anchoring checkpoints in midstate
 midwimble anchor --midstate-rpc 127.0.0.1:8545 --depth 6
 midwimble anchor-verify --depth 6
 ```
+
+`--mine-to-pq <mwpq1…>` is the address rewards pay from `H_PQ` on, on both
+`midwimble node` and `midwimble merge-mine`. With `--mine-to` (or
+`--midwimble-address`) set too, the producer pays a legacy coinbase below
+`87,000` and a PQ coinbase from it on, and keeps mining across the activation
+with no restart; with only `--mine-to-pq` it mines from activation. Without it,
+mining stops at `87,000` with a startup warning, because a legacy coinbase is
+invalid from there.
+
+`--pq-address <mwpq1…>` is the pool side of the same rule, on both
+`midwimble pool` and `midwimble pool-mine`. A pool without one cannot mine from
+`87,000` (the block reward is a PQ coinbase it has no address for), and a miner
+without one is refused at `mining.authorize` once the pool's chain is there.
 
 **Browser wallet.** The public wallet is at
 [midwimble.xyz/wallet](https://midwimble.xyz/wallet/). `web-wallet/` is that
@@ -437,6 +490,14 @@ with `--features webrtc` through the light protocol, three at a time, follows
 the chain by its scan data, and shares the CLI's phrases, addresses and
 wallet file format. It can use the public node at
 [mw.cypherpunk.gold](https://mw.cypherpunk.gold/). See `web-wallet/README.md`.
+
+**The browser wallet is legacy-only.** It has no LACT+ support: it cannot show
+a `mwpq1…` address, scan the PQ set, send PQ funds or migrate. From `87,000` a
+legacy payment or change output is invalid, so the browser wallet can no longer
+send or receive MDW either; use the command-line wallet (`midwimble wallet
+pq-address` / `pq-balance` / `pq-send` / `migrate`) or `midstate-desktop` to
+migrate legacy MDW before block `130,200`. The PQ half of the browser wallet is
+not scheduled yet.
 
 **RPC.** The node serves these endpoints on loopback, with no authentication:
 
@@ -450,14 +511,21 @@ wallet file format. It can use the public node at
 - `POST /mempool/txs` (those transactions, for wallets to see payments before a block confirms them)
 - `POST /tx`
 - `POST /mining`
-- `POST /mining/template` (weighted payouts, `extra`, receipts; `prev_hash` and `orphans` say whether it builds past over-cap blocks)
+- `POST /mining/template` (weighted payouts, `extra`, receipts; `payout_pq` is required at or after `87,000` and the reply carries a `lact_template` envelope to submit at `/lact/submit`; `prev_hash` and `orphans` say whether it builds past over-cap blocks)
 - `POST /mining/bind` (copies of a template with their own `extra`, re-signed, one per pool miner)
 - `POST /mining/submit`
-- `POST /merge/job`, `POST /merge/found`
+- `POST /merge/job`, `POST /merge/found` (both take `payout_pq` from `87,000`)
 - `POST /peers`
 - `GET /utxos` (unspent outputs, for wallets on pruned nodes)
 - `GET /anchors`, `POST /anchors`
 - `GET /finality`
+
+The PQ lane, served beside it:
+
+- `GET /lact/state`, `GET /lact/mempool`, `POST /lact/mempool/txs`
+- `GET /lact/utxo/{outpoint}`, `GET /lact/block/{height}`
+- `POST /lact/tx` (a PQ transfer), `POST /lact/migrate` (`{bundle_hex}`: a burn and its mint as one pair)
+- `POST /lact/template`, `POST /lact/submit` (a template with its payload, sealed)
 
 It also serves the block explorer (`/`, `/explorer/...`) for the machine it
 runs on. A public one is at [mw.cypherpunk.gold](https://mw.cypherpunk.gold/),
@@ -474,7 +542,7 @@ publish the explorer, serve it on a listener of its own, which has nothing on
 it that changes the node: `--explorer 0.0.0.0:9435`. Never publish the RPC
 port: anyone who can reach it can redirect the node's mining rewards.
 
-Post-quantum wallet (v2.0.0+):
+Post-quantum wallet (since v2.0.0):
 
 ```bash
 # the wallet's mwpq1… receive address (same phrase, same address as the desktop)
@@ -490,8 +558,19 @@ midwimble wallet pq-send mwpq1… 0.25 --wallet ~/.midwimble/wallet.mww
 midwimble wallet migrate --yes --wallet ~/.midwimble/wallet.mww
 ```
 
+`migrate` packs the wallet's spendable coins into bundles of at most **100 MDW**
+(the per-block turnstile cap) and submits one `MigrationBundle` per bundle. A
+block carries at most one migration, so a wallet moving more than 100 MDW needs
+one block per bundle. A single legacy output worth more than 100 MDW cannot be
+burned at all — a migration spends whole coins and keeps no legacy change — so
+`migrate` refuses it up front and says what to do: split it with a legacy
+send-to-self into outputs of at most 100 MDW **before block `87,000`**, and wait
+for that split to confirm, because a coin still unconfirmed cannot be spent (by
+the split's outputs, by a migration, or by anything else).
+
 `midwimble params` prints the schedule these commands operate under: activation
-and sunset heights, the migration window, and the per-block turnstile cap.
+and sunset heights and dates, the migration window, and the per-block turnstile
+cap.
 
 ## Upstream bug found in midstate
 
@@ -516,14 +595,38 @@ known discrete log — and a `LactKind::Mint` in the same block receives them at
 `mwpq1…` address. The pair is submitted, gossiped and mined as one indivisible
 `MigrationBundle`, so neither half can land alone.
 
-From **block 87,000** the legacy pool becomes exit-only: no legacy payments, no
-legacy change, no legacy coinbase, and rewards are PQ-only. From **block 130,200**
-(30 days later) it is sealed: no legacy spend of any kind is valid. A per-block
-velocity cap of **100 MDW** bounds how much one block may burn, on top of a hard
-supply cap, so a curve break cannot drain the pool in a block.
+From **block 87,000** (`H_PQ`, scheduled 15 December 2026, 13:41 UTC) the
+legacy pool becomes exit-only: no legacy payments, no legacy change, no legacy
+coinbase, and rewards are PQ-only. The legacy mempool refuses anything that is
+not a burn, and crossing the height purges what it held. From **block 130,200**
+(`H_SUNSET`, 30 days later) it is sealed: no legacy spend of any kind is valid.
+A per-block velocity cap of **100 MDW** bounds how much one block may burn, on
+top of a hard supply cap, so a curve break cannot drain the pool in a block.
+The pool holds at most about **15,650 MDW** at activation (what the emission
+schedule issued before `87,000`; the per-bond taper withheld some, so the real
+figure is lower), which makes a full drain at the cap at least ~156 blocks,
+about 2.6 hours — long enough to see it happen on chain, and short enough that
+the hard pool cap, not the velocity cap, is what bounds the loss.
+
+What a block may carry is fixed:
+
+- **At most four PQ transactions**, of which the reward coinbase is the first
+  at or after `87,000` — leaving **three slots** for migrations and payments.
+  A block's PQ payload is also bounded by 400,000 bytes, and one transaction by
+  200,000.
+- **At most one migration per block.** Every burn carries the turnstile's single
+  unspendable owner key, and a transaction body may not hold two outputs with
+  the same owner key, so two burns in one block are invalid by construction.
+  Bundles are selected in burn order, so two nodes pick the same one, and a
+  block that carried one drops it from the pool.
+- **The burn and the mint travel together.** `build_mining_template` draws both
+  halves in one call, so `/mining/template`, `/lact/template` and `/merge/job`
+  produce a body whose burns are exactly the ones the payload's mints name.
+  Below `87,000` a legacy body is still selected from the mempool as always.
 
 The wallet speaks PQ directly — `midwimble wallet pq-address`, `pq-balance`,
-`pq-send` and `migrate [--yes]` — and `midwimble params` prints the schedule.
+`pq-send` and `migrate [--yes]` — and `midwimble params` prints the schedule
+with the dates above.
 
 ## Launch and upcoming consensus
 
@@ -541,13 +644,15 @@ Upcoming:
   v1.4.1-DIMEBAG or later (`docs/OVER_CAP_INVALID.md`).
 - **30 November 2026, 00:00 UTC:** new bond registrations follow the
   retarget described under **Bond retarget** above.
-- **Block 87,000 (`H_PQ`, expected mid-December 2026 UTC):** the legacy pool
-  becomes exit-only and rewards are PQ-only. **Every node and miner must run
-  v2.0.0 before this height**: an older node rejects every block from here on
-  (legacy coinbases and legacy outputs), so it leaves the network rather than
-  warning (`docs/releases/v2.0.0.md`).
-- **Block 130,200 (`H_SUNSET`), 30 days later:** the legacy pool is sealed for
-  good. Any legacy value not migrated by then is unspendable.
+- **Block 87,000 (`H_PQ`, scheduled 15 December 2026, 13:41 UTC):** the legacy
+  pool becomes exit-only and rewards are PQ-only. **Every node, miner and pool
+  must run v2.0.2 before this height.** A v2.0.0 node builds its PQ ledger from
+  `LAB_SEED` instead of `midstate.pq.params.v1`, so it rejects every v2.0.1+
+  block at this height and leaves the network; v2.0.2 also refuses to load a
+  v2.0.0 database's PQ set rather than run on the wrong parameters
+  (`docs/releases/v2.0.2.md`).
+- **Block 130,200 (`H_SUNSET`, 14 January 2027, 13:41 UTC):** the legacy pool is
+  sealed for good. Any legacy value not migrated by then is unspendable.
 
 Still open: a cryptographic review of the ownership scheme, the
 merged-mining proof, and the recovery commitments.
@@ -579,9 +684,18 @@ merged-mining proof, and the recovery commitments.
   scans the UTXO set once.
 - **Linked outputs:** outputs in one range-proof group are visibly linked (the
   cost of keeping aggregation; one proof per output would remove it).
-- **Pool:** a coinbase pays at most 31 miners, so miners with less than 1/31
-  of a block are paid by sampling: exactly their share on average, but in
-  fewer, larger payouts. The WebRTC browser pool from midstate is not ported.
+- **Pool, below `87,000`:** a legacy coinbase pays at most 31 addresses, so
+  miners with less than 1/31 of a block are paid by sampling: exactly their
+  share on average, but in fewer, larger payouts. The WebRTC browser pool from
+  midstate is not ported.
+- **Pool, from `87,000`:** the reward is one PQ coinbase paid to one drawn
+  winner, so a small miner's payout is proportional over many blocks but highly
+  variable block to block, and there is no per-miner coinbase output to bind a
+  job copy to: a nonce is credited to whoever submits it first. A pool with no
+  `--pq-address` cannot mine from that height at all.
+- **Browser wallet:** legacy-only. It cannot migrate to LACT+, hold PQ coins or
+  pay a `mwpq1…` address, and from `87,000` it can no longer send or receive
+  MDW; use the CLI wallet or `midstate-desktop` for the PQ side.
 - **Wallet:** the CLI records its payments (and keeps the browser wallet's)
   but has no history command (the browser wallet shows them), and the
   password prompt echoes (use `MIDWIMBLE_PASSWORD`).
