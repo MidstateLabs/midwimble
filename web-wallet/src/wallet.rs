@@ -90,6 +90,24 @@ struct Sent {
     cancelled: bool,
 }
 
+/// A PQ coin a CLI wallet's file records (`src/wallet/pq.rs`'s
+/// `PqCoinRecord`).
+///
+/// This wallet cannot spend PQ coins yet, but a file it opens may hold them:
+/// keeping the record verbatim means saving the file back never drops what
+/// the CLI's PQ scan found.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PqCoinRecord {
+    outpoint: [u8; 32],
+    value: u64,
+    #[serde(default)]
+    mask: Vec<Vec<u8>>,
+    #[serde(default)]
+    commitment: Vec<Vec<i64>>,
+    #[serde(default)]
+    height: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WalletData {
     version: u32,
@@ -113,6 +131,20 @@ struct WalletData {
     /// This wallet's own payments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sent: Vec<Sent>,
+    /// PQ coins the CLI found by scanning the PQ payloads. Empty in files
+    /// written before PQ existed, and this wallet does not scan or spend
+    /// them yet: they are carried through a save unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pq_coins: Vec<PqCoinRecord>,
+    /// Next PQ height to scan, as the CLI keeps it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pq_scanned_height: u64,
+}
+
+/// `skip_serializing_if` for a watermark of zero, so an unscanned wallet's
+/// file is byte-identical to one written before PQ existed.
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl Drop for WalletData {
@@ -511,6 +543,8 @@ impl WalletCore {
             coins: Vec::new(),
             birth_height,
             sent: Vec::new(),
+            pq_coins: Vec::new(),
+            pq_scanned_height: 0,
         })
     }
 
@@ -530,6 +564,8 @@ impl WalletCore {
             coins: Vec::new(),
             birth_height,
             sent: Vec::new(),
+            pq_coins: Vec::new(),
+            pq_scanned_height: 0,
         })
     }
 
