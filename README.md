@@ -16,21 +16,21 @@ old chain has a dormant hash-based recovery claim under it either way.
 **Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
 31 October 2026. Not audited.
 
-The current release is **v2.0.3**. **Every node, miner and pool must run v2.0.3
-before block 87,000** (scheduled for 15 December 2026, 13:41 UTC, if blocks
-arrive on time): from that height a v2.0.0 node rejects every block the new
-rules accept and leaves the network. v2.0.0 derived its PQ ledger from the
-laboratory seed (`LAB_SEED`); v2.0.1 and later derive every commitment from
-`midstate.pq.params.v1`, so the two disagree about what a valid PQ block is
-from `87,000` on, and a v2.0.0 database is refused rather than loaded by v2.0.3
-(`PQ snapshot was written under the laboratory seed`). That refusal fires while
-the node opens its database, before `--checkpoint` can run, so an operator
-upgrading a v2.0.0 data directory must start with a fresh `--data-dir` and
-resync from a checkpoint (or from peers); the old directory can stay on disk
-untouched. Notes: `docs/releases/v2.0.3.md`. `midwimble --version` prints the
-release;
-`midwimble params` prints the schedule, including the activation height, the
-sunset height (block 130,200, 30 days later) and the per-block turnstile cap.
+The current release is **v2.0.4**. **Every node, miner and pool must run
+v2.0.3 or later before block 87,000** (scheduled for 15 December 2026, 13:41
+UTC, if blocks arrive on time): from that height a v2.0.0 node rejects every
+block the new rules accept and leaves the network. v2.0.0 derived its PQ ledger
+from the laboratory seed (`LAB_SEED`); v2.0.1 and later derive every commitment
+from `midstate.pq.params.v1`, so the two disagree about what a valid PQ block
+is from `87,000` on, and a v2.0.0 database is refused rather than loaded by
+v2.0.3 (`PQ snapshot was written under the laboratory seed`). That refusal
+fires while the node opens its database, before `--checkpoint` can run, so an
+operator upgrading a v2.0.0 data directory must start with a fresh `--data-dir`
+and resync from a checkpoint (or from peers); the old directory can stay on
+disk untouched. Notes: `docs/releases/v2.0.4.md`. `midwimble --version` prints
+the release; `midwimble params` prints the schedule, including the activation
+height, the sunset height (block 130,200, 30 days later) and the per-block
+turnstile cap.
 
 About 76,000 lines of Rust. The public explorer is
 [mw.cypherpunk.gold](https://mw.cypherpunk.gold/), the browser wallet
@@ -655,12 +655,12 @@ Upcoming:
   retarget described under **Bond retarget** above.
 - **Block 87,000 (`H_PQ`, scheduled 15 December 2026, 13:41 UTC):** the legacy
   pool becomes exit-only and rewards are PQ-only. **Every node, miner and pool
-  must run v2.0.3 before this height.** A v2.0.0 node builds its PQ ledger from
-  `LAB_SEED` instead of `midstate.pq.params.v1`, so it rejects every v2.0.1+
-  block at this height and leaves the network; v2.0.3 also refuses to load a
-  v2.0.0 database's PQ set rather than run on the wrong parameters, and that
-  refusal happens at startup, so the upgrade path is a fresh `--data-dir`
-  resynced from a checkpoint (`docs/releases/v2.0.3.md`).
+  must run v2.0.3 or later before this height.** A v2.0.0 node builds its PQ
+  ledger from `LAB_SEED` instead of `midstate.pq.params.v1`, so it rejects every
+  v2.0.1+ block at this height and leaves the network; v2.0.3 also refuses to
+  load a v2.0.0 database's PQ set rather than run on the wrong parameters, and
+  that refusal happens at startup, so the upgrade path is a fresh `--data-dir`
+  resynced from a checkpoint (`docs/releases/v2.0.4.md`).
 - **Block 130,200 (`H_SUNSET`, 14 January 2027, 13:41 UTC):** the legacy pool is
   sealed for good. Any legacy value not migrated by then is unspendable.
 
