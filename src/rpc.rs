@@ -1103,6 +1103,35 @@ async fn lact_block(AxState(node): AxState<NodeHandle>, Path(height): Path<u64>)
     }
 }
 
+/// The `/lact/template` answer: the block a miner seals and submits together
+/// with the PQ payload it commits to, and the proof of work it takes.
+fn lact_template_json(
+    template: &crate::core::template::BlockTemplate,
+    orphans: u64,
+) -> std::result::Result<Value, (StatusCode, Json<Value>)> {
+    let envelope = LactBatch {
+        batch: template.batch.clone(),
+        txs: template.lact_txs.clone(),
+    };
+    Ok(json!({
+        "template": hex::encode(envelope.to_bytes().map_err(bad)?),
+        "mining_hash": hex::encode(template.mining_hash),
+        "height": template.height,
+        // Which proof of work the block takes, as `/mining/template` and
+        // `/merge/job` say it: a merged miner reads it to know whether one
+        // search can seal this block, and a missing field means a miner sees
+        // BLAKE3 while the chain has switched to Walk and mines alone.
+        "pow": crate::core::types::pow_algo_at(template.height).name(),
+        "target": hex::encode(template.batch.target),
+        "prev_hash": hex::encode(template.batch.prev_header_hash),
+        "reward": template.subsidy.saturating_add(template.fees),
+        "lact_txs": envelope.txs.len(),
+        "lact_bytes": envelope.pq_bytes(),
+        "lact_root": envelope.pq_root().map_err(bad)?.map(hex::encode),
+        "orphans": orphans,
+    }))
+}
+
 /// The same body as `/mining/template`, plus the PQ payload this node would
 /// commit to: a miner that seals and submits it mines both halves at once.
 async fn lact_template(
@@ -1122,22 +1151,7 @@ async fn lact_template(
     } else {
         template
     };
-    let envelope = LactBatch {
-        batch: template.batch.clone(),
-        txs: template.lact_txs.clone(),
-    };
-    Ok(Json(json!({
-        "template": hex::encode(envelope.to_bytes().map_err(bad)?),
-        "mining_hash": hex::encode(template.mining_hash),
-        "height": template.height,
-        "target": hex::encode(template.batch.target),
-        "prev_hash": hex::encode(template.batch.prev_header_hash),
-        "reward": template.subsidy.saturating_add(template.fees),
-        "lact_txs": envelope.txs.len(),
-        "lact_bytes": envelope.pq_bytes(),
-        "lact_root": envelope.pq_root().map_err(bad)?.map(hex::encode),
-        "orphans": orphans,
-    })))
+    Ok(Json(lact_template_json(&template, orphans)?))
 }
 
 /// Largest `/lact/migrate` body this node will decode: a PQ mint's canonical
@@ -2026,5 +2040,42 @@ mod tests {
         assert_eq!(summary["fee"], 12);
         assert_eq!(summary["bytes"], 58_000);
         assert!(summary.get("tx_hex").is_none(), "a listing carries no payload");
+    }
+
+    /// `/lact/template` says which proof of work its block takes, as
+    /// `/mining/template` and `/merge/job` do. A merged miner reads it to know
+    /// whether one search can seal both halves; without the field it read
+    /// BLAKE3 while the chain had switched to Walk, and mined midstate alone.
+    #[test]
+    fn a_lact_template_says_which_proof_of_work_it_takes() {
+        use crate::core::types::{pow_algo_at, WALK_ACTIVATION_HEIGHT};
+        let template_at = |height: u64| crate::core::template::BlockTemplate {
+            batch: crate::core::Batch::genesis().clone(),
+            mining_hash: [0x11; 32],
+            height,
+            fees: 0,
+            subsidy: 0,
+            lact_txs: Vec::new(),
+        };
+        for height in [
+            WALK_ACTIVATION_HEIGHT - 1,
+            WALK_ACTIVATION_HEIGHT,
+            WALK_ACTIVATION_HEIGHT + 1,
+        ] {
+            let body = lact_template_json(&template_at(height), 0).expect("shapes");
+            assert_eq!(body["height"], height);
+            assert_eq!(
+                body["pow"].as_str().expect("pow field"),
+                pow_algo_at(height).name(),
+                "height {height}"
+            );
+        }
+        // The boundary, in the names a miner compares: the BLAKE3 chain
+        // before, Midstate Walk from the activation height on.
+        let blake3 =
+            lact_template_json(&template_at(WALK_ACTIVATION_HEIGHT - 1), 0).expect("shapes");
+        let walk = lact_template_json(&template_at(WALK_ACTIVATION_HEIGHT), 0).expect("shapes");
+        assert_eq!(blake3["pow"], "blake3-chain");
+        assert_eq!(walk["pow"], "walk");
     }
 }
