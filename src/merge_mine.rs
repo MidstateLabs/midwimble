@@ -30,7 +30,7 @@
 use crate::core::auxpow::{bytes32, merge_commitment, midstate_coin_id, ParentTemplate};
 use crate::core::extension::MiningResult;
 use crate::core::mw::StealthAddress;
-use crate::core::types::{hash_domain, PowAlgo};
+use crate::core::types::{hash_domain, pow_algo_at, PowAlgo};
 use crate::rpc::RpcClient;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -135,11 +135,22 @@ struct Round {
     merged: bool,
 }
 
-/// The proof of work a midwimble template's block takes. A node that
-/// predates Midstate Walk does not say, and wants the BLAKE3 chain.
+/// The proof of work a midwimble template's block takes.
+///
+/// Nodes up to v2.0.3 do not put `pow` in a `/lact/template` answer, so a
+/// merged miner reading only that field saw the BLAKE3 chain even after both
+/// chains had switched, and stopped merging. The height still says which
+/// proof of work the block takes ([`pow_algo_at`], the rule consensus
+/// applies), so a template with no `pow` is read from its height; only one
+/// with neither is taken as a node that predates Midstate Walk, which wants
+/// the BLAKE3 chain.
 fn midwimble_pow(tpl: &Value) -> Result<PowAlgo> {
     match tpl.get("pow").and_then(Value::as_str) {
-        None => Ok(PowAlgo::Blake3Chain),
+        None => Ok(tpl
+            .get("height")
+            .and_then(Value::as_u64)
+            .map(pow_algo_at)
+            .unwrap_or(PowAlgo::Blake3Chain)),
         Some(name) => PowAlgo::from_name(name)
             .ok_or_else(|| anyhow!("midwimble asks for an unknown proof of work: {name}")),
     }
@@ -443,10 +454,43 @@ pub fn run(cfg: MergeMineConfig, stop: Arc<AtomicBool>, stats: Arc<MergeStats>) 
 mod tests {
     use super::*;
 
+    /// A template names its proof of work in `pow`; one that predates the
+    /// field names it by height instead, so a miner patched for `pow` still
+    /// merges behind an unpatched v2.0.3 node once both chains take Walk.
     #[test]
     fn templates_say_which_proof_of_work_they_take() {
+        use crate::core::types::WALK_ACTIVATION_HEIGHT;
+        // The field itself wins.
+        assert_eq!(
+            midwimble_pow(&json!({ "pow": "walk" })).unwrap(),
+            PowAlgo::Walk
+        );
+        assert_eq!(
+            midwimble_pow(&json!({ "pow": "blake3-chain" })).unwrap(),
+            PowAlgo::Blake3Chain
+        );
+        // No field: the height decides, exactly as consensus does.
+        assert_eq!(
+            midwimble_pow(&json!({ "height": WALK_ACTIVATION_HEIGHT })).unwrap(),
+            PowAlgo::Walk,
+            "a post-Walk height with no pow field is Walk, not Blake3"
+        );
+        assert_eq!(
+            midwimble_pow(&json!({ "height": WALK_ACTIVATION_HEIGHT - 1 })).unwrap(),
+            PowAlgo::Blake3Chain
+        );
+        // Neither field: a node from before Midstate Walk.
         assert_eq!(midwimble_pow(&json!({})).unwrap(), PowAlgo::Blake3Chain);
-        assert_eq!(midwimble_pow(&json!({ "pow": "walk" })).unwrap(), PowAlgo::Walk);
+        assert_eq!(
+            midwimble_pow(&json!({ "height": null })).unwrap(),
+            PowAlgo::Blake3Chain
+        );
+        // An explicit field is never second-guessed by the height.
+        assert_eq!(
+            midwimble_pow(&json!({ "pow": "blake3-chain", "height": WALK_ACTIVATION_HEIGHT }))
+                .unwrap(),
+            PowAlgo::Blake3Chain
+        );
         assert!(midwimble_pow(&json!({ "pow": "scrypt" })).is_err());
         assert_eq!(PowAlgo::of_midstate_template(&json!({})).unwrap(), PowAlgo::Blake3Chain);
         assert_eq!(
