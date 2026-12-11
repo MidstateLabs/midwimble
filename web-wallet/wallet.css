@@ -448,6 +448,29 @@ a { color: inherit; text-decoration: none; }
 /* The balance with its two buttons, and the code beside the address: one
    above the other on a phone, side by side on a wide screen (below). */
 .home-top .buttons { margin-bottom: 0; }
+
+/* The H_PQ line above Home: the chain's switch to PQ-only rewards, and what
+   this build can and cannot do about it yet. */
+.hpq-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 18px 2px 0;
+  padding: 8px 12px;
+  border: 1px solid rgba(245, 196, 81, .22);
+  border-radius: 11px;
+  background: rgba(245, 196, 81, .06);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.hpq-strip .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--amber); }
+.hpq-strip b { color: var(--amber); font-weight: 600; white-space: nowrap; }
+.hpq-strip .hpq-note { min-width: 0; }
+.hpq-strip.active { border-color: rgba(78, 240, 122, .22); background: rgba(78, 240, 122, .06); }
+.hpq-strip.active .dot { background: var(--green); }
+.hpq-strip.active b { color: var(--green); }
 .actions { display: flex; gap: 10px; margin: 14px 0; }
 .actions .btn { flex: 1; }
 

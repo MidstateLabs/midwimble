@@ -12,6 +12,8 @@ import {
 } from './mining.js';
 
 const COIN = 100_000_000;
+/** Height at which the chain's rewards become PQ-only (`core::turnstile::H_PQ`). */
+const H_PQ = 87_000;
 const KEY = {
     nodes: 'midwimble.nodes',
     found: 'midwimble.found',
@@ -1233,14 +1235,43 @@ function activityRow(e) {
         h('span', { class: 'amt ' + (out ? 'amount-out' : 'amount-in') }, (out ? '−' : '+') + coins(e.value)));
 }
 
+/** The H_PQ status line on Home: the chain's switch to PQ-only rewards. The
+ *  browser cannot scan or spend PQ coins yet, so the strip says where the
+ *  migration is done until light-protocol PQ support lands. */
+function hpqStrip() {
+    const el = h('div', { class: 'hpq-strip', role: 'status' });
+    let lastKey = null;
+    return {
+        el,
+        draw() {
+            const s = app.state;
+            if (!s) return;
+            const tip = Math.max(0, Math.floor(Number(s.tip) || 0));
+            const active = tip >= H_PQ;
+            const left = Math.max(0, H_PQ - tip);
+            const key = active ? 'active' : String(left);
+            if (key === lastKey) return;
+            lastKey = key;
+            el.classList.toggle('active', active);
+            fill(el,
+                h('span', { class: 'dot' }),
+                h('b', null, active ? 'H_PQ active' : `H_PQ in ${num(left)} blocks`),
+                h('span', { class: 'hpq-note' }, active
+                    ? 'Legacy MDW stays spendable here. Use Midstate Desktop or the CLI for PQ migration and sending until light-protocol PQ support lands.'
+                    : 'Legacy MDW keeps working. PQ migration and sending will be available in Midstate Desktop and the CLI.'));
+        },
+    };
+}
+
 function homeScreen() {
     const balance = balanceView();
     const recent = h('div');
     const mining = mineCard();
+    const hpq = hpqStrip();
     let lastKey = null;
     return {
         wide: true,
-        els: [h('div', { class: 'home-top' }, balance.el,
+        els: [hpq.el, h('div', { class: 'home-top' }, balance.el,
             h('div', { class: 'buttons' },
                 app.state && app.state.watchOnly
                     ? h('span', { class: 'pill' }, 'Watch-only')
@@ -1251,6 +1282,7 @@ function homeScreen() {
         update() {
             balance.draw();
             mining.draw();
+            hpq.draw();
             const s = app.state;
             if (!s) return;
             const items = s.history.slice(0, 5);
@@ -2541,7 +2573,7 @@ function aboutScreen() {
                 C.coinbase_maturity ? infoRow('Mined coins mature', `After ${C.coinbase_maturity} blocks`) : null,
                 C.recovery_height ? infoRow('Recovery key', `${num(2 ** C.recovery_height)} one-time keys`) : null,
                 infoRow('Build', C.fast_mining ? 'Fast-mining test build' : 'Standard')),
-            group(h('a', { class: 'row link', href: 'https://github.com/ciphernom/midwimble', target: '_blank', rel: 'noopener noreferrer' }, h('span', { class: 'grow' }, 'Source code'))),
+            group(h('a', { class: 'row link', href: 'https://github.com/midstatelabs/midwimble', target: '_blank', rel: 'noopener noreferrer' }, h('span', { class: 'grow' }, 'Source code'))),
             note('Free software under the GPL. Your keys stay in this browser: the nodes never see them.')],
     };
 }

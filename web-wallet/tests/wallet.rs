@@ -479,6 +479,53 @@ fn wallet_files_move_between_cli_and_browser() {
         .all(|e| e.status == "confirmed"));
 }
 
+#[test]
+fn a_pq_migrated_wallet_file_keeps_its_pq_state_in_the_browser() {
+    use midwimble::core::lact::params::{D, M, MASK_ROW_BYTES, N};
+    use midwimble::wallet::pq::{PqCoinRecord, PqState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pq.mww");
+    let (mut cli, _phrase) = midwimble::wallet::Wallet::create(&path, "hunter2", 1).unwrap();
+
+    // A record the CLI's PQ scan could have written: a migrated coin and the
+    // height it had scanned to.
+    let record = PqCoinRecord {
+        outpoint: [0x5a; 32],
+        value: 12_345,
+        mask: vec![vec![0x11; MASK_ROW_BYTES]; M - D],
+        commitment: vec![vec![7i64; N]; M],
+        height: 87_001,
+    };
+    let state = PqState::load(std::slice::from_ref(&record), 87_004).unwrap();
+    cli.set_pq_state(&state);
+    cli.save().unwrap();
+
+    // The browser opens and re-seals the file, as the wallet worker does.
+    let file = std::fs::read(&path).unwrap();
+    let salt = wallet::file_salt(&file).unwrap();
+    let key = wallet::derive_file_key("hunter2", &salt).unwrap();
+    let web = WalletCore::open(&file, &key).unwrap();
+    let sealed = web.seal(&key, &salt).unwrap();
+    assert_ne!(sealed, file, "a save re-seals the file with a new nonce");
+
+    // The CLI reads the PQ state back, untouched.
+    let back_path = dir.path().join("back.mww");
+    std::fs::write(&back_path, &sealed).unwrap();
+    let back = midwimble::wallet::Wallet::open(&back_path, "hunter2").unwrap();
+    assert_eq!(back.address(), web.address());
+
+    let pq = back.pq_state().unwrap();
+    assert_eq!(pq.scanned_height, 87_004);
+    let records = pq.records();
+    assert_eq!(records.len(), 1, "the browser dropped the PQ coin");
+    assert_eq!(records[0].outpoint, record.outpoint);
+    assert_eq!(records[0].value, record.value);
+    assert_eq!(records[0].mask, record.mask);
+    assert_eq!(records[0].commitment, record.commitment);
+    assert_eq!(records[0].height, record.height);
+}
+
 /// The chain's unspent outputs as `get_utxos` lists them.
 fn unspent_json(chain: &Chain) -> String {
     let mut live: Vec<(midwimble::core::mw::Output, u64, bool)> = Vec::new();
