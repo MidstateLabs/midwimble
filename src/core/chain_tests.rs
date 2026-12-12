@@ -1852,6 +1852,26 @@ fn state_at(chain: &TestChain, height: u64) -> State {
     state
 }
 
+/// A proof of work that beats `target` but *not* `harder`: a block a node on
+/// the base target would take and an escalated one must refuse. Deterministic:
+/// the first hash below `target` is uniform, so taking it would miss `harder`
+/// only sometimes ([`grind`] alone makes a flaky test).
+fn grind_between(
+    hash: [u8; 32],
+    height: u64,
+    target: &[u8; 32],
+    harder: &[u8; 32],
+) -> Extension {
+    let mut nonce = 0u64;
+    loop {
+        let ext = crate::core::extension::create_extension_at(height, hash, nonce);
+        if &ext.final_hash < target && &ext.final_hash >= harder {
+            return ext;
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+}
+
 /// A proof of work meeting `target` for `hash`, with no regard for a harder one.
 fn grind(hash: [u8; 32], height: u64, target: &[u8; 32]) -> Extension {
     let mut nonce = 0u64;
@@ -1928,7 +1948,12 @@ fn the_escalator_rejects_a_block_that_meets_only_the_base_target() {
     let (chain, bond, payout) = escalating_chain(14, 20);
     let (template, _) = template_at(&chain, ESCALATE_FROM, &bond, &payout);
     let height = ESCALATE_FROM;
-    let lazy = template.seal(grind(template.mining_hash, height, &template.batch.target));
+    let lazy = template.seal(grind_between(
+        template.mining_hash,
+        height,
+        &template.batch.target,
+        &template.pow_target,
+    ));
     let err = apply_batch(&mut state_at(&chain, height), &lazy, &chain.timestamps).unwrap_err();
     let text = format!("{err:#}");
     assert!(
@@ -1945,7 +1970,12 @@ fn a_preverified_hash_is_still_checked_against_the_escalated_target() {
     use crate::core::bond::ESCALATE_FROM;
     let (chain, bond, payout) = escalating_chain(14, 20);
     let (template, _) = template_at(&chain, ESCALATE_FROM, &bond, &payout);
-    let lazy = template.seal(grind(template.mining_hash, ESCALATE_FROM, &template.batch.target));
+    let lazy = template.seal(grind_between(
+        template.mining_hash,
+        ESCALATE_FROM,
+        &template.batch.target,
+        &template.pow_target,
+    ));
     let state = state_at(&chain, ESCALATE_FROM);
     // The block that beats its premium still applies when its header hash is
     // handed over already verified.

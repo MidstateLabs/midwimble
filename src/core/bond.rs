@@ -1625,12 +1625,17 @@ pub fn escalation_state(
 /// Relief for a block stamped well after its parent's newest header, in 16.16
 /// fixed point, capped at [`E_MAX`] bits.
 ///
-/// The anchor is the maximum of the parent's last eleven timestamps, not the
-/// block's parent alone: an adversary cannot backdate one block and then
-/// forward-date the next to manufacture a gap, because the backdated block is
-/// still one of the eleven the anchor is taken over.
+/// The anchor is the maximum of the parent's last eleven timestamps — the same
+/// eleven `median_time_floor` reads, so a caller that passes a longer history
+/// than the timestamp rule needs cannot be moved by an older outlier.
 pub fn gap_relief(previous_timestamps: &[u64], ts_cand: u64) -> u64 {
-    let anchor_ts = previous_timestamps.iter().copied().max().unwrap_or(0);
+    let anchor_ts = previous_timestamps
+        .iter()
+        .rev()
+        .take(super::types::MEDIAN_TIME_PAST_WINDOW)
+        .copied()
+        .max()
+        .unwrap_or(0);
     let gap = ts_cand.saturating_sub(anchor_ts);
     (((gap.saturating_sub(GAP_GRACE) as u128) << 16) / (GAP_TAU as u128))
         .min((E_MAX as u128) << 16) as u64
@@ -1689,7 +1694,6 @@ pub fn escalated_target(base_target: &[u8; 32], p_fp: u64) -> [u8; 32] {
     }
     target.to_big_endian()
 }
-
 
 /// Full-weight blocks one bond may sign per `CAP_WINDOW` while `sharing`
 /// bonds share the window: an equal share, never below `1 / CAP_K`.
@@ -4644,6 +4648,32 @@ mod escalator_tests {
             ),
             0,
             "full relief must not go negative"
+        );
+    }
+
+    /// The anchor is the newest of the **last eleven** stamps, the very window
+    /// `median_time_floor` reads: a caller that hands over a longer history
+    /// cannot be moved by an older outlier.
+    #[test]
+    fn gap_relief_reads_the_same_eleven_stamps_as_the_median() {
+        let newest = 2_000_000u64;
+        // Fifteen stamps, oldest first, the first an hour ahead of its
+        // neighbours: outside the eleven the timestamp rule reads.
+        let mut outlier: Vec<u64> = (0..15).map(|k| newest - 840 + k * 60).collect();
+        let plain = outlier.clone();
+        outlier[0] = newest + 3_600;
+        let one_bit = newest + GAP_GRACE + GAP_TAU;
+        assert_eq!(
+            gap_relief(&outlier, one_bit),
+            gap_relief(&plain, one_bit),
+            "an outlier outside the last eleven moved the anchor"
+        );
+        // And the eleven it does read still set it exactly.
+        assert_eq!(gap_relief(&outlier, one_bit), 1u64 << 16);
+        assert_eq!(gap_relief(&outlier, newest + GAP_GRACE), 0);
+        assert_eq!(
+            gap_relief(&outlier, newest + GAP_GRACE + E_MAX * GAP_TAU),
+            E_MAX << 16
         );
     }
 
