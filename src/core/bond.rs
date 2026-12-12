@@ -1498,15 +1498,25 @@ pub const MAX_BOND_HORIZON: u64 = 365 * 24 * 60;
 ///
 /// Like [`OVER_CAP_INVALID_FROM`] this is a hard fork: every node, pool and
 /// merge miner has to run a release that carries the height before the chain
-/// reaches it. Mainnet activates at `H_SUNSET` (130,200), where the legacy
-/// pool is already sealed, so the escalator never meets a legacy coinbase.
+/// reaches it.
+///
+/// Mainnet activates at 95,000: 8,000 blocks (about five and a half days of
+/// 60 s blocks) after `H_PQ`, where the reward is already minted by the PQ
+/// coinbase and the legacy half mints nothing, so the escalator never meets a
+/// legacy coinbase. The gap is the time a producer needs to hear of the height
+/// and register the bonds its hashrate asks for.
 #[cfg(not(feature = "fast-mining"))]
-pub const ESCALATE_FROM: u64 = 130_200;
+pub const ESCALATE_FROM: u64 = 95_000;
 /// Test and devnet builds activate it after [`OVER_CAP_INVALID_FROM`], high
 /// enough that the chains the existing tests build stay on the old rules.
 #[cfg(feature = "fast-mining")]
 pub const ESCALATE_FROM: u64 = 256;
 const _: () = assert!(ESCALATE_FROM > OVER_CAP_INVALID_FROM);
+/// Mainnet's height must also be past `H_PQ`, so that a block at it is judged
+/// on its proof of work alone: before the PQ switch a signed block's reward
+/// is still the legacy coinbase's, which the escalator's fork does not touch.
+#[cfg(not(feature = "fast-mining"))]
+const _: () = assert!(ESCALATE_FROM > super::turnstile::H_PQ);
 
 /// How many blocks back the GCRA fold reads, and so how many
 /// `(signer, parent MTP-11)` entries the state keeps. A fixed count, not a
@@ -1977,7 +1987,7 @@ pub fn subsidy_for(
     // From ESCALATE_FROM the per-bond cap is replaced by the escalator, which
     // a producer pays in proof of work (`escalated_target`): a valid block
     // mints the schedule's whole reward and nothing is withheld, so the burn
-    // is zero there. (On mainnet the height is `H_SUNSET`, where the legacy
+    // is zero there. (On mainnet the height is past `H_PQ`, where the legacy
     // half mints nothing at all, so this only matters to test builds.)
     if height >= ESCALATE_FROM {
         return reward;

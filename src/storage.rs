@@ -1283,10 +1283,15 @@ impl Storage {
         );
         let mut esc_blocks = Vec::with_capacity((end - esc_start) as usize);
         for entry in headers.range(esc_start..end)? {
-            let (key, value) = entry?;
+            let (_key, value) = entry?;
             let header: BatchHeader = bincode::deserialize(value.value())?;
-            let h = key.value();
-            esc_blocks.push((logged_signer(&log, &blocks, h)?, header.timestamp));
+            // The header carries the signer, and `commit_chain` logs exactly
+            // it (`Batch::header` sets `signer: batch.miner`): reading it here
+            // rather than from `SIGNERS` with a `BATCHES` fallback is what
+            // lets a node boot from headers alone — a snapshot installs
+            // `HEADERS` and `SIGNERS`, never `BATCHES`, and any future
+            // pruning of the log would otherwise abort the reload.
+            esc_blocks.push((header.signer, header.timestamp));
         }
         crate::core::bond::rebuild_escalation_window(state, esc_blocks);
         Ok(())
@@ -2665,6 +2670,45 @@ mod tests {
             (loaded.weight(), loaded.capped),
             (state.weight(), state.capped)
         );
+    }
+
+    /// The escalator's window crosses a snapshot exactly: the pairs a
+    /// restored node folds are the ones `Snapshot::verify` did, rebuilt from
+    /// the headers the snapshot carries (no `BATCHES`, and no reliance on the
+    /// signer log: `header.signer` is the signer `commit_chain` logged).
+    #[test]
+    fn snapshots_carry_the_escalation_window() {
+        use crate::core::snapshot::SNAPSHOT_HEADERS;
+        let dir = tempfile::tempdir().unwrap();
+        let (full, mut state, mut ts) = fresh(&dir.path().join("full"));
+        let to = WalletKeys::random().address();
+        let bond = devnet_bond(b"escalation window", &state.target);
+        for _ in 0..SNAPSHOT_HEADERS + 4 {
+            mine_signed(&full, &mut state, &mut ts, &to, &bond);
+        }
+        let cp = checkpoint_for(&full, &state, state.height);
+        let snap = full.export_snapshot(&state, &cp).unwrap();
+        let restored = snap.verify(&cp.id()).unwrap();
+        assert!(!restored.escalation_window.is_empty());
+
+        let light = Storage::open(&dir.path().join("light")).unwrap();
+        light.import_snapshot(&snap, &restored).unwrap();
+        let loaded = light.load_state().unwrap().unwrap();
+        assert_eq!(
+            loaded.escalation_window,
+            restored.escalation_window,
+            "a reopened snapshot does not fold the window its verifier did"
+        );
+        // Entry for entry, it is the snapshot's own headers — the signer each
+        // carries, not a body a snapshot never installed.
+        assert_eq!(loaded.escalation_window.len(), snap.headers.len());
+        for (i, header) in snap.headers.iter().enumerate() {
+            assert_eq!(
+                loaded.escalation_window[i].0,
+                header.signer,
+                "entry {i} carries the wrong signer"
+            );
+        }
     }
 
     /// A snapshot carries what the next blocks' claimed chain weights depend
