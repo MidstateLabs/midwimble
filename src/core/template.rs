@@ -47,6 +47,19 @@ pub struct BlockTemplate {
     /// legacy one. Non-empty only through [`BlockTemplate::with_lact`], which
     /// is what keeps `mining_hash` consistent with the payload.
     pub lact_txs: Vec<LactTx>,
+    /// The target the block's proof of work must beat.
+    ///
+    /// The base ASERT target (`batch.target`) unless the producer's bond owes
+    /// an escalator premium (`bond::escalated_target`), in which case it is
+    /// that target divided by `2^premium`. `batch.target` is always the base
+    /// target: the header claims it, and the block's work — fork choice,
+    /// `depth`, `cap_work` — is the base work, whatever this says.
+    pub pow_target: [u8; 32],
+    /// What this block's PQ coinbase mints, when the reward is PQ-only
+    /// (`turnstile::Turnstile::exits_only`). `None` before activation, where
+    /// the legacy coinbase mints `subsidy` instead. Pools report it as the
+    /// block's reward, which before this was `0 + fees`.
+    pub pq_reward: Option<u64>,
 }
 
 impl BlockTemplate {
@@ -69,9 +82,10 @@ impl BlockTemplate {
     }
 
     /// Single-threaded grind for tests and tiny devnets, under the proof of
-    /// work this template's height asks for.
+    /// work this template's height asks for: its escalated target from
+    /// `bond::ESCALATE_FROM`, the base target before.
     pub fn mine_blocking(&self) -> Batch {
-        let target = self.batch.target;
+        let target = self.pow_target;
         let mut nonce = 0u64;
         loop {
             let ext = create_extension_at(self.height, self.mining_hash, nonce);
@@ -195,6 +209,11 @@ pub fn rebind(
         fees: template.fees,
         subsidy: template.subsidy,
         lact_txs: template.lact_txs.clone(),
+        // Neither depends on the coinbase: the escalated target is fixed by
+        // the bond's window and the parent, and the PQ mint is the schedule's
+        // figure. Carried unchanged so a pool's copy is judged like its own.
+        pow_target: template.pow_target,
+        pq_reward: template.pq_reward,
     })
 }
 
@@ -500,6 +519,14 @@ pub fn build_template_relayed(
         .prune_expired(min_next_timestamp(previous_timestamps));
     let state = &pruned;
 
+    // The escalator's parent-fixed inputs, from the parent alone: its MTP-11,
+    // the eligible bond count *before* this block's registrations (so a block
+    // cannot register a bond and dilute its own premium), and whether the
+    // escalator is active here. `state::apply_batch` computes the same three
+    // the same way, which is what keeps a template and its validation in step.
+    let escalation =
+        crate::core::bond::escalation_inputs(&state.bonds, previous_timestamps, height);
+
     let body = Transaction::aggregate(txs)?;
     let fees = body.fee()?;
     let amount = if legacy_reward {
@@ -648,7 +675,14 @@ pub fn build_template_relayed(
         height,
         timestamp,
     );
-    let signer = bond.and_then(|b| b.signer_for(&bonds_after, &used, timestamp));
+    let signer = bond.and_then(|b| {
+        b.signer_for(
+            &bonds_after,
+            &used,
+            timestamp,
+            Some((&state.escalation_window, &escalation)),
+        )
+    });
     if signer.is_none()
         && (bond.is_some() || height >= BONDED_MINING_FROM)
         && crate::core::bond::any_can_sign(&bonds_after, timestamp)
@@ -704,17 +738,22 @@ pub fn build_template_relayed(
     // over its cap every one of them is: the producer can mine again once
     // its oldest signatures in the window are a day old, or once other
     // blocks have moved the window past them, or with more bonds registered.
-    crate::core::bond::check_signer_cap(signer, window, &bonds_after, height, timestamp).map_err(
-        |e| {
-            anyhow!(
-                "{e:#}. Every bond this producer can sign with is at its cap: it can mine again \
-                 once its oldest signatures in the window are {} seconds old or other \
-                 producers' blocks have moved the window past them, or with more bonds \
-                 registered",
-                crate::core::bond::CAP_WINDOW_SECS
-            )
-        },
-    )?;
+    //
+    // From ESCALATE_FROM the cap is no longer a validity rule: the escalator
+    // is, and it is paid in proof of work rather than refused
+    // (`bond::escalated_target`), so there is nothing to refuse here.
+    if height < crate::core::bond::ESCALATE_FROM {
+        crate::core::bond::check_signer_cap(signer, window, &bonds_after, height, timestamp)
+            .map_err(|e| {
+                anyhow!(
+                    "{e:#}. Every bond this producer can sign with is at its cap: it can mine again \
+                     once its oldest signatures in the window are {} seconds old or other \
+                     producers' blocks have moved the window past them, or with more bonds \
+                     registered",
+                    crate::core::bond::CAP_WINDOW_SECS
+                )
+            })?;
+    }
 
     // What this block may mint, by the rule `state::apply_batch` will judge
     // it against: `credit_in_window` has just counted this block, so
@@ -749,6 +788,22 @@ pub fn build_template_relayed(
             (Some(cb), cb_receipts)
         }
     };
+
+    // The proof of work this block must carry: the base target, divided by
+    // `2^premium` from ESCALATE_FROM. `batch.target` stays the base target —
+    // the header claims it and fork choice weighs the base work — and this is
+    // what a miner grinds (`BlockTemplate::pow_target`).
+    let premium = crate::core::bond::escalated_premium(
+        &state.escalation_window,
+        signer,
+        &escalation,
+        previous_timestamps,
+        timestamp,
+    );
+    let pow_target = crate::core::bond::escalated_target(&state.target, premium);
+    // The reward the PQ coinbase mints, when the reward is PQ-only: the
+    // schedule's figure, which `lact` validation checks `v_in` against exactly.
+    let pq_reward = (!legacy_reward).then(|| block_reward(height));
 
     let mut next = apply_body(state_after_relay, &body, coinbase.as_ref(), subsidy)?;
     super::state::apply_registrations(&mut next, &registered)?;
@@ -801,6 +856,8 @@ pub fn build_template_relayed(
             fees,
             subsidy,
             lact_txs: Vec::new(),
+            pow_target,
+            pq_reward,
         },
         receipts,
     ))
@@ -963,12 +1020,14 @@ mod lact_template_tests {
         let mut batch = Batch::genesis().clone();
         batch.target = [0xffu8; 32];
         BlockTemplate {
+            pow_target: batch.target,
             batch,
             mining_hash: [0x11; 32],
             height: crate::core::turnstile::H_PQ,
             fees: 0,
             subsidy: 0,
             lact_txs: Vec::new(),
+            pq_reward: None,
         }
     }
 
@@ -1058,5 +1117,34 @@ mod lact_template_tests {
         let tx = pq_coinbase(&ctx, 1_000, &mut rng);
         let err = at_zero.with_lact(vec![tx]).expect_err("no PQ at genesis");
         assert!(format!("{err}").contains("genesis carries no PQ"), "{err}");
+    }
+}
+
+/// [`rebind`] gives a pool miner its own copy of a template: the copy must
+/// keep the escalated target and the PQ reward, or the miner grinds the wrong
+/// target and the pool reports the wrong pay.
+#[cfg(test)]
+mod rebind_tests {
+    use super::*;
+
+    #[test]
+    fn a_rebound_template_keeps_its_pow_target_and_pq_reward() {
+        let mut batch = Batch::genesis().clone();
+        batch.target = [0x0fu8; 32];
+        let template = BlockTemplate {
+            batch,
+            mining_hash: [0x11; 32],
+            height: crate::core::turnstile::H_PQ,
+            fees: 7,
+            subsidy: 0,
+            lact_txs: Vec::new(),
+            pow_target: [0x03u8; 32],
+            pq_reward: Some(50 * crate::core::types::COIN),
+        };
+        let copy = rebind(&template, [0x22u8; 32], None).expect("rebind");
+        assert_eq!(copy.pow_target, template.pow_target);
+        assert_eq!(copy.pq_reward, template.pq_reward);
+        assert_eq!(copy.batch.target, template.batch.target);
+        assert_eq!(copy.height, template.height);
     }
 }

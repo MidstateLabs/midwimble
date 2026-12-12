@@ -1153,6 +1153,7 @@ impl Storage {
             recent_times: Default::default(),
             signer_counts: Default::default(),
             work_floor: Default::default(),
+            escalation_window: Default::default(),
             effects: Default::default(),
             capped: 0,
             utxos,
@@ -1272,6 +1273,22 @@ impl Storage {
         let floor_start = end.saturating_sub(crate::core::bond::WORK_CAP_WINDOW as u64);
         let works = header_works(&headers, floor_start..end)?;
         crate::core::bond::rebuild_work_floor(state, works);
+        // The escalator's window, from the same headers. It reads further back
+        // than the others (`ESCALATE_WINDOW` blocks, plus the eleven whose
+        // timestamps fix the oldest entry's MTP-11), so it is fetched on its
+        // own; a shorter history just gives a shorter window.
+        let esc_start = end.saturating_sub(
+            (crate::core::bond::ESCALATE_WINDOW + crate::core::types::MEDIAN_TIME_PAST_WINDOW)
+                as u64,
+        );
+        let mut esc_blocks = Vec::with_capacity((end - esc_start) as usize);
+        for entry in headers.range(esc_start..end)? {
+            let (key, value) = entry?;
+            let header: BatchHeader = bincode::deserialize(value.value())?;
+            let h = key.value();
+            esc_blocks.push((logged_signer(&log, &blocks, h)?, header.timestamp));
+        }
+        crate::core::bond::rebuild_escalation_window(state, esc_blocks);
         Ok(())
     }
 

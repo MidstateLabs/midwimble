@@ -944,7 +944,9 @@ async fn merge_job(
     let commitment = crate::core::auxpow::merge_commitment(&template.mining_hash);
     let answer = json!({
         "commitment": hex::encode(commitment),
-        "target": hex::encode(template.batch.target),
+        // The escalated target from `bond::ESCALATE_FROM`, the base one before:
+        // what a share actually has to beat (`BlockTemplate::pow_target`).
+        "target": hex::encode(template.pow_target),
         "mining_hash": hex::encode(template.mining_hash),
         "height": template.height,
         // The block it builds on, and how many over-cap blocks after that
@@ -952,8 +954,13 @@ async fn merge_job(
         "prev_hash": hex::encode(template.batch.prev_header_hash),
         "orphans": orphans,
         // What the block mints, subsidy plus fees: pools pass it on to
-        // browser miners, which estimate their earnings with it.
-        "reward": template.subsidy.saturating_add(template.fees),
+        // browser miners, which estimate their earnings with it. From `H_PQ`
+        // the schedule's reward is minted by the PQ coinbase, so it is
+        // `pq_reward` (before this the figure was `0 + fees`).
+        "reward": template
+            .pq_reward
+            .unwrap_or(template.subsidy)
+            .saturating_add(template.fees),
         // The proof of work the merged block must carry: a pool merges only
         // a job whose midstate block takes the same one.
         "pow": crate::core::types::pow_algo_at(template.height).name(),
@@ -1122,9 +1129,12 @@ fn lact_template_json(
         // search can seal this block, and a missing field means a miner sees
         // BLAKE3 while the chain has switched to Walk and mines alone.
         "pow": crate::core::types::pow_algo_at(template.height).name(),
-        "target": hex::encode(template.batch.target),
+        "target": hex::encode(template.pow_target),
         "prev_hash": hex::encode(template.batch.prev_header_hash),
-        "reward": template.subsidy.saturating_add(template.fees),
+        "reward": template
+            .pq_reward
+            .unwrap_or(template.subsidy)
+            .saturating_add(template.fees),
         "lact_txs": envelope.txs.len(),
         "lact_bytes": envelope.pq_bytes(),
         "lact_root": envelope.pq_root().map_err(bad)?.map(hex::encode),
@@ -1626,11 +1636,18 @@ async fn mining_template(
     Ok(Json(json!({
         "height": template.height,
         "pow": crate::core::types::pow_algo_at(template.height).name(),
-        "target": hex::encode(template.batch.target),
+        // What a share has to beat: the escalated target from
+        // `bond::ESCALATE_FROM`, the base one before.
+        "target": hex::encode(template.pow_target),
         "mining_hash": hex::encode(template.mining_hash),
         "prev_hash": hex::encode(template.batch.prev_header_hash),
         "orphans": orphans,
-        "reward": template.subsidy,
+        // The block's whole reward: from `H_PQ` the schedule's figure is
+        // minted by the PQ coinbase (`pq_reward`), so this is no longer `0`.
+        "reward": template
+            .pq_reward
+            .unwrap_or(template.subsidy)
+            .saturating_add(template.fees),
         "fees": template.fees,
         "template_hex": hex::encode(bincode::serialize(&template.batch).map_err(bad)?),
         "lact_template": lact_template,
@@ -1667,6 +1684,10 @@ pub fn template_from_hex(
 ) -> Result<crate::core::template::BlockTemplate> {
     let batch: crate::core::Batch = bincode::deserialize(&hex::decode(template_hex)?)?;
     let height = 0;
+    // Not re-costed either: the block is only ever sealed with a solution
+    // found against the target `/mining/template` served, so this copy of it
+    // is a placeholder.
+    let pow_target = batch.target;
     Ok(crate::core::template::BlockTemplate {
         fees: batch.body.fee()?,
         batch,
@@ -1676,10 +1697,13 @@ pub fn template_from_hex(
         // sealed with a solution, never re-costed, so `height` is a
         // placeholder here too.
         subsidy: 0,
+        pow_target,
         // A template reassembled from hex is a legacy `Batch`: a PQ payload
         // has its own `lact_batches` encoding, and `/mining/template` does not
         // serve one yet (Pass 3B-2's `/lact/*` surface does).
         lact_txs: Vec::new(),
+        // Likewise unknown here; nothing reads it on a sealed template.
+        pq_reward: None,
     })
 }
 
@@ -2056,6 +2080,8 @@ mod tests {
             fees: 0,
             subsidy: 0,
             lact_txs: Vec::new(),
+            pow_target: [0xffu8; 32],
+            pq_reward: None,
         };
         for height in [
             WALK_ACTIVATION_HEIGHT - 1,
@@ -2077,5 +2103,42 @@ mod tests {
         let walk = lact_template_json(&template_at(WALK_ACTIVATION_HEIGHT), 0).expect("shapes");
         assert_eq!(blake3["pow"], "blake3-chain");
         assert_eq!(walk["pow"], "walk");
+    }
+}
+
+/// The escalator and the PQ reward, as `/lact/template` reports them.
+#[cfg(test)]
+mod template_reward_tests {
+    use super::*;
+
+    /// A PQ template reports the escalated target a share must beat and the
+    /// schedule's reward — which before this was `0` minted plus fees.
+    #[test]
+    fn a_pq_template_reports_its_pow_target_and_pq_reward() {
+        use crate::core::types::{block_reward, Batch, COIN};
+        let mut batch = Batch::genesis().clone();
+        batch.target = [0x0fu8; 32];
+        let height = crate::core::turnstile::H_PQ;
+        let template = crate::core::template::BlockTemplate {
+            batch,
+            mining_hash: [0x11; 32],
+            height,
+            fees: 9 * COIN,
+            subsidy: 0,
+            lact_txs: Vec::new(),
+            pow_target: [0x03u8; 32],
+            pq_reward: Some(block_reward(height)),
+        };
+        let body = lact_template_json(&template, 0).expect("shapes");
+        assert_eq!(
+            body["target"].as_str().expect("target"),
+            hex::encode([0x03u8; 32]),
+            "the pool was told the base target, not the escalated one"
+        );
+        assert_eq!(
+            body["reward"].as_u64().expect("reward"),
+            block_reward(height) + 9 * COIN,
+            "the PQ reward was not reported"
+        );
     }
 }

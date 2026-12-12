@@ -7,12 +7,18 @@
 
 use super::anchor::Checkpoint;
 use super::auxpow::verify_pow;
-use super::bond::{rebuild_signer_window, rebuild_work_floor, CAP_WINDOW, WORK_CAP_WINDOW};
+use super::bond::{
+    rebuild_escalation_window, rebuild_signer_window, rebuild_work_floor, CAP_WINDOW,
+    ESCALATE_WINDOW, WORK_CAP_WINDOW,
+};
 use super::mmr::{mmr_size, peaks, MerkleMountainRange, UtxoAccumulator};
 use super::mw::crypto::{compress, decompress, sum_points, Point32, IDENTITY};
 use super::mw::{GroupMember, Kernel, KernelFeatures, StoredGroup};
 use super::state::{calculate_target, calculate_work};
-use super::types::{compute_header_hash, utxo_leaf, BatchHeader, State, StateRootParts, UtxoEntry};
+use super::types::{
+    compute_header_hash, utxo_leaf, BatchHeader, State, StateRootParts, UtxoEntry,
+    MEDIAN_TIME_PAST_WINDOW,
+};
 use anyhow::{anyhow, bail, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -280,6 +286,7 @@ impl Snapshot {
             recent_times: Default::default(),
             signer_counts: Default::default(),
             work_floor: Default::default(),
+            escalation_window: Default::default(),
             effects: Default::default(),
             capped,
             mw_midstate: tip.post_tx_midstate,
@@ -343,6 +350,21 @@ impl Snapshot {
             self.headers[window..]
                 .iter()
                 .map(|h| (h.height, calculate_work(&h.target))),
+        );
+        // The escalator's window, from the same headers: the last
+        // `ESCALATE_WINDOW` blocks with the MTP-11 each was judged against,
+        // which is `median_time_floor` over the eleven before it. The extra
+        // eleven headers a snapshot keeps beyond the window are what make the
+        // oldest entry exact.
+        let window = self
+            .headers
+            .len()
+            .saturating_sub(ESCALATE_WINDOW + MEDIAN_TIME_PAST_WINDOW);
+        rebuild_escalation_window(
+            &mut state,
+            self.headers[window..]
+                .iter()
+                .map(|h| (h.signer, h.timestamp)),
         );
         Ok(state)
     }

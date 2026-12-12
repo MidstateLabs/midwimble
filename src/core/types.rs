@@ -749,6 +749,16 @@ pub struct State {
     /// state root: storage rebuilds it from the stored headers.
     #[serde(skip)]
     pub work_floor: im::Vector<(u64, u128)>,
+    /// The per-bond escalator's window from `bond::ESCALATE_FROM`: the last
+    /// `bond::ESCALATE_WINDOW` blocks as `(signer, parent MTP-11)`, oldest
+    /// first, with `None` for an unsigned block. `parent MTP-11` is the
+    /// median-time-past the block was validated against, which every ancestor
+    /// had already fixed, so the sequence is non-decreasing by consensus and
+    /// the fold over it is a pure function of the window. Not in the state
+    /// root, and never persisted per bond: storage and snapshots rebuild it
+    /// from the headers, which carry the signer and the timestamp of each.
+    #[serde(skip)]
+    pub escalation_window: im::Vector<(Option<[u8; 32]>, u64)>,
     /// What the last applied block changed in the parts of the state storage
     /// keeps diffs of rather than recomputing (see [`BlockEffects`]).
     #[serde(skip)]
@@ -798,6 +808,7 @@ impl State {
             recent_times: Default::default(),
             signer_counts: Default::default(),
             work_floor: Default::default(),
+            escalation_window: Default::default(),
             effects: Default::default(),
             capped: 0,
             legacy_pool_remaining: super::turnstile::Turnstile::default().pool_at_activation(),

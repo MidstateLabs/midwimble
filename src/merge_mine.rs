@@ -415,6 +415,10 @@ pub fn run(cfg: MergeMineConfig, stop: Arc<AtomicBool>, stats: Arc<MergeStats>) 
                 fees: 0,
                 subsidy: 0,
                 lact_txs: envelope.txs,
+                // The target the pool actually ground a share against, as
+                // `/merge/job` served it.
+                pow_target: round.midwimble_target,
+                pq_reward: None,
             };
             let sealed = template.seal_aux(proof);
             let block = crate::core::types::LactBatch {

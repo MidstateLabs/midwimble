@@ -48,6 +48,7 @@ use super::types::{
 };
 use anyhow::{anyhow, bail, Result};
 use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
+use primitive_types::U256;
 use serde::{Deserialize, Serialize};
 
 /// Midstate opcodes the template uses (midstate `src/core/script.rs`).
@@ -1063,27 +1064,43 @@ impl MinerBond {
         counts: &im::HashMap<[u8; 32], u32>,
         block_timestamp: u64,
     ) -> [u8; 32] {
-        self.signer_for(bonds, counts, block_timestamp)
+        self.signer_for(bonds, counts, block_timestamp, None)
             .unwrap_or(self.bond_id)
     }
 
     /// [`MinerBond::choose_signer`] among only the bonds that can sign now:
     /// `None` when none of this producer's bonds is registered and eligible.
+    ///
+    /// From `bond::ESCALATE_FROM` the choice is by the escalator: the bond
+    /// with the lowest `(premium, arrival time)` signs, so a producer holding
+    /// several bonds spreads blocks over the least-indebted one instead of
+    /// piling them on one and paying premium. Ties break on bond id, so the
+    /// choice is the same on every node.
     pub fn signer_for(
         &self,
         bonds: &BondSet,
         counts: &im::HashMap<[u8; 32], u32>,
         block_timestamp: u64,
+        escalation: Option<EscalationView<'_>>,
     ) -> Option<[u8; 32]> {
         let key = self.mining_key();
-        std::iter::once(self.bond_id)
+        let candidates = std::iter::once(self.bond_id)
             .chain(self.co_bonds.iter().map(|c| c.bond_id))
             .filter(|id| {
                 bonds
                     .get(id)
                     .is_some_and(|e| e.mining_key == key && e.eligible_at(block_timestamp))
-            })
-            .min_by_key(|id| counts.get(id).copied().unwrap_or(0))
+            });
+        match escalation {
+            Some((window, esc)) if esc.active => candidates
+                .map(|id| {
+                    let (x, p_fp) = escalation_state(window, Some(id), esc);
+                    (p_fp, x, id)
+                })
+                .min()
+                .map(|(_, _, id)| id),
+            _ => candidates.min_by_key(|id| counts.get(id).copied().unwrap_or(0)),
+        }
     }
 
     pub fn mining_key(&self) -> [u8; 32] {
@@ -1464,6 +1481,216 @@ pub const WORK_CAP_HEADROOM: u128 = 4;
 /// forever.
 pub const MAX_BOND_HORIZON: u64 = 365 * 24 * 60;
 
+// --- Per-bond GCRA escalator (Candidate v3) ---------------------------------
+
+/// First height at which a block's proof of work is judged against its
+/// producer's **escalated** target ([`escalated_target`]) as well as the base
+/// ASERT one: the per-bond GCRA escalator, Candidate v3.
+///
+/// From here a valid block must beat the base target its header claims — so
+/// fork choice, `depth`, `cap_work`, `registration_work` and headers-first sync
+/// are untouched — *and* that target divided by `2^p`, where `p` is the
+/// premium its bond's recent cadence has built up ([`escalation_state`]), less
+/// the relief a block stamped well after its parent's newest header earns
+/// ([`gap_relief`]). The premium only ever hardens: a bond that signs faster
+/// than one block per `I_MULT × N` seconds works progressively harder, up to
+/// `E_MAX` bits (256×), and nothing it does makes the chain easier.
+///
+/// Like [`OVER_CAP_INVALID_FROM`] this is a hard fork: every node, pool and
+/// merge miner has to run a release that carries the height before the chain
+/// reaches it. Mainnet activates at `H_SUNSET` (130,200), where the legacy
+/// pool is already sealed, so the escalator never meets a legacy coinbase.
+#[cfg(not(feature = "fast-mining"))]
+pub const ESCALATE_FROM: u64 = 130_200;
+/// Test and devnet builds activate it after [`OVER_CAP_INVALID_FROM`], high
+/// enough that the chains the existing tests build stay on the old rules.
+#[cfg(feature = "fast-mining")]
+pub const ESCALATE_FROM: u64 = 256;
+const _: () = assert!(ESCALATE_FROM > OVER_CAP_INVALID_FROM);
+
+/// How many blocks back the GCRA fold reads, and so how many
+/// `(signer, parent MTP-11)` entries the state keeps. A fixed count, not a
+/// time: the fold is a pure function of the window, which storage and
+/// snapshots rebuild from headers they already hold. `SNAPSHOT_HEADERS`
+/// (10,080 on mainnet) leaves 1,440 spare for the 11-header MTP lookback and
+/// reorgs.
+pub const ESCALATE_WINDOW: usize = 8_640;
+/// The ideal interval between one bond's blocks, in seconds, per eligible
+/// bond: `I = I_MULT × N`. With `N` bonds the network may produce a block
+/// every 40 s (`h = 60 / 40 = 1.5` the schedule), which is the headroom the
+/// escalator leaves before it bites.
+pub const I_MULT: u64 = 40;
+/// The burst allowance, in multiples of `I`: a bond may bunch `B` blocks
+/// worth of lateness before it starts paying premium.
+pub const B_MULT: u64 = 4;
+/// The premium ceiling, in bits: 2^8 = 256× the base work.
+pub const E_MAX: u64 = 8;
+/// How far past its parent's newest header a block may be stamped before it
+/// earns relief: `2 × MAX_FUTURE_BLOCK_TIME` (30 minutes). Inside this, a
+/// backdate-then-forwarddate sandwich buys nothing: the anchor is the newest
+/// header, and timestamps must already exceed the parent's MTP-11.
+pub const GAP_GRACE: u64 = 2 * super::types::MAX_FUTURE_BLOCK_TIME;
+/// Seconds of gap per bit of relief: the full `E_MAX` bits arrive at
+/// `GAP_GRACE + E_MAX × GAP_TAU` (34 minutes).
+pub const GAP_TAU: u64 = 30;
+
+/// The parent-fixed inputs of the escalator: everything a block's premium is
+/// judged against, computed from the parent alone, before the relay is
+/// extended and before the block's own registrations join the set.
+///
+/// `N` is the eligible bond count at the parent's timestamp floor, which is
+/// what sets `I`: it is taken before this block's registrations so that a
+/// block cannot register a bond and immediately dilute its own premium.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Escalation {
+    /// Median-time-past of the parent: the MTP-11 the block must be stamped
+    /// after, and the reference the fold measures lateness against.
+    pub cand_mtp: u64,
+    /// Eligible bonds at `cand_mtp + 1`, at least 1.
+    pub n: u64,
+    /// Whether the escalator is active at this block's height.
+    pub active: bool,
+}
+
+impl Escalation {
+    /// `I`: the ideal seconds between one bond's blocks.
+    pub fn i_secs(&self) -> u64 {
+        I_MULT.saturating_mul(self.n)
+    }
+    /// `B`: the burst allowance in seconds.
+    pub fn b_secs(&self) -> u64 {
+        B_MULT.saturating_mul(self.i_secs())
+    }
+    /// `D_max`: how far the fold's arrival time may run past the burst.
+    pub fn d_max(&self) -> u64 {
+        E_MAX.saturating_mul(self.i_secs())
+    }
+}
+
+/// What [`MinerBond::signer_for`] needs to choose by the escalator: the
+/// window to fold over and the block's parent-fixed inputs.
+pub type EscalationView<'a> = (&'a im::Vector<(Option<[u8; 32]>, u64)>, &'a Escalation);
+
+/// [`Escalation`] for the block at `height` on `bonds`, from the timestamps of
+/// its ancestors. The one definition, called by `state::apply_batch` and
+/// `template::build_template_relayed` alike, so a producer and a validator
+/// cannot disagree about `N`.
+pub fn escalation_inputs(bonds: &BondSet, previous_timestamps: &[u64], height: u64) -> Escalation {
+    let cand_mtp = super::state::median_time_floor(previous_timestamps).unwrap_or(0);
+    let floor_ts = cand_mtp.saturating_add(1);
+    let n = bonds
+        .values()
+        .filter(|e| e.eligible_at(floor_ts))
+        .count()
+        .max(1) as u64;
+    Escalation {
+        cand_mtp,
+        n,
+        active: height >= ESCALATE_FROM,
+    }
+}
+
+/// The pure, deterministic GCRA fold over one bond's blocks in the window:
+/// its theoretical arrival time and the premium (16.16 fixed point) that
+/// implies for a block `cand_mtp` stamped now.
+///
+/// No per-bond state is persisted: the fold is a function of the window, which
+/// every node rebuilds from headers. `None` (an unsigned block) has no bond,
+/// so no premium and no escalation.
+pub fn escalation_state(
+    window: &im::Vector<(Option<[u8; 32]>, u64)>,
+    signer: Option<[u8; 32]>,
+    esc: &Escalation,
+) -> (u64, u64) {
+    let Some(id) = signer else {
+        return (0, 0);
+    };
+    let (i_secs, b_secs, d_max) = (esc.i_secs(), esc.b_secs(), esc.d_max());
+    let mut x: u64 = 0;
+    for (s, mtp_k) in window.iter() {
+        if *s != Some(id) {
+            continue;
+        }
+        let mtp_k = *mtp_k;
+        x = x
+            .max(mtp_k)
+            .saturating_add(i_secs)
+            .min(mtp_k.saturating_add(b_secs).saturating_add(d_max));
+    }
+    let debt = x.saturating_sub(esc.cand_mtp.saturating_add(b_secs));
+    let p_fp = (((debt as u128) << 16) / (i_secs as u128)).min((E_MAX as u128) << 16) as u64;
+    (x, p_fp)
+}
+
+/// Relief for a block stamped well after its parent's newest header, in 16.16
+/// fixed point, capped at [`E_MAX`] bits.
+///
+/// The anchor is the maximum of the parent's last eleven timestamps, not the
+/// block's parent alone: an adversary cannot backdate one block and then
+/// forward-date the next to manufacture a gap, because the backdated block is
+/// still one of the eleven the anchor is taken over.
+pub fn gap_relief(previous_timestamps: &[u64], ts_cand: u64) -> u64 {
+    let anchor_ts = previous_timestamps.iter().copied().max().unwrap_or(0);
+    let gap = ts_cand.saturating_sub(anchor_ts);
+    (((gap.saturating_sub(GAP_GRACE) as u128) << 16) / (GAP_TAU as u128))
+        .min((E_MAX as u128) << 16) as u64
+}
+
+/// The premium a block signed by `signer` pays: the fold's premium less the
+/// gap relief, floored at zero. Never negative: relief cannot make a block
+/// easier than the base target.
+pub fn escalated_premium(
+    window: &im::Vector<(Option<[u8; 32]>, u64)>,
+    signer: Option<[u8; 32]>,
+    esc: &Escalation,
+    previous_timestamps: &[u64],
+    ts_cand: u64,
+) -> u64 {
+    if !esc.active {
+        return 0;
+    }
+    let (_, p_fp) = escalation_state(window, signer, esc);
+    p_fp.saturating_sub(gap_relief(previous_timestamps, ts_cand))
+}
+
+/// `base_target × 2^(-p_fp / 65536)`, in the same 16.16 fixed-point idiom as
+/// ASERT (`state::asert_target`), clamped to `1..=base_target`.
+///
+/// The identity at `p_fp == 0` is exact, so a block with no premium is judged
+/// against the base target bit for bit, and the result is monotone
+/// non-increasing in `p_fp`: more premium is always more work, never less.
+pub fn escalated_target(base_target: &[u8; 32], p_fp: u64) -> [u8; 32] {
+    if p_fp == 0 {
+        return *base_target;
+    }
+    let shifts = (p_fp >> 16) as usize;
+    let frac = p_fp & 0xFFFF;
+    // 2^(frac/65536) in 16.16, the polynomial ASERT uses. The premium divides
+    // by it, so this is 2^(-frac/65536) to the same precision.
+    let mut factor = 65536u64;
+    factor += (frac * 45426) >> 16;
+    factor += (frac * frac * 15746) >> 32;
+    factor += (frac * frac * frac * 3643) >> 48;
+
+    let t = U256::from_big_endian(base_target);
+    let f = U256::from(factor);
+    let one = U256::from(65536u64);
+    // t * 65536 / factor, without overflowing `t * 65536`.
+    let mut target = t / f * one + (t % f) * one / f;
+    if shifts >= 256 {
+        target = U256::zero();
+    } else {
+        target >>= shifts;
+    }
+    let ceiling = U256::from_big_endian(&[0xff; 32]);
+    target = target.min(ceiling);
+    if target.is_zero() {
+        target = U256::one();
+    }
+    target.to_big_endian()
+}
+
+
 /// Full-weight blocks one bond may sign per `CAP_WINDOW` while `sharing`
 /// bonds share the window: an equal share, never below `1 / CAP_K`.
 fn cap_among(sharing: usize) -> usize {
@@ -1743,6 +1970,14 @@ pub fn subsidy_for(
     block_timestamp: u64,
 ) -> u64 {
     let reward = super::types::block_reward(height);
+    // From ESCALATE_FROM the per-bond cap is replaced by the escalator, which
+    // a producer pays in proof of work (`escalated_target`): a valid block
+    // mints the schedule's whole reward and nothing is withheld, so the burn
+    // is zero there. (On mainnet the height is `H_SUNSET`, where the legacy
+    // half mints nothing at all, so this only matters to test builds.)
+    if height >= ESCALATE_FROM {
+        return reward;
+    }
     match signer {
         Some(id) if block_timestamp >= EARLY_BONDS_UNTIL => {
             let n = signed_in_window(window, &id, height, block_timestamp);
@@ -1948,6 +2183,11 @@ pub fn credit_in_window(
         counts,
     };
     match signer {
+        // From ESCALATE_FROM a signed block's premium is paid in proof of work
+        // (`escalated_target`), not in forfeited weight: it credits the full
+        // base work, never the escalated work (which would move `depth`,
+        // `cap_work` and headers-first sync) and never the sliver.
+        Some(_) if height >= ESCALATE_FROM => work,
         Some(id)
             if signed_in_window(window, &id, height, block_timestamp)
                 > signer_cap_in(window, signer, bonds, height, block_timestamp) =>
@@ -2000,6 +2240,34 @@ pub fn rebuild_signer_window(
             timestamp,
         );
     }
+}
+
+/// Rebuilds the escalator's window (`State::escalation_window`) from the
+/// signers and timestamps of the blocks before `state`, oldest first, exactly
+/// as [`rebuild_signer_window`] does for the cap.
+///
+/// Each entry is `(block_signer, block_parent_mtp11)`: the MTP-11 that block
+/// was validated against, recomputed here over the eleven headers before it
+/// with the same `< 11` rule `state::median_time_floor` applies. Pass every
+/// header the caller holds from at least `ESCALATE_WINDOW + MEDIAN_TIME_PAST_WINDOW`
+/// blocks back: the last `ESCALATE_WINDOW` entries are kept, and the eleven
+/// extra are what make the oldest of them exact.
+pub fn rebuild_escalation_window(
+    state: &mut super::types::State,
+    blocks: impl IntoIterator<Item = (Option<[u8; 32]>, u64)>,
+) {
+    let mut times: Vec<u64> = Vec::new();
+    let mut entries: std::collections::VecDeque<(Option<[u8; 32]>, u64)> =
+        std::collections::VecDeque::new();
+    for (signer, timestamp) in blocks {
+        let mtp = super::state::median_time_floor(&times).unwrap_or(0);
+        entries.push_back((signer, mtp));
+        while entries.len() > ESCALATE_WINDOW {
+            entries.pop_front();
+        }
+        times.push(timestamp);
+    }
+    state.escalation_window = entries.into_iter().collect();
 }
 
 /// Rebuilds the work window from the `(height, work)` of the blocks before
@@ -4194,6 +4462,324 @@ mod retarget_tests {
         assert!(
             bonds.prune_expired(t).is_empty(),
             "and the retarget never prunes it"
+        );
+    }
+}
+
+/// The per-bond GCRA escalator (Candidate v3): the fold, the gap relief and the
+/// escalated target, pinned as pure functions so a change to any of them shows
+/// up here rather than as a chain split.
+#[cfg(test)]
+mod escalator_tests {
+    use super::*;
+    use crate::core::types::State;
+
+    fn base() -> [u8; 32] {
+        // A typical ASERT target: some leading zero bits, so doubling and
+        // halving actually move it.
+        let mut t = [0u8; 32];
+        t[0] = 0x00;
+        t[1] = 0x0f;
+        t[31] = 0xff;
+        t
+    }
+
+    fn u256(b: &[u8; 32]) -> U256 {
+        U256::from_big_endian(b)
+    }
+
+    fn esc(n: u64) -> Escalation {
+        Escalation {
+            cand_mtp: 1_000_000,
+            n,
+            active: true,
+        }
+    }
+
+    /// No premium means the base target bit for bit, which is what keeps every
+    /// block below the fork on the rules it was mined under.
+    #[test]
+    fn no_premium_is_the_exact_identity() {
+        let t = base();
+        assert_eq!(escalated_target(&t, 0), t);
+        // And an inactive escalator never produces one.
+        let idle = Escalation::default();
+        let window = im::Vector::new();
+        assert_eq!(
+            escalated_premium(&window, Some([1u8; 32]), &idle, &[1, 2, 3], 10),
+            0
+        );
+    }
+
+    /// More premium is always more work: the target never rises, never reaches
+    /// zero, and halves for every whole bit.
+    #[test]
+    fn the_target_only_hardens_and_halves_per_bit() {
+        let t = base();
+        let mut last = u256(&t);
+        for p in (0..=(E_MAX << 16)).step_by(1024) {
+            let got = u256(&escalated_target(&t, p));
+            assert!(got <= last, "target rose at premium {p}");
+            assert!(!got.is_zero(), "target hit zero at premium {p}");
+            assert!(got <= u256(&t), "target above base at premium {p}");
+            last = got;
+        }
+        // One whole bit is a halving (within the fixed-point rounding).
+        for bit in 1..=E_MAX {
+            let halved = u256(&escalated_target(&t, bit << 16));
+            let exact = u256(&t) >> (bit as usize);
+            let diff = if halved > exact {
+                halved - exact
+            } else {
+                exact - halved
+            };
+            assert!(
+                diff <= exact / 1_000_000 + U256::one(),
+                "{bit} bits: {halved:?} is not {exact:?}"
+            );
+        }
+    }
+
+    /// The ceiling is 256× the base work — `E_MAX` bits — and the fold's own
+    /// premium is capped there, so no cadence can ask for more.
+    #[test]
+    fn premium_is_capped_at_eight_bits() {
+        // A bond that signs every block of a window stamped one second apart.
+        let mut window = im::Vector::new();
+        for k in 0..64u64 {
+            window.push_back((Some([7u8; 32]), 1_000_000 + k));
+        }
+        let e = esc(1);
+        let (_, p) = escalation_state(&window, Some([7u8; 32]), &e);
+        assert_eq!(p, E_MAX << 16, "the fold's premium runs past E_MAX");
+        let t = base();
+        assert_eq!(
+            u256(&escalated_target(&t, p)),
+            u256(&t) >> E_MAX,
+            "the ceiling is not 256x"
+        );
+    }
+
+    /// A bond signing faster than its interval accrues debt; one signing slower
+    /// does not. `I = 40 × N`, so with one bond anything under 40 s is fast.
+    #[test]
+    fn the_fold_charges_a_bond_signing_faster_than_its_interval() {
+        let e = esc(1);
+        let i = e.i_secs();
+        assert_eq!(i, 40);
+        let fast: im::Vector<(Option<[u8; 32]>, u64)> =
+            (0..40u64).map(|k| (Some([7u8; 32]), 1_000_000 + k * 20)).collect();
+        let slow: im::Vector<(Option<[u8; 32]>, u64)> =
+            (0..40u64).map(|k| (Some([7u8; 32]), 1_000_000 + k * 120)).collect();
+        let mut e_fast = e;
+        e_fast.cand_mtp = 1_000_000 + 39 * 20;
+        let mut e_slow = e;
+        e_slow.cand_mtp = 1_000_000 + 39 * 120;
+        let (_, p_fast) = escalation_state(&fast, Some([7u8; 32]), &e_fast);
+        let (_, p_slow) = escalation_state(&slow, Some([7u8; 32]), &e_slow);
+        assert!(p_fast > 0, "a 20 s cadence with I = 40 s owes nothing?");
+        assert_eq!(p_slow, 0, "a 120 s cadence owes premium");
+        // And another bond's blocks are not counted against it.
+        let (_, p_other) = escalation_state(&fast, Some([9u8; 32]), &e_fast);
+        assert_eq!(p_other, 0);
+    }
+
+    /// The anchor is the newest of the last eleven timestamps, so backdating one
+    /// block and forward-dating the next buys nothing.
+    #[test]
+    fn gap_relief_cannot_be_manufactured_by_a_backdate_then_forwarddate() {
+        // Eleven headers, one backdated an hour, the newest stamped now.
+        let newest = 2_000_000u64;
+        let mut ts: Vec<u64> = (0..10).map(|k| newest - 600 + k * 60).collect();
+        ts.push(newest);
+        assert_eq!(gap_relief(&ts, newest), 0);
+        assert_eq!(gap_relief(&ts, newest + GAP_GRACE), 0);
+
+        // A backdated block inside the eleven does not lower the anchor: the
+        // relief is what the *other* headers' newest stamp allows, not what an
+        // hour-early parent would.
+        let mut sandwiched = ts.clone();
+        sandwiched[10] = newest - 3_600; // the parent itself, an hour early
+        assert_eq!(
+            gap_relief(&sandwiched, newest + GAP_GRACE),
+            (2u64 << 16),
+            "a backdated parent bought more relief than the newest header allows"
+        );
+
+        // Relief starts past the grace and reaches E_MAX at 34 minutes.
+        let one_bit = 1u64 << 16;
+        assert_eq!(
+            gap_relief(&ts, newest + GAP_GRACE + GAP_TAU),
+            one_bit,
+            "one bit per GAP_TAU past the grace"
+        );
+        assert_eq!(
+            gap_relief(&ts, newest + GAP_GRACE + E_MAX * GAP_TAU),
+            E_MAX << 16
+        );
+        assert_eq!(
+            gap_relief(&ts, newest + GAP_GRACE + 100 * GAP_TAU),
+            E_MAX << 16,
+            "relief is capped"
+        );
+        // The grace is exactly two future limits, so relief cannot begin while
+        // a block could still be stamped within the timestamp rule's slack.
+        assert_eq!(GAP_GRACE, 2 * crate::core::types::MAX_FUTURE_BLOCK_TIME);
+
+        // Relief only ever lowers the premium, never lifts it past zero.
+        let e = esc(1);
+        let window: im::Vector<(Option<[u8; 32]>, u64)> =
+            (0..40u64).map(|k| (Some([7u8; 32]), 1_000_000 + k * 20)).collect();
+        let mut e_now = e;
+        e_now.cand_mtp = 1_000_000 + 39 * 20;
+        let charged = escalated_premium(&window, Some([7u8; 32]), &e_now, &ts, e_now.cand_mtp);
+        assert!(charged > 0);
+        assert_eq!(
+            escalated_premium(
+                &window,
+                Some([7u8; 32]),
+                &e_now,
+                &ts,
+                newest + GAP_GRACE + E_MAX * GAP_TAU
+            ),
+            0,
+            "full relief must not go negative"
+        );
+    }
+
+    /// The window a restored node rebuilds from headers folds to exactly what a
+    /// node that applied every block had: that is what makes the premium
+    /// consensus rather than local history.
+    #[test]
+    fn a_window_rebuilt_from_headers_matches_the_live_one() {
+        let blocks: Vec<(Option<[u8; 32]>, u64)> = (0..9_000u64)
+            .map(|k| {
+                let signer = if k % 3 == 0 { None } else { Some([(k % 5) as u8; 32]) };
+                (signer, 1_000_000 + k * 37)
+            })
+            .collect();
+
+        // What `apply_batch` leaves, block by block.
+        let mut live: im::Vector<(Option<[u8; 32]>, u64)> = im::Vector::new();
+        let mut times: Vec<u64> = Vec::new();
+        for (signer, ts) in &blocks {
+            let mtp = crate::core::state::median_time_floor(&times).unwrap_or(0);
+            live.push_back((*signer, mtp));
+            if live.len() > ESCALATE_WINDOW {
+                live.pop_front();
+            }
+            times.push(*ts);
+        }
+
+        let mut restored = State::genesis();
+        rebuild_escalation_window(&mut restored, blocks.clone());
+        assert_eq!(restored.escalation_window, live);
+        assert_eq!(restored.escalation_window.len(), ESCALATE_WINDOW);
+
+        // Every bond folds the same on both.
+        for id in 0..5u8 {
+            let e = Escalation {
+                cand_mtp: 1_000_000 + 8_999 * 37,
+                n: 5,
+                active: true,
+            };
+            assert_eq!(
+                escalation_state(&live, Some([id; 32]), &e),
+                escalation_state(&restored.escalation_window, Some([id; 32]), &e),
+                "bond {id} folds differently after a restore"
+            );
+        }
+
+        // The eleven headers before the window are what make its oldest entry
+        // exact: without them that entry would read 0, not the real MTP-11.
+        let mut short = State::genesis();
+        rebuild_escalation_window(
+            &mut short,
+            blocks[blocks.len() - ESCALATE_WINDOW..].to_vec(),
+        );
+        assert_eq!(short.escalation_window.len(), ESCALATE_WINDOW);
+        assert_ne!(
+            short.escalation_window.front(),
+            live.front(),
+            "the MTP lookback changed nothing, so the test proves nothing"
+        );
+        assert_eq!(short.escalation_window.back(), live.back());
+    }
+}
+
+/// `MinerBond::signer_for` from `ESCALATE_FROM`: a producer holding several
+/// bonds signs with the least-indebted one, ties broken on bond id.
+#[cfg(test)]
+mod escalator_signer_tests {
+    use super::*;
+
+    fn bond_set(ids: &[[u8; 32]], key: [u8; 32]) -> BondSet {
+        let until = est_midstate_height(1_000_000) + MAX_BOND_HORIZON / 2;
+        let mut bonds = BondSet::default();
+        for id in ids {
+            bonds.insert(
+                *id,
+                BondEntry {
+                    mining_key: key,
+                    value: MIN_MINING_BOND,
+                    bonded_until: until,
+                    proven_height: 1,
+                    proven_hash: [0u8; 32],
+                },
+            );
+        }
+        bonds
+    }
+
+    #[test]
+    fn the_signer_rotates_away_from_an_indebted_bond() {
+        let secret = Scalar::from_bytes_mod_order(hash(b"rotating producer"));
+        let key = RistrettoPoint::mul_base(&secret).compress().to_bytes();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let bonds = bond_set(&[a, b], key);
+        let producer = MinerBond {
+            secret,
+            bond_id: a,
+            registration: None,
+            midstate: None,
+            co_bonds: vec![CoBond {
+                bond_id: b,
+                registration: None,
+                midstate: None,
+            }],
+        };
+        let counts = im::HashMap::new();
+
+        // Before the fork the least-used bond wins, as it always has.
+        let mut used = im::HashMap::new();
+        used.insert(b, 3u32);
+        assert_eq!(producer.signer_for(&bonds, &used, 1_000_000, None), Some(a));
+
+        // From the fork the escalator decides: `a` has signed the window at one
+        // second apart and owes the maximum, `b` signed nothing.
+        let mut window: im::Vector<(Option<[u8; 32]>, u64)> = im::Vector::new();
+        for k in 0..32u64 {
+            window.push_back((Some(a), 1_000_000 + k));
+        }
+        let esc = Escalation {
+            cand_mtp: 1_000_031,
+            n: 2,
+            active: true,
+        };
+        assert_eq!(
+            producer.signer_for(&bonds, &counts, 1_000_000, Some((&window, &esc))),
+            Some(b),
+            "the producer kept piling blocks on the indebted bond"
+        );
+
+        // With both equally indebted the tie breaks on bond id, so every node
+        // picks the same signer for the same template.
+        for k in 0..32u64 {
+            window.push_back((Some(b), 1_000_000 + k));
+        }
+        assert_eq!(
+            producer.signer_for(&bonds, &counts, 1_000_000, Some((&window, &esc))),
+            Some(a)
         );
     }
 }

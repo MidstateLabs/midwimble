@@ -193,7 +193,7 @@ pub fn validate_timestamp(
 }
 
 /// The value a new timestamp must exceed, if any.
-fn median_time_floor(previous_timestamps: &[u64]) -> Option<u64> {
+pub(crate) fn median_time_floor(previous_timestamps: &[u64]) -> Option<u64> {
     if previous_timestamps.len() >= MEDIAN_TIME_PAST_WINDOW {
         let mut recent: Vec<u64> = previous_timestamps
             .iter()
@@ -1028,6 +1028,28 @@ fn apply_batch_internal(
         }
     }
 
+    // 3b. The per-bond escalator, from the parent alone: its MTP-11, the
+    //     eligible bond count (before this block's registrations), the premium
+    //     its signer's cadence has built up, and so the target the proof of
+    //     work must actually beat. Computed here — before the relay is
+    //     extended and before registrations join — so a producer building a
+    //     template and a validator judging it cannot disagree about `N`.
+    //     From ESCALATE_FROM only: below it `pow_target` is the base target
+    //     and nothing changes.
+    let escalation = super::bond::escalation_inputs(&state.bonds, previous_timestamps, height);
+    let pow_target = if height >= super::bond::ESCALATE_FROM {
+        let premium = super::bond::escalated_premium(
+            &state.escalation_window,
+            batch.miner.as_ref().map(|a| a.bond_id),
+            &escalation,
+            previous_timestamps,
+            batch.timestamp,
+        );
+        super::bond::escalated_target(&batch.target, premium)
+    } else {
+        batch.target
+    };
+
     // 4. Bonds that can no longer sign leave the set before anything reads
     //    it: no timestamp this block or a later one may carry would make them
     //    eligible again.
@@ -1112,21 +1134,46 @@ fn apply_batch_internal(
         counts: &counts,
     };
 
-    // 5a-i. The per-bond cap as a validity rule. From OVER_CAP_INVALID_FROM a
-    //     signed block whose bond has now signed more than its cap of its
-    //     window (`bond::signed_in_window`: the last CAP_WINDOW blocks, this
-    //     one included, less any stamped CAP_WINDOW_SECS or more before it)
-    //     is invalid, not tapered: the same `n > cap` test that, below the
-    //     height, drops its work to a sliver above and tapers its subsidy
-    //     below. So from the height a valid signed block always counts in
-    //     full, and no run of over-cap blocks can be on the chain. The cap
-    //     (`bond::signer_cap_in`) is a share among the bonds in use, the
-    //     bonds of the set as this block leaves it that signed any of the
-    //     window's other blocks, so idle bonds do not slow the chain; the
-    //     aging is what keeps it from stalling: a signature leaves the window
-    //     a day after its block even if no block follows it. Checked before
-    //     the claimed weight so an over-cap block is reported as what it is.
-    super::bond::check_signer_cap(signer, window, &bonds, height, batch.timestamp)?;
+    // 5a-i. What the block's proof of work had to beat, checked before the
+    //     claimed weight so a bad block is reported as what it is. From
+    //     OVER_CAP_INVALID_FROM below ESCALATE_FROM the per-bond cap is a
+    //     validity rule: a signed block whose bond has now signed more than
+    //     its cap of its window (`bond::signed_in_window`: the last
+    //     CAP_WINDOW blocks, this one included, less any stamped
+    //     CAP_WINDOW_SECS or more before it) is invalid, not tapered, so no
+    //     run of over-cap blocks can be on the chain. From ESCALATE_FROM the
+    //     escalator replaces it: the cap is gone, and the block must instead
+    //     beat its producer's escalated target — the base target divided by
+    //     `2^premium` — which is what makes a bond's extra blocks cost real
+    //     work rather than nothing. The check runs for the legacy and the
+    //     LACT+ path alike, and whether or not a mining hash was pre-verified:
+    //     it is about the header's own hash, not the body.
+    if height >= super::bond::ESCALATE_FROM {
+        let final_hash = batch
+            .aux_pow
+            .as_ref()
+            .map_or(batch.extension.final_hash, |a| a.final_hash);
+        if final_hash >= pow_target {
+            let premium = super::bond::escalated_premium(
+                &state.escalation_window,
+                signer,
+                &escalation,
+                previous_timestamps,
+                batch.timestamp,
+            );
+            bail!(
+                "block {height} does not meet its bond's escalated proof-of-work target: \
+                 its premium is {:.4} bits, so it must beat 2^{:.4} times the difficulty of \
+                 the base target it claims (hash {}, target {})",
+                premium as f64 / 65536.0,
+                premium as f64 / 65536.0,
+                hex::encode(final_hash),
+                hex::encode(pow_target)
+            );
+        }
+    } else {
+        super::bond::check_signer_cap(signer, window, &bonds, height, batch.timestamp)?;
+    }
 
     let weight = base.weight().saturating_add(credited);
     if batch.chain_weight != weight {
@@ -1208,6 +1255,14 @@ fn apply_batch_internal(
     next.recent_signers = recent;
     next.recent_times = times;
     next.signer_counts = counts;
+    // The escalator's window: this block's signer and the MTP-11 it was judged
+    // against. Ours, not the batch's: `cand_mtp` is what the *parent* fixed,
+    // which is exactly what `rebuild_escalation_window` recomputes from the
+    // headers on load, so a restored node folds over the same numbers.
+    next.escalation_window.push_back((signer, escalation.cand_mtp));
+    if next.escalation_window.len() > super::bond::ESCALATE_WINDOW {
+        next.escalation_window.pop_front();
+    }
     next.work_floor = floor;
     next.depth = next.depth.saturating_add(work);
     next.capped = next.capped.saturating_add(work - credited);

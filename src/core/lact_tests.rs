@@ -69,7 +69,9 @@ fn activation_chain() -> (State, Vec<u64>) {
     // timestamp on apply, which is consistent either way.
     state.timestamp =
         crate::core::state::current_timestamp().saturating_sub(TARGET_BLOCK_TIME);
-    state.target = GENESIS_TARGET;
+    // As easy as a target can be, so the escalated one is grindable here: what
+    // this test pins is the judgement, not the difficulty.
+    state.target = [0xffu8; 32];
     let ts = vec![state.timestamp; MEDIAN_TIME_PAST_WINDOW];
     (state, ts)
 }
@@ -1718,4 +1720,130 @@ fn a_pq_coinbase_is_refused_before_activation() {
     );
     validate_lact_contents_with_burns(&[reward], crate::core::turnstile::H_PQ, &[], &turns)
         .expect("the reward is a PQ coinbase from activation");
+}
+
+/// From `bond::ESCALATE_FROM` a PQ block is judged against its bond's
+/// escalated target as well as the base one, on the path `/lact/submit` takes
+/// (`apply_lact_batch_skip_pow`, the pre-verified-hash one).
+///
+/// The escalator's own window is seeded directly: what these tests pin is the
+/// judgement at the fork, not how the window was accumulated (which
+/// `escalator_tests` and the chain tests cover).
+#[test]
+fn a_pq_block_must_beat_its_bonds_escalated_target() {
+    use super::bond::{
+        escalated_premium, escalated_target, escalation_inputs, est_midstate_height,
+        BondEntry, MinerBond, ESCALATE_FROM, MAX_BOND_HORIZON, MIN_MINING_BOND,
+    };
+    use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
+
+    let mut rng = TestRng { state: 7_901 };
+    let ctx = LactContext::lab();
+    let mut lact = LactUtxoSet::new(ctx.clone());
+    let (mut state, _) = chain();
+    let height = crate::core::turnstile::H_PQ.max(ESCALATE_FROM);
+    state.height = height;
+    state.timestamp = crate::core::state::current_timestamp().saturating_sub(TARGET_BLOCK_TIME);
+    // As easy as a target can be, so the escalated one is grindable here: what
+    // this test pins is the judgement, not the difficulty.
+    state.target = [0xffu8; 32];
+    let ts = vec![state.timestamp; MEDIAN_TIME_PAST_WINDOW];
+
+    // A registered bond that has been signing far faster than its interval.
+    let secret = Scalar::from_bytes_mod_order(hash(b"pq escalator producer"));
+    let key = RistrettoPoint::mul_base(&secret).compress().to_bytes();
+    let bond_id = hash(b"pq escalator bond");
+    state.bonds.insert(
+        bond_id,
+        BondEntry {
+            mining_key: key,
+            value: MIN_MINING_BOND,
+            bonded_until: est_midstate_height(state.timestamp) + MAX_BOND_HORIZON / 2,
+            proven_height: 1,
+            proven_hash: [0u8; 32],
+        },
+    );
+    let bond = MinerBond {
+        secret,
+        bond_id,
+        registration: None,
+        midstate: None,
+        co_bonds: Vec::new(),
+    };
+    for k in 0..40u64 {
+        state
+            .escalation_window
+            .push_back((Some(bond_id), state.timestamp - 800 + k * 20));
+    }
+
+    let (alice, _) = wallet(9);
+    let payout = WalletKeys::random().address();
+    let stamp = state.timestamp + TARGET_BLOCK_TIME;
+    let (template, _) = build_template_relayed(
+        &state,
+        &ts,
+        &[],
+        &[(payout, 1)],
+        [0u8; 32],
+        Some(stamp),
+        Some(&bond),
+        None,
+    )
+    .expect("template");
+
+    let escalation = escalation_inputs(&state.bonds, &ts, height);
+    let premium = escalated_premium(
+        &state.escalation_window,
+        Some(bond_id),
+        &escalation,
+        &ts,
+        stamp,
+    );
+    assert!(premium > 0, "the fixture owes no premium");
+    assert_eq!(template.batch.target, [0xffu8; 32], "the header claims the base target");
+    assert_eq!(
+        template.pow_target,
+        escalated_target(&template.batch.target, premium),
+        "the template ground the wrong target"
+    );
+    assert_eq!(template.pq_reward, Some(block_reward(height)));
+
+    // The PQ coinbase the payload must lead with, committed through the
+    // template so `mining_hash` covers it.
+    let (coinbase, _coin, _opening) = pq_coinbase(&ctx, block_reward(height), &alice, &mut rng);
+    let template = template.with_lact(vec![coinbase]).expect("payload");
+
+    // A block ground to the base target only is refused: it meets what the
+    // header claims, but not what its bond's cadence asks.
+    let mut nonce = 0u64;
+    let lazy = loop {
+        let ext = crate::core::extension::create_extension_at(height, template.mining_hash, nonce);
+        if ext.final_hash < template.batch.target {
+            break ext;
+        }
+        nonce += 1;
+    };
+    let base_only = LactBatch {
+        batch: template.seal(lazy),
+        txs: template.lact_txs.clone(),
+    };
+    let err = apply(
+        &mut state.clone(),
+        &mut lact.clone(),
+        &base_only,
+        &mut ts.clone(),
+    )
+    .expect_err("a block that misses the escalated target was accepted");
+    assert!(
+        format!("{err:#}").contains("escalated proof-of-work target"),
+        "refused for the wrong reason: {err:#}"
+    );
+
+    // The block that beats it is accepted, and the whole handle is the one the
+    // template promised.
+    let mut state_ok = state.clone();
+    let mut ts_ok = ts.clone();
+    apply(&mut state_ok, &mut lact, &template.mine_blocking_lact(), &mut ts_ok)
+        .expect("a valid escalated PQ block was refused");
+    assert_eq!(state_ok.height, height + 1);
 }
