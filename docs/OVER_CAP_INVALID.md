@@ -3,7 +3,7 @@
 > **From height 95,000 the cap is replaced by the per-bond difficulty
 > escalator:** a bond's blocks are no longer refused for signing too often,
 > they pay a premium in proof of work instead (up to 256×). That is a hard
-> fork at `bond::ESCALATE_FROM`; see `docs/releases/v2.1.0.md`. Everything
+> fork at `bond::ESCALATE_FROM`; see `docs/releases/v2.1.1.md`. Everything
 > below this line still describes the rule for heights 50,000…94,999, which
 > every node keeps judging as it did.
 >

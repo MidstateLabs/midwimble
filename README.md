@@ -16,14 +16,18 @@ old chain has a dormant hash-based recovery claim under it either way.
 **Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
 31 October 2026. Not audited.
 
-The current release is **v2.1.0**, a hard fork at block **95,000** (scheduled
-for 21 December 2026, 03:01 UTC, if blocks arrive on time). **Every node,
-follower, pool and bond operator must run v2.1.0 before that block.** From the
-height a valid block must also beat a target its bond's recent cadence has
-hardened, and the hard per-bond block cap is gone: v2.1.0 accepts blocks
-v2.0.4 still rejects, so an unupgraded follower leaves the network at the
-first post-95,000 block from a bond over the old daily cap. Notes:
-`docs/releases/v2.1.0.md`.
+The current release is **v2.1.1**, the per-bond escalator at block **95,000**
+(scheduled for 21 December 2026, 03:01 UTC, if blocks arrive on time).
+**Every node, follower, pool and bond operator must run v2.1.1 before that
+block: it supersedes v2.1.0, whose `N` also counts idle bonds — so it charges
+premium this release does not and refuses blocks this release accepts, and a
+follower left on v2.1.0 stops at the first one.** From the height a valid block
+must also beat a target its bond's recent cadence has hardened, and the hard
+per-bond block cap is gone.
+The escalator's `N` counts the bonds that are *in use* — those that signed the
+trailing 1,440-block window — so an idle registered bond set cannot move the
+schedule, and the built-in miner grinds the escalated target rather than the
+one the header claims. Notes: `docs/releases/v2.1.1.md`.
 
 A v2.0.0 database needs care as well, for the earlier switch at block 87,000:
 v2.0.0 derived its PQ ledger from the laboratory seed (`LAB_SEED`), while
@@ -125,8 +129,8 @@ About 76,000 lines of Rust. The public explorer is
   difficulty escalator: a bond's blocks are never refused for signing too
   often, they pay a premium in proof of work instead, and the window's work
   is still credited in full. This is a hard fork too — every node, follower,
-  pool and bond operator must run v2.1.0 before that block
-  (`docs/releases/v2.1.0.md`).
+  pool and bond operator must run v2.1.1 before that block
+  (`docs/releases/v2.1.1.md`).
 - **Over-cap blocks are orphaned** (below height 50,000, local policy): one
   block that counts in full outweighs up to 1,023 over-cap ones, so while
   the tip is a run of other producers' over-cap blocks, a node can build on

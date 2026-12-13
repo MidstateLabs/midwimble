@@ -1186,7 +1186,7 @@ fn print_params() {
          window {} seconds after its block and the cap is shared among the bonds in use \
          (docs/OVER_CAP_INVALID.md); replaced from height {ESCALATE_FROM} by the per-bond \
          escalator, a proof-of-work premium for signing faster than the window's fair \
-         share (docs/releases/v2.1.0.md)",
+         share (docs/releases/v2.1.1.md)",
         midwimble::core::bond::CAP_WINDOW_SECS
     );
     out!(
