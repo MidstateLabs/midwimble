@@ -1557,15 +1557,18 @@ pub const GAP_TAU: u64 = 30;
 /// judged against, computed from the parent alone, before the relay is
 /// extended and before the block's own registrations join the set.
 ///
-/// `N` is the eligible bond count at the parent's timestamp floor, which is
-/// what sets `I`: it is taken before this block's registrations so that a
-/// block cannot register a bond and immediately dilute its own premium.
+/// `N` is the count of eligible bonds that are **in use** — that signed at
+/// least one block of the parent's signer window — which is what sets `I`: it
+/// is taken before this block's registrations so that a block cannot register
+/// a bond and immediately dilute its own premium, and before the block exists
+/// at all, so it is the same whoever signs it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Escalation {
     /// Median-time-past of the parent: the MTP-11 the block must be stamped
     /// after, and the reference the fold measures lateness against.
     pub cand_mtp: u64,
-    /// Eligible bonds at `cand_mtp + 1`, at least 1.
+    /// Eligible bonds in use at `cand_mtp + 1` (those that signed a block of
+    /// the parent's trailing [`CAP_WINDOW`]-block signer window), at least 1.
     pub n: u64,
     /// Whether the escalator is active at this block's height.
     pub active: bool,
@@ -1590,18 +1593,61 @@ impl Escalation {
 /// window to fold over and the block's parent-fixed inputs.
 pub type EscalationView<'a> = (&'a im::Vector<(Option<[u8; 32]>, u64)>, &'a Escalation);
 
+/// The bonds in use for the escalator's `N`: the bonds of `bonds` eligible at
+/// `block_timestamp` that signed at least one block of `signers`, the parent's
+/// signer window ([`super::types::State::recent_signers`], the last
+/// [`CAP_WINDOW`] blocks of the chain, `None` for an unsigned block).
+///
+/// Counted in blocks, **not** aged by time, for the reason [`bonds_in_use`]
+/// gives for the cap: a window aged by timestamps can be *waited out*. A
+/// producer that parks the chain, or mines one in private, for a day would see
+/// every other bond's signatures flush out of `in_use` while their blocks
+/// stayed in the window, so `N` — and `I` with it — would collapse to whatever
+/// the producer itself signs, and every honest bond that had been signing at
+/// the schedule would start owing premium. Only new blocks move a window
+/// counted in blocks, and producing them costs the work the network's hashrate
+/// is.
+pub fn bonds_in_use_window(
+    signers: &im::Vector<Option<[u8; 32]>>,
+    bonds: &BondSet,
+    block_timestamp: u64,
+) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut in_use = 0;
+    for id in signers.iter().flatten() {
+        if seen.insert(*id) && bonds.get(id).is_some_and(|e| e.eligible_at(block_timestamp)) {
+            in_use += 1;
+        }
+    }
+    in_use
+}
+
 /// [`Escalation`] for the block at `height` on `bonds`, from the timestamps of
-/// its ancestors. The one definition, called by `state::apply_batch` and
-/// `template::build_template_relayed` alike, so a producer and a validator
-/// cannot disagree about `N`.
-pub fn escalation_inputs(bonds: &BondSet, previous_timestamps: &[u64], height: u64) -> Escalation {
+/// its ancestors and the parent's signer window. The one definition, called by
+/// `state::apply_batch` and `template::build_template_relayed` alike, so a
+/// producer and a validator cannot disagree about `N`.
+///
+/// `N` counts only the eligible bonds **in use** ([`bonds_in_use_window`]),
+/// floored at 1. Counting every eligible bond instead makes `I = I_MULT × N` a
+/// count of registrations rather than of miners, so the ideal interval moves
+/// whenever idle bonds come and go: a set that thins out — expiries, a relay
+/// fork that revokes bonds, or a griefing set withdrawn — drops `I` by the same
+/// factor, and producers signing at the old pace start owing premium at once.
+/// The chain then stalls while ASERT relaxes `batch.target` to compensate,
+/// which is what made idle bonds a lever on everyone else's difficulty.
+///
+/// Strictly a function of the parent: `bonds`, `signers`, and the ancestor
+/// timestamps that fix `cand_mtp`. Nothing here reads the block's own
+/// timestamp or signer, so `N` is fixed before any work is ground.
+pub fn escalation_inputs(
+    bonds: &BondSet,
+    signers: &im::Vector<Option<[u8; 32]>>,
+    previous_timestamps: &[u64],
+    height: u64,
+) -> Escalation {
     let cand_mtp = super::state::median_time_floor(previous_timestamps).unwrap_or(0);
     let floor_ts = cand_mtp.saturating_add(1);
-    let n = bonds
-        .values()
-        .filter(|e| e.eligible_at(floor_ts))
-        .count()
-        .max(1) as u64;
+    let n = bonds_in_use_window(signers, bonds, floor_ts).max(1) as u64;
     Escalation {
         cand_mtp,
         n,

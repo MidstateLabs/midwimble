@@ -2713,6 +2713,10 @@ mod tests {
         let restored = snap.verify(&cp.id()).unwrap();
         assert!(!restored.escalation_window.is_empty(), "the snapshot lost the window");
         assert_eq!(restored.escalation_window, state.escalation_window);
+        // The signer window `N` reads crosses too: a restored node counts the
+        // same bonds in use as the one that applied every block.
+        assert_eq!(restored.recent_signers, state.recent_signers);
+        assert_eq!(restored.recent_times, state.recent_times);
 
         let light = Storage::open(&dir.path().join("light")).unwrap();
         light.import_snapshot(&snap, &restored).unwrap();
@@ -2721,6 +2725,30 @@ mod tests {
             loaded.escalation_window,
             restored.escalation_window,
             "a reopened snapshot does not fold the window its verifier did"
+        );
+        assert_eq!(
+            loaded.recent_signers, restored.recent_signers,
+            "a reopened snapshot does not rebuild the signer window its verifier did"
+        );
+        // Both windows in hand, all three nodes compute the same `N`, premium
+        // and escalated target: the block a producer builds is the one the
+        // restored node validates.
+        use crate::core::bond::{escalated_premium, escalated_target, escalation_inputs};
+        let esc_live = escalation_inputs(&state.bonds, &state.recent_signers, &ts, state.height);
+        let esc_restored =
+            escalation_inputs(&restored.bonds, &restored.recent_signers, &ts, restored.height);
+        let esc_loaded = escalation_inputs(&loaded.bonds, &loaded.recent_signers, &ts, loaded.height);
+        assert_eq!(esc_live, esc_restored);
+        assert_eq!(esc_live, esc_loaded);
+        assert_eq!(esc_live.n, 2, "the fixture's two bonds are both in use");
+        let signer = Some(bonds[0].bond_id);
+        let stamp = state.timestamp + crate::core::types::TARGET_BLOCK_TIME;
+        let premium = |s: &State, esc| escalated_premium(&s.escalation_window, signer, &esc, &ts, stamp);
+        assert_eq!(premium(&state, esc_live), premium(&restored, esc_restored));
+        assert_eq!(premium(&state, esc_live), premium(&loaded, esc_loaded));
+        assert_eq!(
+            escalated_target(&state.target, premium(&state, esc_live)),
+            escalated_target(&loaded.target, premium(&loaded, esc_loaded)),
         );
         // Entry for entry, it is the snapshot's own headers — the signer each
         // carries, not a body a snapshot never installed. The window is the

@@ -520,12 +520,16 @@ pub fn build_template_relayed(
     let state = &pruned;
 
     // The escalator's parent-fixed inputs, from the parent alone: its MTP-11,
-    // the eligible bond count *before* this block's registrations (so a block
+    // the eligible bonds in use *before* this block's registrations (so a block
     // cannot register a bond and dilute its own premium), and whether the
     // escalator is active here. `state::apply_batch` computes the same three
     // the same way, which is what keeps a template and its validation in step.
-    let escalation =
-        crate::core::bond::escalation_inputs(&state.bonds, previous_timestamps, height);
+    let escalation = crate::core::bond::escalation_inputs(
+        &state.bonds,
+        &state.recent_signers,
+        previous_timestamps,
+        height,
+    );
 
     let body = Transaction::aggregate(txs)?;
     let fees = body.fee()?;

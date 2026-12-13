@@ -1029,14 +1029,19 @@ fn apply_batch_internal(
     }
 
     // 3b. The per-bond escalator, from the parent alone: its MTP-11, the
-    //     eligible bond count (before this block's registrations), the premium
-    //     its signer's cadence has built up, and so the target the proof of
-    //     work must actually beat. Computed here — before the relay is
-    //     extended and before registrations join — so a producer building a
+    //     eligible bonds in use (before this block's registrations), the
+    //     premium its signer's cadence has built up, and so the target the
+    //     proof of work must actually beat. Computed here — before the relay
+    //     is extended and before registrations join — so a producer building a
     //     template and a validator judging it cannot disagree about `N`.
     //     From ESCALATE_FROM only: below it `pow_target` is the base target
     //     and nothing changes.
-    let escalation = super::bond::escalation_inputs(&state.bonds, previous_timestamps, height);
+    let escalation = super::bond::escalation_inputs(
+        &state.bonds,
+        &state.recent_signers,
+        previous_timestamps,
+        height,
+    );
     let pow_target = if height >= super::bond::ESCALATE_FROM {
         // Fail closed. The fold is only as good as the window it reads, and a
         // window that is short — a state rewound past the fork, a reload that

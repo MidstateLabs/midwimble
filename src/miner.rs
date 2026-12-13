@@ -38,6 +38,19 @@ pub struct MinedBlock {
     pub batch: Batch,
 }
 
+/// The target the built-in miner searches under: [`BlockTemplate::pow_target`],
+/// the escalated target from `bond::ESCALATE_FROM` and the base ASERT target
+/// before it — the same figure [`BlockTemplate::mine_blocking`] grinds.
+///
+/// Never `batch.target`: that is the target the header *claims*, which fork
+/// choice, `depth` and headers-first sync read. From `ESCALATE_FROM` a bond
+/// that owes premium must beat the harder target, so a miner that ground the
+/// claimed one would hand the node a block every peer rejects — at the 8-bit
+/// ceiling, 255 of every 256 such blocks.
+pub(crate) fn grind_target(template: &BlockTemplate) -> [u8; 32] {
+    template.pow_target
+}
+
 /// Coordinates the mining process, managing threads, job state, and result delivery.
 pub struct Miner {
     threads: usize,
@@ -78,7 +91,7 @@ impl Miner {
         std::thread::Builder::new()
             .name(format!("miner-{job}"))
             .spawn(move || {
-                let target = template.batch.target;
+                let target = grind_target(&template);
                 let algo = pow_algo_at(template.height);
                 if let Some(MiningResult::Block(ext)) =
                     search(algo, template.mining_hash, target, threads, cancel, counter)

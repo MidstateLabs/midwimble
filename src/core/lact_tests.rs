@@ -1826,7 +1826,7 @@ fn a_pq_block_must_beat_its_bonds_escalated_target() {
     )
     .expect("template");
 
-    let escalation = escalation_inputs(&state.bonds, &ts, height);
+    let escalation = escalation_inputs(&state.bonds, &state.recent_signers, &ts, height);
     let premium = escalated_premium(
         &state.escalation_window,
         Some(bond_id),
@@ -1849,11 +1849,18 @@ fn a_pq_block_must_beat_its_bonds_escalated_target() {
     let template = template.with_lact(vec![coinbase]).expect("payload");
 
     // A block ground to the base target only is refused: it meets what the
-    // header claims, but not what its bond's cadence asks.
+    // header claims, but not what its bond's cadence asks. Constructed in the
+    // interval `[pow_target, batch.target)`: the first hash below the base
+    // target is uniform, so taking it would beat the escalated target about
+    // once in `2^premium` runs.
+    assert!(
+        template.pow_target < template.batch.target,
+        "the fixture's premium did not harden the target"
+    );
     let mut nonce = 0u64;
     let lazy = loop {
         let ext = crate::core::extension::create_extension_at(height, template.mining_hash, nonce);
-        if ext.final_hash < template.batch.target {
+        if ext.final_hash < template.batch.target && ext.final_hash >= template.pow_target {
             break ext;
         }
         nonce += 1;

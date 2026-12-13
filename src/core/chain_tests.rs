@@ -1817,8 +1817,10 @@ fn chain_heights(chain: &TestChain, from: u64) -> Vec<u64> {
     heights
 }
 
-/// Copy of `chain` with its escalator window rebuilt the way storage and
-/// snapshots do: from `(height, signer, timestamp)` alone.
+/// Copy of `chain` with both header-derived windows rebuilt the way storage
+/// and snapshots do: the escalator's from `(height, signer, timestamp)`, and
+/// the signer window (which fixes `N`) from the same headers' signer and
+/// timestamp.
 fn restored(chain: &TestChain, from: u64) -> State {
     let mut state = chain.state.clone();
     crate::core::bond::rebuild_escalation_window(
@@ -1828,6 +1830,13 @@ fn restored(chain: &TestChain, from: u64) -> State {
             .iter()
             .zip(chain_heights(chain, from))
             .map(|(b, h)| (h, b.miner.as_ref().map(|m| m.bond_id), b.timestamp)),
+    );
+    crate::core::bond::rebuild_signer_window(
+        &mut state,
+        chain
+            .blocks
+            .iter()
+            .map(|b| (b.miner.as_ref().map(|m| m.bond_id), b.timestamp)),
     );
     state
 }
@@ -1911,6 +1920,7 @@ fn the_escalator_accepts_a_block_that_beats_its_premium() {
     let (template, _) = template_at(&chain, height, &bond, &payout);
     let escalation = crate::core::bond::escalation_inputs(
         &chain.state.bonds,
+        &chain.state.recent_signers,
         &chain.timestamps,
         height,
     );
@@ -2059,9 +2069,13 @@ fn a_restored_node_computes_the_same_escalated_target() {
     let reborn = restored(&chain, ESCALATE_FROM);
     assert_eq!(reborn.escalation_window, live.escalation_window);
     assert_eq!(reborn.escalation_window.len(), 20, "the window is the fork's blocks");
+    assert_eq!(
+        reborn.recent_signers, live.recent_signers,
+        "the rebuilt signer window differs from the live one"
+    );
 
-    // A "mass expiry": both nodes lose the same bonds, so `N` moves and the
-    // premium must still agree.
+    // A "mass expiry": both nodes lose the same bonds, so `N` falls back to
+    // its floor on both and the premium must still agree.
     let mut expired = live.clone();
     expired.bonds = Default::default();
     let mut expired_restored = reborn.clone();
@@ -2078,10 +2092,18 @@ fn a_restored_node_computes_the_same_escalated_target() {
             };
             b.height = height;
             let stamp = chain.timestamps.last().copied().unwrap() + 20;
-            let esc_a =
-                crate::core::bond::escalation_inputs(&a.bonds, &chain.timestamps, height);
-            let esc_b =
-                crate::core::bond::escalation_inputs(&b.bonds, &chain.timestamps, height);
+            let esc_a = crate::core::bond::escalation_inputs(
+                &a.bonds,
+                &a.recent_signers,
+                &chain.timestamps,
+                height,
+            );
+            let esc_b = crate::core::bond::escalation_inputs(
+                &b.bonds,
+                &b.recent_signers,
+                &chain.timestamps,
+                height,
+            );
             assert_eq!(esc_a, esc_b);
             let p_a =
                 escalated_premium(&a.escalation_window, Some(bond.bond_id), &esc_a, &chain.timestamps, stamp);
@@ -2102,6 +2124,361 @@ fn a_restored_node_computes_the_same_escalated_target() {
     let (restored_t, _) = template_at(&restored_chain, height, &bond, &payout);
     assert_eq!(live_t.pow_target, restored_t.pow_target);
     assert_eq!(live_t.batch.target, restored_t.batch.target);
+}
+
+/// A bond in the set that nobody proves or mines with, banked directly the way
+/// an idle-bond griefing set is: eligible for as long as `locked_long`.
+fn bank_idle_bond(state: &mut State, seed: &[u8]) -> [u8; 32] {
+    let id = hash(seed);
+    state.bonds.insert(
+        id,
+        crate::core::bond::BondEntry {
+            mining_key: hash(&[seed, b"key".as_slice()].concat()),
+            value: crate::core::bond::MIN_MINING_BOND,
+            bonded_until: locked_long(),
+            proven_height: 1,
+            proven_hash: [0u8; 32],
+        },
+    );
+    id
+}
+
+/// `N` counts the bonds in use, not the bonds registered: an idle eligible set
+/// — the shape of idle-bond griefing — leaves `N`, `I` and every active
+/// bond's premium where they were, and its withdrawal moves nothing either.
+#[test]
+fn idle_eligible_bonds_do_not_move_n_or_push_a_miner_into_debt() {
+    use crate::core::bond::{
+        escalated_premium, escalation_inputs, bonds_in_use_window, ESCALATE_FROM,
+    };
+    // Every block on the schedule, mined below the fork so the escalator's
+    // window is empty and the bond in use owes nothing at the fork's height.
+    let (mut chain, bond, payout) = escalating_chain(1, 14, 60);
+    chain.state.height = ESCALATE_FROM;
+    let height = chain.state.height;
+    assert!(
+        chain.state.escalation_window.is_empty(),
+        "the fixture is not below the fork"
+    );
+    let stamp = chain.timestamps.last().copied().unwrap() + 60;
+    let build = |state: &State| {
+        build_template_bonded(
+            state,
+            &chain.timestamps,
+            &[],
+            &[(payout, 1u64)],
+            [0u8; 32],
+            Some(stamp),
+            Some(&bond),
+        )
+        .unwrap()
+        .0
+    };
+    let before = build(&chain.state);
+    let esc_before = escalation_inputs(
+        &chain.state.bonds,
+        &chain.state.recent_signers,
+        &chain.timestamps,
+        height,
+    );
+    assert_eq!(esc_before.n, 1, "the fixture has more than one bond in use");
+    assert_eq!(
+        before.pow_target, before.batch.target,
+        "the schedule already owes premium, so the test proves nothing"
+    );
+
+    // Twenty idle bonds, eligible at the next block's floor: more than twenty
+    // times the one bond that mines, and over half of the set.
+    let mut state = chain.state.clone();
+    for k in 0..20u8 {
+        let seed: Vec<u8> = [b"idle".as_slice(), &[k][..]].concat();
+        bank_idle_bond(&mut state, &seed);
+    }
+    let floor_ts = esc_before.cand_mtp + 1;
+    assert_eq!(
+        state
+            .bonds
+            .values()
+            .filter(|e| e.eligible_at(floor_ts))
+            .count(),
+        21,
+        "the idle bonds are not eligible, so the fixture proves nothing"
+    );
+    assert_eq!(
+        bonds_in_use_window(&state.recent_signers, &state.bonds, floor_ts),
+        1,
+        "an idle bond counted as in use"
+    );
+    let esc = escalation_inputs(&state.bonds, &state.recent_signers, &chain.timestamps, height);
+    assert_eq!(esc.n, 1, "the idle set inflated N");
+    assert_eq!(
+        esc.i_secs(),
+        esc_before.i_secs(),
+        "I moved with the registrations"
+    );
+    let with_idle = build(&state);
+    assert_eq!(with_idle.pow_target, with_idle.batch.target);
+    assert_eq!(
+        escalated_premium(
+            &state.escalation_window,
+            Some(bond.bond_id),
+            &esc,
+            &chain.timestamps,
+            stamp
+        ),
+        0,
+        "the idle set pushed the one bond in use into debt"
+    );
+
+    // The withdrawal of the idle set — what a griefing set is for — moves
+    // neither `N` nor the target: the bonds that mine never saw it.
+    let mut withdrawn = state.clone();
+    for k in 0..20u8 {
+        let seed: Vec<u8> = [b"idle".as_slice(), &[k][..]].concat();
+        withdrawn.bonds.remove(&hash(&seed));
+    }
+    let after = escalation_inputs(
+        &withdrawn.bonds,
+        &withdrawn.recent_signers,
+        &chain.timestamps,
+        height,
+    );
+    assert_eq!(after.n, 1, "withdrawing an idle set moved N");
+    assert_eq!(
+        build(&withdrawn).pow_target,
+        with_idle.pow_target,
+        "withdrawing an idle set hardened the next block"
+    );
+}
+
+/// `in_use` is a count of blocks, not of time: a producer that waits — or
+/// mines in private for a day — cannot flush other bonds out of `N` while
+/// their blocks are still in the window. That is the wait-and-flush lever
+/// [`crate::core::bond::bonds_in_use`] denies the cap, and `N` reads the same
+/// window the same way.
+#[test]
+fn a_day_of_waiting_does_not_flush_the_bonds_in_use() {
+    use crate::core::bond::{
+        bonds_in_use_window, escalation_inputs, CAP_WINDOW_SECS, ESCALATE_FROM,
+    };
+    let (chain, _bond, _payout) = escalating_chain(ESCALATE_FROM, 14, 20);
+    let height = chain.state.height;
+    let last = chain.timestamps.last().copied().unwrap();
+    // A parent more than a day after the window's newest signature, with no
+    // block mined in between: nothing has left the window, so nothing leaves
+    // `N`.
+    let mut parents: Vec<u64> = chain.timestamps[chain.timestamps.len() - 11..].to_vec();
+    for ts in parents.iter_mut() {
+        *ts = ts.saturating_add(2 * CAP_WINDOW_SECS);
+    }
+    let esc = escalation_inputs(
+        &chain.state.bonds,
+        &chain.state.recent_signers,
+        &parents,
+        height,
+    );
+    assert!(
+        esc.cand_mtp.saturating_sub(last) > CAP_WINDOW_SECS,
+        "the fixture did not wait out the aging window"
+    );
+    assert_eq!(
+        bonds_in_use_window(
+            &chain.state.recent_signers,
+            &chain.state.bonds,
+            esc.cand_mtp + 1
+        ),
+        1,
+        "wall-clock time alone flushed the bond out of in_use"
+    );
+    assert_eq!(esc.n, 1, "N moved with the clock");
+    assert_eq!(
+        chain.state.recent_signers.len(),
+        15,
+        "the fixture's window changed, so the test proves nothing"
+    );
+}
+
+/// A bond leaves `N` when its last block leaves the window, and only then: one
+/// full `CAP_WINDOW` of newer blocks after its last signature. With the window
+/// empty, `N` floors at 1 and never reads 0.
+#[test]
+fn a_bond_leaves_n_only_as_its_last_block_leaves_the_window() {
+    use crate::core::bond::{
+        bonds_in_use_window, credit_in_window, escalation_inputs, CAP_WINDOW, I_MULT,
+        ESCALATE_FROM,
+    };
+    let (chain, bond, _payout) = escalating_chain(ESCALATE_FROM, 2, 20);
+    let mut state = chain.state.clone();
+    let idle = bank_idle_bond(&mut state, b"idle bond with one block");
+    // A full window: the idle bond's only signature is its oldest entry, and
+    // the bond that mines signed every one after it.
+    let base = chain.timestamps.last().copied().unwrap();
+    state.recent_signers = Default::default();
+    state.recent_times = Default::default();
+    state.signer_counts = Default::default();
+    state.recent_signers.push_back(Some(idle));
+    state.recent_times.push_back(base);
+    for k in 1..CAP_WINDOW as u64 {
+        state.recent_signers.push_back(Some(bond.bond_id));
+        state.recent_times.push_back(base + k * 20);
+    }
+    let at = base + CAP_WINDOW as u64 * 20;
+    assert_eq!(
+        bonds_in_use_window(&state.recent_signers, &state.bonds, at),
+        2,
+        "the bond whose one block is the window's oldest is not in use"
+    );
+    // One more block pushes that block out, and the bond with it.
+    credit_in_window(
+        &mut state.recent_signers,
+        &mut state.recent_times,
+        &mut state.signer_counts,
+        &state.bonds,
+        0,
+        Some(bond.bond_id),
+        0,
+        at,
+    );
+    assert_eq!(state.recent_signers.len(), CAP_WINDOW);
+    assert!(
+        state.recent_signers.iter().all(|s| *s != Some(idle)),
+        "the oldest signature is still in the window"
+    );
+    assert_eq!(
+        bonds_in_use_window(&state.recent_signers, &state.bonds, at + 20),
+        1,
+        "a bond that stopped mining is still counted"
+    );
+
+    // An empty window: `N` is the floor, 1, and `I` is a single bond's.
+    let empty: im::Vector<Option<[u8; 32]>> = Default::default();
+    assert_eq!(bonds_in_use_window(&empty, &state.bonds, at), 0);
+    let esc = escalation_inputs(&state.bonds, &empty, &chain.timestamps, ESCALATE_FROM);
+    assert_eq!(esc.n, 1, "N did not floor at 1");
+    assert_eq!(esc.i_secs(), I_MULT);
+}
+
+/// A bond that has never signed owes nothing: its first block is judged at
+/// `p_fp = 0`, joins the signer window, and `N` counts it from the next block
+/// on — the floor of `N = 1` never deadlocks a new producer.
+#[test]
+fn a_previously_idle_bond_mines_its_first_block_free_and_joins_n() {
+    use crate::core::bond::{
+        escalated_premium, escalation_inputs, BondEntry, MinerBond, ESCALATE_FROM,
+    };
+    use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
+    let (chain, _bond, payout) = escalating_chain(ESCALATE_FROM, 14, 20);
+    let height = chain.state.height;
+    let mut state = chain.state.clone();
+    // A second bond, registered and eligible, that has never signed a block.
+    let secret = Scalar::from_bytes_mod_order(hash(b"fresh bond secret"));
+    let fresh_id = hash(b"fresh bond id");
+    state.bonds.insert(
+        fresh_id,
+        BondEntry {
+            mining_key: RistrettoPoint::mul_base(&secret).compress().to_bytes(),
+            value: crate::core::bond::MIN_MINING_BOND,
+            bonded_until: locked_long(),
+            proven_height: 1,
+            proven_hash: [0u8; 32],
+        },
+    );
+    let fresh = MinerBond {
+        secret,
+        bond_id: fresh_id,
+        registration: None,
+        midstate: None,
+        co_bonds: Vec::new(),
+    };
+    let before = escalation_inputs(
+        &state.bonds,
+        &state.recent_signers,
+        &chain.timestamps,
+        height,
+    );
+    assert_eq!(
+        before.n, 1,
+        "the bond counts before it has signed anything"
+    );
+
+    let stamp = chain.timestamps.last().copied().unwrap() + 20;
+    let (template, _) = build_template_bonded(
+        &state,
+        &chain.timestamps,
+        &[],
+        &[(payout, 1u64)],
+        [0u8; 32],
+        Some(stamp),
+        Some(&fresh),
+    )
+    .unwrap();
+    assert_eq!(
+        template.batch.miner.as_ref().map(|m| m.bond_id),
+        Some(fresh_id),
+        "the template did not sign with the new bond"
+    );
+    assert_eq!(
+        escalated_premium(
+            &state.escalation_window,
+            Some(fresh_id),
+            &before,
+            &chain.timestamps,
+            stamp
+        ),
+        0,
+        "a bond with no cadence owes premium"
+    );
+    assert_eq!(
+        template.pow_target, template.batch.target,
+        "a first block was judged harder than the base target"
+    );
+
+    let batch = template.mine_blocking();
+    let mut next = state.clone();
+    apply_batch(&mut next, &batch, &chain.timestamps).expect("a new bond's first block was refused");
+    assert_eq!(
+        next.recent_signers.back(),
+        Some(&Some(fresh_id)),
+        "the first block did not join the signer window"
+    );
+    let mut ts = chain.timestamps.clone();
+    ts.push(batch.timestamp);
+    let after = escalation_inputs(&next.bonds, &next.recent_signers, &ts, next.height);
+    assert_eq!(after.n, 2, "the new bond did not enter N");
+}
+
+/// The built-in miner (`crate::miner::Miner`) grinds the template's
+/// `pow_target`, not the base target its header claims: the block it finds
+/// from a bond that owes premium is one `apply_batch` accepts, where a block
+/// ground to `batch.target` is refused.
+#[cfg(feature = "node")]
+#[test]
+fn the_built_in_miner_grinds_the_escalated_target() {
+    use crate::core::bond::ESCALATE_FROM;
+    let (chain, bond, payout) = escalating_chain(ESCALATE_FROM, 14, 20);
+    let height = chain.state.height;
+    let (template, _) = template_at(&chain, height, &bond, &payout);
+    let (pow_target, base) = (template.pow_target, template.batch.target);
+    assert!(
+        pow_target < base,
+        "the fixture owes no premium, so the test proves nothing"
+    );
+    assert_eq!(
+        crate::miner::grind_target(&template),
+        pow_target,
+        "the miner would grind the target the header claims, not the one it must beat"
+    );
+    let (mut miner, mut rx) = crate::miner::Miner::new(1);
+    miner.start(template);
+    let mined = rx.blocking_recv().expect("the miner found no block");
+    assert_eq!(mined.job, 1);
+    assert!(
+        mined.batch.extension.final_hash < pow_target,
+        "the miner's block does not beat the escalated target"
+    );
+    let mut state = state_at(&chain, height);
+    apply_batch(&mut state, &mined.batch, &chain.timestamps)
+        .expect("the built-in miner's own block was refused");
 }
 
 /// The per-bond cap is still the rule right up to `ESCALATE_FROM - 1`, and
