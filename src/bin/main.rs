@@ -1082,8 +1082,8 @@ fn utc(ts: u64) -> String {
 fn print_params() {
     use midwimble::core::bond::{
         BONDED_MINING_FROM, BOND_RETARGET_FROM, EARLY_BONDS_UNTIL, EARLY_MIN_MINING_BOND,
-        EARLY_MIN_REMAINING_BOND_LOCK, MAX_MINING_BOND, MIN_MINING_BOND, MIN_REMAINING_BOND_LOCK,
-        OVER_CAP_INVALID_FROM,
+        EARLY_MIN_REMAINING_BOND_LOCK, ESCALATE_FROM, MAX_MINING_BOND, MIN_MINING_BOND,
+        MIN_REMAINING_BOND_LOCK, OVER_CAP_INVALID_FROM,
     };
     use midwimble::core::state::calculate_work;
     use midwimble::core::types::{
@@ -1184,7 +1184,9 @@ fn print_params() {
         "over-cap blocks      tapered and weighed as a sliver below height \
          {OVER_CAP_INVALID_FROM}; invalid from it, where a signature also leaves the \
          window {} seconds after its block and the cap is shared among the bonds in use \
-         (docs/OVER_CAP_INVALID.md)",
+         (docs/OVER_CAP_INVALID.md); replaced from height {ESCALATE_FROM} by the per-bond \
+         escalator, a proof-of-work premium for signing faster than the window's fair \
+         share (docs/releases/v2.1.0.md)",
         midwimble::core::bond::CAP_WINDOW_SECS
     );
     out!(

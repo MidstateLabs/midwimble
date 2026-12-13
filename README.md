@@ -16,21 +16,27 @@ old chain has a dormant hash-based recovery claim under it either way.
 **Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
 31 October 2026. Not audited.
 
-The current release is **v2.0.4**. **Every node, miner and pool must run
-v2.0.3 or later before block 87,000** (scheduled for 15 December 2026, 13:41
-UTC, if blocks arrive on time): from that height a v2.0.0 node rejects every
-block the new rules accept and leaves the network. v2.0.0 derived its PQ ledger
-from the laboratory seed (`LAB_SEED`); v2.0.1 and later derive every commitment
-from `midstate.pq.params.v1`, so the two disagree about what a valid PQ block
-is from `87,000` on, and a v2.0.0 database is refused rather than loaded by
-v2.0.3 (`PQ snapshot was written under the laboratory seed`). That refusal
-fires while the node opens its database, before `--checkpoint` can run, so an
-operator upgrading a v2.0.0 data directory must start with a fresh `--data-dir`
-and resync from a checkpoint (or from peers); the old directory can stay on
-disk untouched. Notes: `docs/releases/v2.0.4.md`. `midwimble --version` prints
-the release; `midwimble params` prints the schedule, including the activation
-height, the sunset height (block 130,200, 30 days later) and the per-block
-turnstile cap.
+The current release is **v2.1.0**, a hard fork at block **95,000** (scheduled
+for 21 December 2026, 03:01 UTC, if blocks arrive on time). **Every node,
+follower, pool and bond operator must run v2.1.0 before that block.** From the
+height a valid block must also beat a target its bond's recent cadence has
+hardened, and the hard per-bond block cap is gone: v2.1.0 accepts blocks
+v2.0.4 still rejects, so an unupgraded follower leaves the network at the
+first post-95,000 block from a bond over the old daily cap. Notes:
+`docs/releases/v2.1.0.md`.
+
+A v2.0.0 database needs care as well, for the earlier switch at block 87,000:
+v2.0.0 derived its PQ ledger from the laboratory seed (`LAB_SEED`), while
+v2.0.1 and later derive every commitment from `midstate.pq.params.v1`, and a
+v2.0.0 database is refused rather than loaded (`PQ snapshot was written under
+the laboratory seed`). That refusal fires while the node opens its database,
+before `--checkpoint` can run, so an operator upgrading a v2.0.0 data directory
+must start with a fresh `--data-dir` and resync from a checkpoint (or from
+peers); the old directory can stay on disk untouched.
+
+`midwimble --version` prints the release; `midwimble params` prints the
+schedule, including the activation height, the sunset height (block 130,200,
+30 days later) and the per-block turnstile cap.
 
 About 76,000 lines of Rust. The public explorer is
 [mw.cypherpunk.gold](https://mw.cypherpunk.gold/), the browser wallet
@@ -113,12 +119,14 @@ About 76,000 lines of Rust. The public explorer is
   day; and the cap is shared among the bonds in use, those that signed any
   other block of the window, so idle bonds no longer slow the chain. Below
   50,000, the taper above and the sliver weight still apply, on the last
-  1,440 blocks and the cap of every eligible bond. This is a hard fork: every
-  node, follower or miner, must run v1.4.1-DIMEBAG or later before height
-  50,000, which is expected around 18 November 2026 UTC. v1.4.0-DIMEBAG, and
-  every older release, rejects blocks these rules let through. After the
-  height, difficulty tracks the hashrate that can produce a valid block
-  (`docs/OVER_CAP_INVALID.md`).
+  1,440 blocks and the cap of every eligible bond. That was a hard fork:
+  every node, follower and miner had to run v1.4.1-DIMEBAG or later before
+  height 50,000. From height **95,000** the cap is replaced by a per-bond
+  difficulty escalator: a bond's blocks are never refused for signing too
+  often, they pay a premium in proof of work instead, and the window's work
+  is still credited in full. This is a hard fork too — every node, follower,
+  pool and bond operator must run v2.1.0 before that block
+  (`docs/releases/v2.1.0.md`).
 - **Over-cap blocks are orphaned** (below height 50,000, local policy): one
   block that counts in full outweighs up to 1,023 over-cap ones, so while
   the tip is a run of other producers' over-cap blocks, a node can build on
