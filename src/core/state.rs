@@ -1038,6 +1038,35 @@ fn apply_batch_internal(
     //     and nothing changes.
     let escalation = super::bond::escalation_inputs(&state.bonds, previous_timestamps, height);
     let pow_target = if height >= super::bond::ESCALATE_FROM {
+        // Fail closed. The fold is only as good as the window it reads, and a
+        // window that is short — a state rewound past the fork, a reload that
+        // lost headers, a producer that never recorded them — would quietly
+        // forgive a bond that owes premium. Exactly one entry per block of the
+        // window exists at this height, and no more than the window holds.
+        //
+        // Mainnet can demand that exactly. A fast-mining build cannot:
+        // `SNAPSHOT_HEADERS` (64) is smaller than `ESCALATE_WINDOW` (8,640), so
+        // a devnet node booted from a snapshot at `H_PQ` folds only the 64
+        // headers its snapshot carried and could never hold more. There the
+        // check is the direction that is still always wrong: a window longer
+        // than the chain.
+        let expected = height
+            .saturating_sub(super::bond::ESCALATE_FROM)
+            .min(super::bond::ESCALATE_WINDOW as u64) as usize;
+        let held = state.escalation_window.len();
+        #[cfg(not(feature = "fast-mining"))]
+        let over_held = held != expected;
+        #[cfg(feature = "fast-mining")]
+        let over_held = held > expected;
+        if over_held {
+            bail!(
+                "the escalator's window holds {} entries at height {}, but {} blocks of it \
+                 exist: the state was not rebuilt from this chain's headers",
+                held,
+                height,
+                expected
+            );
+        }
         let premium = super::bond::escalated_premium(
             &state.escalation_window,
             batch.miner.as_ref().map(|a| a.bond_id),
@@ -1258,10 +1287,14 @@ fn apply_batch_internal(
     // The escalator's window: this block's signer and the MTP-11 it was judged
     // against. Ours, not the batch's: `cand_mtp` is what the *parent* fixed,
     // which is exactly what `rebuild_escalation_window` recomputes from the
-    // headers on load, so a restored node folds over the same numbers.
-    next.escalation_window.push_back((signer, escalation.cand_mtp));
-    if next.escalation_window.len() > super::bond::ESCALATE_WINDOW {
-        next.escalation_window.pop_front();
+    // headers on load, so a restored node folds over the same numbers. Gated:
+    // before the fork the window is empty, so a burst cannot carry debt across
+    // it, and the length check above stays `height - ESCALATE_FROM`.
+    if height >= super::bond::ESCALATE_FROM {
+        next.escalation_window.push_back((signer, escalation.cand_mtp));
+        if next.escalation_window.len() > super::bond::ESCALATE_WINDOW {
+            next.escalation_window.pop_front();
+        }
     }
     next.work_floor = floor;
     next.depth = next.depth.saturating_add(work);

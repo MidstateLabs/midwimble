@@ -1273,27 +1273,34 @@ impl Storage {
         let floor_start = end.saturating_sub(crate::core::bond::WORK_CAP_WINDOW as u64);
         let works = header_works(&headers, floor_start..end)?;
         crate::core::bond::rebuild_work_floor(state, works);
-        // The escalator's window, from the same headers. It reads further back
-        // than the others (`ESCALATE_WINDOW` blocks, plus the eleven whose
-        // timestamps fix the oldest entry's MTP-11), so it is fetched on its
-        // own; a shorter history just gives a shorter window.
-        let esc_start = end.saturating_sub(
-            (crate::core::bond::ESCALATE_WINDOW + crate::core::types::MEDIAN_TIME_PAST_WINDOW)
-                as u64,
-        );
-        let mut esc_blocks = Vec::with_capacity((end - esc_start) as usize);
-        for entry in headers.range(esc_start..end)? {
-            let (_key, value) = entry?;
-            let header: BatchHeader = bincode::deserialize(value.value())?;
-            // The header carries the signer, and `commit_chain` logs exactly
-            // it (`Batch::header` sets `signer: batch.miner`): reading it here
-            // rather than from `SIGNERS` with a `BATCHES` fallback is what
-            // lets a node boot from headers alone — a snapshot installs
-            // `HEADERS` and `SIGNERS`, never `BATCHES`, and any future
-            // pruning of the log would otherwise abort the reload.
-            esc_blocks.push((header.signer, header.timestamp));
+        // The escalator's window, from the same headers, and only from the
+        // blocks at or after its activation height. It reads further back than
+        // the others: `ESCALATE_WINDOW` blocks of the window, plus the eleven
+        // whose timestamps fix the oldest entry's MTP-11 — and never before
+        // `ESCALATE_FROM`, whose own first entry needs those eleven and nothing
+        // older. A chain that has not reached the fork has an empty window, so
+        // `end` is the height of the *next* block: at `end == ESCALATE_FROM`
+        // the block being built sees none, and at `end == ESCALATE_FROM + 1` it
+        // sees exactly one.
+        state.escalation_window = Default::default();
+        if end > crate::core::bond::ESCALATE_FROM {
+            let esc_start = end
+                .saturating_sub(crate::core::bond::ESCALATE_WINDOW as u64)
+                .max(crate::core::bond::ESCALATE_FROM)
+                .saturating_sub(crate::core::types::MEDIAN_TIME_PAST_WINDOW as u64);
+            let mut esc_blocks = Vec::with_capacity((end - esc_start) as usize);
+            for entry in headers.range(esc_start..end)? {
+                let (_key, value) = entry?;
+                let header: BatchHeader = bincode::deserialize(value.value())?;
+                // The header carries the signer, and `commit_chain` logs
+                // exactly it (`Batch::header` sets `signer: batch.miner`):
+                // reading it here rather than from `SIGNERS` with a `BATCHES`
+                // fallback is what lets a node boot from headers alone — a
+                // snapshot installs `HEADERS` and `SIGNERS`, never `BATCHES`.
+                esc_blocks.push((_key.value(), header.signer, header.timestamp));
+            }
+            crate::core::bond::rebuild_escalation_window(state, esc_blocks);
         }
-        crate::core::bond::rebuild_escalation_window(state, esc_blocks);
         Ok(())
     }
 
@@ -2678,18 +2685,34 @@ mod tests {
     /// signer log: `header.signer` is the signer `commit_chain` logged).
     #[test]
     fn snapshots_carry_the_escalation_window() {
-        use crate::core::snapshot::SNAPSHOT_HEADERS;
+        use crate::core::bond::ESCALATE_FROM;
         let dir = tempfile::tempdir().unwrap();
         let (full, mut state, mut ts) = fresh(&dir.path().join("full"));
         let to = WalletKeys::random().address();
-        let bond = devnet_bond(b"escalation window", &state.target);
-        for _ in 0..SNAPSHOT_HEADERS + 4 {
-            mine_signed(&full, &mut state, &mut ts, &to, &bond);
+        // Two bonds, alternating: between `OVER_CAP_INVALID_FROM` and the fork
+        // the per-bond cap is still a validity rule, and a lone bond would be
+        // over it. Past the fork the escalator replaces the cap, so the same
+        // rotation keeps mining with no premium to pay.
+        let bonds = devnet_bonds(&[b"escalation window a", b"escalation window b"], &state.target);
+        // Straddle the fork: the snapshot then carries the blocks that join the
+        // window and the ones that do not, which is the case a restored node
+        // has to fold exactly. In a fast-mining build a snapshot keeps
+        // `SNAPSHOT_HEADERS` (64) headers, so a checkpoint a few blocks past
+        // `ESCALATE_FROM` is the only one whose window is non-empty.
+        for _ in 0..ESCALATE_FROM + 4 {
+            let turn = (state.height % 2) as usize;
+            mine_signed(&full, &mut state, &mut ts, &to, &bonds[turn]);
         }
+        assert_eq!(
+            state.escalation_window.len() as u64,
+            state.height - ESCALATE_FROM,
+            "the live window is not the blocks past the fork"
+        );
         let cp = checkpoint_for(&full, &state, state.height);
         let snap = full.export_snapshot(&state, &cp).unwrap();
         let restored = snap.verify(&cp.id()).unwrap();
-        assert!(!restored.escalation_window.is_empty());
+        assert!(!restored.escalation_window.is_empty(), "the snapshot lost the window");
+        assert_eq!(restored.escalation_window, state.escalation_window);
 
         let light = Storage::open(&dir.path().join("light")).unwrap();
         light.import_snapshot(&snap, &restored).unwrap();
@@ -2700,13 +2723,21 @@ mod tests {
             "a reopened snapshot does not fold the window its verifier did"
         );
         // Entry for entry, it is the snapshot's own headers — the signer each
-        // carries, not a body a snapshot never installed.
-        assert_eq!(loaded.escalation_window.len(), snap.headers.len());
-        for (i, header) in snap.headers.iter().enumerate() {
+        // carries, not a body a snapshot never installed. The window is the
+        // blocks after the fork, so it is the *tail* of the headers.
+        let want = (loaded.height - ESCALATE_FROM) as usize;
+        assert_eq!(loaded.escalation_window.len(), want, "not one entry a block");
+        assert!(want > 0 && want <= snap.headers.len());
+        for (entry, header) in loaded
+            .escalation_window
+            .iter()
+            .zip(&snap.headers[snap.headers.len() - want..])
+        {
             assert_eq!(
-                loaded.escalation_window[i].0,
+                entry.0,
                 header.signer,
-                "entry {i} carries the wrong signer"
+                "entry for block {} carries the wrong signer",
+                header.height
             );
         }
     }

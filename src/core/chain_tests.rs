@@ -1789,13 +1789,16 @@ fn a_bond_that_stops_mining_cannot_stall_the_chain() {
 
 // ── The per-bond GCRA escalator from `bond::ESCALATE_FROM` ───────────────────
 
-/// A chain of `n` blocks one bond signs at `spacing` seconds apart, which is
-/// what gives the escalator something to fold over: `I = 40 × N`, so one bond
-/// at 20 s is well inside its interval.
-fn escalating_chain(n: usize, spacing: u64) -> (TestChain, MinerBond, StealthAddress) {
+/// A chain of `n` blocks one bond signs at `spacing` seconds apart, mined from
+/// `from` on: the chain's height is moved there first, because the escalator is
+/// a height rule and mining to a mainnet activation height is not an option.
+/// `from = 1` is an ordinary chain; `from = ESCALATE_FROM` lands every block at
+/// or after the fork, so the window fills exactly as it would there.
+fn escalating_chain(from: u64, n: usize, spacing: u64) -> (TestChain, MinerBond, StealthAddress) {
     let mut chain = TestChain::new();
     let payout = TestWallet::new().address();
     let bond = bonded_miner(&chain, b"escalator", locked_long());
+    chain.state.height = from;
     let start = now();
     for k in 0..n {
         let stamp = start + k as u64 * spacing;
@@ -1805,16 +1808,26 @@ fn escalating_chain(n: usize, spacing: u64) -> (TestChain, MinerBond, StealthAdd
     (chain, bond, payout)
 }
 
+/// The heights of `chain.blocks` when its fixture mined from `from`: genesis,
+/// then `from` onwards.
+fn chain_heights(chain: &TestChain, from: u64) -> Vec<u64> {
+    let mined = chain.blocks.len().saturating_sub(1) as u64;
+    let mut heights = vec![0u64];
+    heights.extend(from..from + mined);
+    heights
+}
+
 /// Copy of `chain` with its escalator window rebuilt the way storage and
-/// snapshots do: from the headers' signers and timestamps alone.
-fn restored(chain: &TestChain) -> State {
+/// snapshots do: from `(height, signer, timestamp)` alone.
+fn restored(chain: &TestChain, from: u64) -> State {
     let mut state = chain.state.clone();
     crate::core::bond::rebuild_escalation_window(
         &mut state,
         chain
             .blocks
             .iter()
-            .map(|b| (b.miner.as_ref().map(|m| m.bond_id), b.timestamp)),
+            .zip(chain_heights(chain, from))
+            .map(|(b, h)| (h, b.miner.as_ref().map(|m| m.bond_id), b.timestamp)),
     );
     state
 }
@@ -1890,12 +1903,16 @@ fn grind(hash: [u8; 32], height: u64, target: &[u8; 32]) -> Extension {
 #[test]
 fn the_escalator_accepts_a_block_that_beats_its_premium() {
     use crate::core::bond::ESCALATE_FROM;
-    let (chain, bond, payout) = escalating_chain(14, 20);
-    let (template, _) = template_at(&chain, ESCALATE_FROM, &bond, &payout);
+    let (chain, bond, payout) = escalating_chain(ESCALATE_FROM, 14, 20);
+    let height = chain.state.height;
+    // The fixture mined every block at or after the fork, so the window holds
+    // exactly them — the length the validator's fail-closed check expects.
+    assert_eq!(chain.state.escalation_window.len(), 14);
+    let (template, _) = template_at(&chain, height, &bond, &payout);
     let escalation = crate::core::bond::escalation_inputs(
         &chain.state.bonds,
         &chain.timestamps,
-        ESCALATE_FROM,
+        height,
     );
     let premium = crate::core::bond::escalated_premium(
         &chain.state.escalation_window,
@@ -1919,7 +1936,7 @@ fn the_escalator_accepts_a_block_that_beats_its_premium() {
     assert_eq!(template.batch.target, base);
 
     let work = super::state::calculate_work(&base);
-    let mut state = state_at(&chain, ESCALATE_FROM);
+    let mut state = chain.state.clone();
     let before = state.weight();
     let capped_before = state.capped;
     let batch = template.mine_blocking();
@@ -1932,7 +1949,8 @@ fn the_escalator_accepts_a_block_that_beats_its_premium() {
         "an escalated block must credit its whole base work"
     );
     assert_eq!(state.capped, capped_before, "work was withheld");
-    assert_eq!(state.height, ESCALATE_FROM + 1);
+    assert_eq!(state.height, height + 1);
+    assert_eq!(state.escalation_window.len(), 15, "the window did not grow by one");
     assert_eq!(
         state.escalation_window.back().copied(),
         Some((Some(bond.bond_id), escalation.cand_mtp)),
@@ -1945,16 +1963,16 @@ fn the_escalator_accepts_a_block_that_beats_its_premium() {
 #[test]
 fn the_escalator_rejects_a_block_that_meets_only_the_base_target() {
     use crate::core::bond::ESCALATE_FROM;
-    let (chain, bond, payout) = escalating_chain(14, 20);
-    let (template, _) = template_at(&chain, ESCALATE_FROM, &bond, &payout);
-    let height = ESCALATE_FROM;
+    let (chain, bond, payout) = escalating_chain(ESCALATE_FROM, 14, 20);
+    let height = chain.state.height;
+    let (template, _) = template_at(&chain, height, &bond, &payout);
     let lazy = template.seal(grind_between(
         template.mining_hash,
         height,
         &template.batch.target,
         &template.pow_target,
     ));
-    let err = apply_batch(&mut state_at(&chain, height), &lazy, &chain.timestamps).unwrap_err();
+    let err = apply_batch(&mut chain.state.clone(), &lazy, &chain.timestamps).unwrap_err();
     let text = format!("{err:#}");
     assert!(
         text.contains("escalated proof-of-work target"),
@@ -1968,15 +1986,16 @@ fn the_escalator_rejects_a_block_that_meets_only_the_base_target() {
 #[test]
 fn a_preverified_hash_is_still_checked_against_the_escalated_target() {
     use crate::core::bond::ESCALATE_FROM;
-    let (chain, bond, payout) = escalating_chain(14, 20);
-    let (template, _) = template_at(&chain, ESCALATE_FROM, &bond, &payout);
+    let (chain, bond, payout) = escalating_chain(ESCALATE_FROM, 14, 20);
+    let height = chain.state.height;
+    let (template, _) = template_at(&chain, height, &bond, &payout);
     let lazy = template.seal(grind_between(
         template.mining_hash,
-        ESCALATE_FROM,
+        height,
         &template.batch.target,
         &template.pow_target,
     ));
-    let state = state_at(&chain, ESCALATE_FROM);
+    let state = chain.state.clone();
     // The block that beats its premium still applies when its header hash is
     // handed over already verified.
     crate::core::state::apply_batch_skip_pow(
@@ -2010,7 +2029,8 @@ fn below_the_activation_height_the_base_target_is_still_the_rule() {
     // `OVER_CAP_INVALID_FROM`, so this block is on the cap rules.
     let below = ESCALATE_FROM - 1;
 
-    let (chain, bond, payout) = escalating_chain(14, 20);
+    let (chain, bond, payout) = escalating_chain(1, 14, 20);
+    assert!(chain.state.escalation_window.is_empty(), "no window below the fork");
     let (template, _) = template_at(&chain, below, &bond, &payout);
     assert_eq!(
         template.pow_target, template.batch.target,
@@ -2033,10 +2053,12 @@ fn below_the_activation_height_the_base_target_is_still_the_rule() {
 #[test]
 fn a_restored_node_computes_the_same_escalated_target() {
     use crate::core::bond::{escalated_premium, escalated_target, ESCALATE_FROM};
-    let (chain, bond, payout) = escalating_chain(20, 20);
+    let (chain, bond, payout) = escalating_chain(ESCALATE_FROM, 20, 20);
+    let height = chain.state.height;
     let live = chain.state.clone();
-    let reborn = restored(&chain);
+    let reborn = restored(&chain, ESCALATE_FROM);
     assert_eq!(reborn.escalation_window, live.escalation_window);
+    assert_eq!(reborn.escalation_window.len(), 20, "the window is the fork's blocks");
 
     // A "mass expiry": both nodes lose the same bonds, so `N` moves and the
     // premium must still agree.
@@ -2045,7 +2067,7 @@ fn a_restored_node_computes_the_same_escalated_target() {
     let mut expired_restored = reborn.clone();
     expired_restored.bonds = Default::default();
 
-    for height in [ESCALATE_FROM - 1, ESCALATE_FROM, ESCALATE_FROM + 1] {
+    for height in [height, height + 1, height + 2] {
         for state in [&live, &expired] {
             let mut a = state.clone();
             a.height = height;
@@ -2073,11 +2095,11 @@ fn a_restored_node_computes_the_same_escalated_target() {
             );
         }
     }
-    // And the templates both nodes build at the activation height agree.
-    let (live_t, _) = template_at(&chain, ESCALATE_FROM, &bond, &payout);
+    // And the templates both nodes build next agree.
+    let (live_t, _) = template_at(&chain, height, &bond, &payout);
     let mut restored_chain = chain;
     restored_chain.state = reborn;
-    let (restored_t, _) = template_at(&restored_chain, ESCALATE_FROM, &bond, &payout);
+    let (restored_t, _) = template_at(&restored_chain, height, &bond, &payout);
     assert_eq!(live_t.pow_target, restored_t.pow_target);
     assert_eq!(live_t.batch.target, restored_t.batch.target);
 }
@@ -2088,7 +2110,7 @@ fn a_restored_node_computes_the_same_escalated_target() {
 #[test]
 fn the_per_bond_cap_is_the_rule_below_the_fork_and_not_above_it() {
     use crate::core::bond::ESCALATE_FROM;
-    let (chain, bond, payout) = escalating_chain(14, 20);
+    let (chain, bond, payout) = escalating_chain(1, 14, 20);
 
     // A bond far past its cap: with two bonds in use each may sign half the
     // window, and this one has signed all of it.

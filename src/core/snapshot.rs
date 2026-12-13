@@ -351,11 +351,11 @@ impl Snapshot {
                 .iter()
                 .map(|h| (h.height, calculate_work(&h.target))),
         );
-        // The escalator's window, from the same headers: the last
-        // `ESCALATE_WINDOW` blocks with the MTP-11 each was judged against,
-        // which is `median_time_floor` over the eleven before it. The extra
-        // eleven headers a snapshot keeps beyond the window are what make the
-        // oldest entry exact.
+        // The escalator's window, from the same headers: the blocks at or
+        // after `ESCALATE_FROM` with the MTP-11 each was judged against, which
+        // is `median_time_floor` over the eleven before it. The extra eleven
+        // headers a snapshot keeps beyond the window are what make the oldest
+        // entry exact.
         let window = self
             .headers
             .len()
@@ -364,7 +364,7 @@ impl Snapshot {
             &mut state,
             self.headers[window..]
                 .iter()
-                .map(|h| (h.signer, h.timestamp)),
+                .map(|h| (h.height, h.signer, h.timestamp)),
         );
         Ok(state)
     }

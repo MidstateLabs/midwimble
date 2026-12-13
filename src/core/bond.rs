@@ -1517,6 +1517,15 @@ const _: () = assert!(ESCALATE_FROM > OVER_CAP_INVALID_FROM);
 /// is still the legacy coinbase's, which the escalator's fork does not touch.
 #[cfg(not(feature = "fast-mining"))]
 const _: () = assert!(ESCALATE_FROM > super::turnstile::H_PQ);
+/// The window must fit inside the headers a snapshot carries, or a node that
+/// boots from one could never rebuild more than part of it. Mainnet keeps
+/// `SNAPSHOT_HEADERS` (10,080) = the window + 1,440 spare for the eleven-header
+/// median lookback and a reorg.
+#[cfg(not(feature = "fast-mining"))]
+const _: () = assert!(
+    super::snapshot::SNAPSHOT_HEADERS >= ESCALATE_WINDOW + super::types::MEDIAN_TIME_PAST_WINDOW,
+    "the escalator's window does not fit in a snapshot's headers"
+);
 
 /// How many blocks back the GCRA fold reads, and so how many
 /// `(signer, parent MTP-11)` entries the state keeps. A fixed count, not a
@@ -2257,27 +2266,28 @@ pub fn rebuild_signer_window(
 }
 
 /// Rebuilds the escalator's window (`State::escalation_window`) from the
-/// signers and timestamps of the blocks before `state`, oldest first, exactly
-/// as [`rebuild_signer_window`] does for the cap.
+/// headers before `state`, oldest first, exactly as [`rebuild_signer_window`]
+/// does for the cap.
 ///
-/// Each entry is `(block_signer, block_parent_mtp11)`: the MTP-11 that block
-/// was validated against, recomputed here over the eleven headers before it
-/// with the same `< 11` rule `state::median_time_floor` applies. Pass every
-/// header the caller holds from at least `ESCALATE_WINDOW + MEDIAN_TIME_PAST_WINDOW`
-/// blocks back: the last `ESCALATE_WINDOW` entries are kept, and the eleven
-/// extra are what make the oldest of them exact.
+/// `blocks` is `(height, signer, timestamp)`. **Every** timestamp feeds the
+/// median, so an entry at the activation height is measured against the same
+/// eleven ancestors the validator used, whatever the caller's range started at;
+/// only blocks at or after [`ESCALATE_FROM`] join the window, which is why a
+/// burst before the fork cannot carry debt across it.
 pub fn rebuild_escalation_window(
     state: &mut super::types::State,
-    blocks: impl IntoIterator<Item = (Option<[u8; 32]>, u64)>,
+    blocks: impl IntoIterator<Item = (u64, Option<[u8; 32]>, u64)>,
 ) {
     let mut times: Vec<u64> = Vec::new();
     let mut entries: std::collections::VecDeque<(Option<[u8; 32]>, u64)> =
         std::collections::VecDeque::new();
-    for (signer, timestamp) in blocks {
+    for (height, signer, timestamp) in blocks {
         let mtp = super::state::median_time_floor(&times).unwrap_or(0);
-        entries.push_back((signer, mtp));
-        while entries.len() > ESCALATE_WINDOW {
-            entries.pop_front();
+        if height >= ESCALATE_FROM {
+            entries.push_back((signer, mtp));
+            while entries.len() > ESCALATE_WINDOW {
+                entries.pop_front();
+            }
         }
         times.push(timestamp);
     }
@@ -4687,22 +4697,142 @@ mod escalator_tests {
         );
     }
 
+
+    /// The representative base target these vectors were computed against.
+    const VECTOR_BASE: [u8; 32] = [
+        0x00, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ];
+
+    /// Deterministic golden vectors, emitted by the Gate-1 Python model
+    /// (`/tmp/verify_v3.py`, `emit_rust`): the fold, the relief, the effective
+    /// premium and the escalated target are pinned bit for bit against an
+    /// independent implementation of the same rule.
+    #[test]
+    fn the_fold_matches_the_python_golden_vectors() {
+        let (a, b) = ([0xa1u8; 32], [0xb2u8; 32]);
+        let vectors: Vec<(u64, u64, Vec<u64>, u64, Vec<(u8, u64)>, u64, u64, u64, u64, [u8; 32])> = vec![
+            // 0: zero debt
+            (1u64, 1000000u64, vec![999400, 999460, 999520, 999580, 999640, 999700, 999760, 999820, 999880, 999940, 1000000], 1000300u64,
+             vec![(1u8, 995000u64)], 995040u64, 0u64, 0u64, 0u64,
+             [0x00, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            // 1: fractional debt
+            (1u64, 1000000u64, vec![999400, 999460, 999520, 999580, 999640, 999700, 999760, 999820, 999880, 999940, 1000000], 1000060u64,
+             vec![(1u8, 1000180u64)], 1000220u64, 98304u64, 0u64, 98304u64,
+             [0x00, 0x05, 0xa8, 0xcf, 0x46, 0xa7, 0x7b, 0xb6, 0x12, 0xec, 0x75, 0x14, 0x40, 0x05, 0xa8, 0xcf, 0x46, 0xa7, 0x7b, 0xb6, 0x12, 0xec, 0x75, 0x14, 0x40, 0x05, 0xa8, 0xcf, 0x46, 0xa7, 0x7b, 0xb5]),
+            // 2: E_MAX clamp
+            (1u64, 1000000u64, vec![999400, 999460, 999520, 999580, 999640, 999700, 999760, 999820, 999880, 999940, 1000000], 1000060u64,
+             vec![(1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64), (1u8, 1000300u64)], 1000780u64, 524288u64, 0u64, 524288u64,
+             [0x00, 0x00, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            // 3: partial relief
+            (1u64, 1000000u64, vec![999400, 999460, 999520, 999580, 999640, 999700, 999760, 999820, 999880, 999940, 1000000], 1001920u64,
+             vec![(1u8, 1000320u64)], 1000360u64, 327680u64, 262144u64, 65536u64,
+             [0x00, 0x07, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            // 4: full relief
+            (1u64, 1000000u64, vec![999400, 999460, 999520, 999580, 999640, 999700, 999760, 999820, 999880, 999940, 1000000], 1002040u64,
+             vec![(1u8, 1000320u64)], 1000360u64, 327680u64, 524288u64, 0u64,
+             [0x00, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            // 5: outlier outside the 11
+            (1u64, 1000000u64, vec![1003600, 999160, 999220, 999280, 999340, 999400, 999460, 999520, 999580, 999640, 999700, 999760, 999820, 999880, 999940], 1001770u64,
+             vec![(1u8, 1000320u64)], 1000360u64, 327680u64, 65536u64, 262144u64,
+             [0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            // 6: other bonds ignored
+            (1u64, 1000000u64, vec![999400, 999460, 999520, 999580, 999640, 999700, 999760, 999820, 999880, 999940, 1000000], 1000060u64,
+             vec![(1u8, 998000u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64), (0u8, 1000400u64)], 998040u64, 0u64, 0u64, 0u64,
+             [0x00, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            // 7: at the burst bound
+            (1u64, 1000000u64, vec![999400, 999460, 999520, 999580, 999640, 999700, 999760, 999820, 999880, 999940, 1000000], 1000060u64,
+             vec![(1u8, 1000120u64)], 1000160u64, 0u64, 0u64, 0u64,
+             [0x00, 0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+        ];
+        assert_eq!(vectors.len(), 8, "the golden set shrank");
+        for (n, cand_mtp, prev, ts, window, want_x, want_p, want_relief, want_peff, want_target) in
+            vectors
+        {
+            let mut w: im::Vector<(Option<[u8; 32]>, u64)> = im::Vector::new();
+            for (tag, mtp) in window {
+                w.push_back((if tag == 1 { Some(a) } else { Some(b) }, mtp));
+            }
+            let esc = Escalation {
+                cand_mtp,
+                n,
+                active: true,
+            };
+            let (x, p) = escalation_state(&w, Some(a), &esc);
+            assert_eq!(x, want_x, "x at cand_mtp {cand_mtp}");
+            assert_eq!(p, want_p, "p_fp at cand_mtp {cand_mtp}");
+            assert_eq!(gap_relief(&prev, ts), want_relief, "relief at ts {ts}");
+            assert_eq!(
+                escalated_premium(&w, Some(a), &esc, &prev, ts),
+                want_peff,
+                "p_eff at ts {ts}"
+            );
+            assert_eq!(
+                escalated_target(&VECTOR_BASE, want_peff),
+                want_target,
+                "pow_target at p_eff {want_peff}"
+            );
+        }
+    }
+
+    /// Every premium the rule can ask for: the target never rises, is the base
+    /// target at zero and an exact 256x at `E_MAX`, and stays within 1% of
+    /// `2^(-p/65536)` throughout — the 16.16 polynomial is ASERT's, so the only
+    /// error is its truncation.
+    #[test]
+    fn the_target_is_monotone_and_accurate_over_every_premium() {
+        let t = base();
+        let base_u = u256(&t);
+        // The top 128 bits as f64: the ratio is scale-free, and the shift keeps
+        // full relative precision.
+        let base_hi = (base_u >> 128).low_u128() as f64;
+        let mut last = base_u;
+        let mut max_err = 0.0f64;
+        let steps = (E_MAX << 16) + 1;
+        for p in 0..steps {
+            let got = u256(&escalated_target(&t, p));
+            assert!(got <= last, "the target rose at premium {p}");
+            last = got;
+            let expect = base_hi * 2f64.powf(-(p as f64) / 65536.0);
+            let err = ((got >> 128).low_u128() as f64 - expect).abs() / expect;
+            max_err = max_err.max(err);
+        }
+        assert_eq!(u256(&escalated_target(&t, 0)), base_u, "not the identity at 0");
+        assert_eq!(
+            u256(&escalated_target(&t, E_MAX << 16)),
+            base_u >> E_MAX,
+            "not 256x at E_MAX"
+        );
+        assert!(
+            max_err < 0.01,
+            "max relative error {max_err:e} over {steps} premiums"
+        );
+        eprintln!(
+            "escalated_target: {steps} premiums, max relative error {:.3e}",
+            max_err
+        );
+    }
+
     /// The window a restored node rebuilds from headers folds to exactly what a
     /// node that applied every block had: that is what makes the premium
     /// consensus rather than local history.
     #[test]
     fn a_window_rebuilt_from_headers_matches_the_live_one() {
-        let blocks: Vec<(Option<[u8; 32]>, u64)> = (0..9_000u64)
+        // Every block at or after the fork, so the window fills exactly as a
+        // chain that crossed it would: nine thousand blocks is more than the
+        // window holds.
+        let blocks: Vec<(u64, Option<[u8; 32]>, u64)> = (0..9_000u64)
             .map(|k| {
                 let signer = if k % 3 == 0 { None } else { Some([(k % 5) as u8; 32]) };
-                (signer, 1_000_000 + k * 37)
+                (ESCALATE_FROM + k, signer, 1_000_000 + k * 37)
             })
             .collect();
 
         // What `apply_batch` leaves, block by block.
         let mut live: im::Vector<(Option<[u8; 32]>, u64)> = im::Vector::new();
         let mut times: Vec<u64> = Vec::new();
-        for (signer, ts) in &blocks {
+        for (_, signer, ts) in &blocks {
             let mtp = crate::core::state::median_time_floor(&times).unwrap_or(0);
             live.push_back((*signer, mtp));
             if live.len() > ESCALATE_WINDOW {
@@ -4715,6 +4845,18 @@ mod escalator_tests {
         rebuild_escalation_window(&mut restored, blocks.clone());
         assert_eq!(restored.escalation_window, live);
         assert_eq!(restored.escalation_window.len(), ESCALATE_WINDOW);
+
+        // Nothing before the fork joins it, whatever the caller passes: the
+        // first two hundred blocks relabelled below the activation height.
+        let mut below = State::genesis();
+        rebuild_escalation_window(
+            &mut below,
+            blocks
+                .iter()
+                .take(200)
+                .map(|(h, signer, ts)| (h - ESCALATE_FROM, *signer, *ts)),
+        );
+        assert!(below.escalation_window.is_empty(), "the window is gated by height");
 
         // Every bond folds the same on both.
         for id in 0..5u8 {
@@ -4737,6 +4879,7 @@ mod escalator_tests {
             &mut short,
             blocks[blocks.len() - ESCALATE_WINDOW..].to_vec(),
         );
+        assert_eq!(short.escalation_window.len(), ESCALATE_WINDOW);
         assert_eq!(short.escalation_window.len(), ESCALATE_WINDOW);
         assert_ne!(
             short.escalation_window.front(),

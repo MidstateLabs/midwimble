@@ -46,6 +46,22 @@ fn wallet(tag: u8) -> (PqAddress, SpendKey) {
     (seed.address(), seed.spend_key())
 }
 
+/// The escalator's window that a chain at `state.height` would hold:
+/// `min(height - ESCALATE_FROM, ESCALATE_WINDOW)` entries. These fixtures move
+/// the height synthetically rather than mining to it, and `apply_batch` checks
+/// the window's length, so the window has to be stated. Unsigned entries owe
+/// nothing, so padding with them changes no premium.
+fn pad_escalation_window(state: &mut crate::core::types::State) {
+    use crate::core::bond::{ESCALATE_FROM, ESCALATE_WINDOW};
+    let want = state
+        .height
+        .saturating_sub(ESCALATE_FROM)
+        .min(ESCALATE_WINDOW as u64) as usize;
+    while state.escalation_window.len() < want {
+        state.escalation_window.push_back((None, 0));
+    }
+}
+
 /// A chain just past genesis, with its timestamps.
 fn chain() -> (State, Vec<u64>) {
     let mut state = State::genesis();
@@ -63,6 +79,7 @@ fn chain() -> (State, Vec<u64>) {
 fn activation_chain() -> (State, Vec<u64>) {
     let (mut state, _) = chain();
     state.height = crate::core::turnstile::H_PQ;
+    pad_escalation_window(&mut state);
     // Stamped against the wall clock, not the genesis schedule: on a launch
     // build `H_PQ` lies in the future, and a block may not be stamped ahead of
     // now. The target the next block must meet is recomputed from the
@@ -1313,6 +1330,7 @@ fn after_activation_only_burns_leave_the_legacy_pool() {
     let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
     let gates = gates();
     state.height = gates.h_pq;
+    pad_escalation_window(&mut state);
 
     // A legacy payment: its output is not a burn, and its change is not either.
     let paid = build_transaction(
@@ -1365,6 +1383,7 @@ fn a_burn_larger_than_the_pool_is_refused() {
     let (ctx, mut state, ts, mut lact, coin) = turnstile_fixture();
     let gates = gates();
     state.height = gates.h_pq;
+    pad_escalation_window(&mut state);
     let mut rng = TestRng { state: 5_502 };
     let (recipient, _) = wallet(22);
     let (block, _) = migration_block(&ctx, &state, &ts, &coin, coin.value, &recipient, &mut rng);
@@ -1393,6 +1412,7 @@ fn a_burn_over_the_velocity_cap_is_refused() {
     let pool0 = state.legacy_pool_remaining;
     gates.max_burn_per_block = coin.value - 1;
     state.height = gates.h_pq;
+    pad_escalation_window(&mut state);
     let mut rng = TestRng { state: 5_503 };
     let (recipient, _) = wallet(23);
     let (block, _) = migration_block(&ctx, &state, &ts, &coin, coin.value, &recipient, &mut rng);
@@ -1413,6 +1433,7 @@ fn a_burn_after_the_sunset_is_refused() {
     let pool0 = state.legacy_pool_remaining;
     gates.h_sunset = 3;
     state.height = gates.h_sunset;
+    pad_escalation_window(&mut state);
     let mut rng = TestRng { state: 5_504 };
     let (recipient, _) = wallet(24);
     let (block, _) = migration_block(&ctx, &state, &ts, &coin, coin.value, &recipient, &mut rng);
@@ -1552,6 +1573,7 @@ mod across_activation {
     fn chain_before_activation() -> (LactContext, State, Vec<u64>, LactUtxoSet, Spendable) {
         let (ctx, mut state, _ts, lact, coin) = turnstile_fixture();
         state.height = H_PQ - 2;
+        pad_escalation_window(&mut state);
         state.timestamp = GENESIS_TIMESTAMP + (H_PQ - 3) * TARGET_BLOCK_TIME;
         state.target = GENESIS_TARGET;
         let ts = vec![state.timestamp; MEDIAN_TIME_PAST_WINDOW];
@@ -1674,6 +1696,7 @@ mod across_activation {
     fn a_payload_less_block_is_refused_from_activation() {
         let (_, mut state, _, mut lact, _coin) = chain_before_activation();
         state.height = H_PQ;
+        pad_escalation_window(&mut state);
         state.timestamp = GENESIS_TIMESTAMP + (H_PQ - 1) * TARGET_BLOCK_TIME;
         state.target = GENESIS_TARGET;
         let ts = vec![state.timestamp; MEDIAN_TIME_PAST_WINDOW];
@@ -1733,7 +1756,8 @@ fn a_pq_coinbase_is_refused_before_activation() {
 fn a_pq_block_must_beat_its_bonds_escalated_target() {
     use super::bond::{
         escalated_premium, escalated_target, escalation_inputs, est_midstate_height,
-        BondEntry, MinerBond, ESCALATE_FROM, MAX_BOND_HORIZON, MIN_MINING_BOND,
+        BondEntry, MinerBond, ESCALATE_FROM, ESCALATE_WINDOW, MAX_BOND_HORIZON,
+        MIN_MINING_BOND,
     };
     use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
 
@@ -1741,7 +1765,9 @@ fn a_pq_block_must_beat_its_bonds_escalated_target() {
     let ctx = LactContext::lab();
     let mut lact = LactUtxoSet::new(ctx.clone());
     let (mut state, _) = chain();
-    let height = crate::core::turnstile::H_PQ.max(ESCALATE_FROM);
+    // Past the fork and past `H_PQ` (the payload is a PQ coinbase), with room
+    // for the bond's entries inside the window `apply_batch` checks.
+    let height = crate::core::turnstile::H_PQ.max(ESCALATE_FROM) + 64;
     state.height = height;
     state.timestamp = crate::core::state::current_timestamp().saturating_sub(TARGET_BLOCK_TIME);
     // As easy as a target can be, so the escalated one is grindable here: what
@@ -1770,6 +1796,15 @@ fn a_pq_block_must_beat_its_bonds_escalated_target() {
         midstate: None,
         co_bonds: Vec::new(),
     };
+    // The window at this height, the bond's own blocks last: the fold counts
+    // only those, the length check counts all of them.
+    let want = height
+        .saturating_sub(ESCALATE_FROM)
+        .min(ESCALATE_WINDOW as u64) as usize;
+    assert!(want >= 40, "the fixture needs room for the bond's entries");
+    for _ in 0..want - 40 {
+        state.escalation_window.push_back((None, 0));
+    }
     for k in 0..40u64 {
         state
             .escalation_window

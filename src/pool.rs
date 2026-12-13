@@ -5204,6 +5204,15 @@ mod tests {
         let mut state = State::genesis();
         apply_batch(&mut state, Batch::genesis(), &[]).unwrap();
         state.height = H_PQ;
+        // The escalator's window a chain this tall would hold: `apply_batch`
+        // checks its length, and this fixture moves the height rather than
+        // mining to it.
+        let want = H_PQ
+            .saturating_sub(crate::core::bond::ESCALATE_FROM)
+            .min(crate::core::bond::ESCALATE_WINDOW as u64) as usize;
+        for _ in 0..want {
+            state.escalation_window.push_back((None, 0));
+        }
         state.timestamp = current_timestamp().saturating_sub(TARGET_BLOCK_TIME);
         state.target = GENESIS_TARGET;
         let ts = vec![state.timestamp; MEDIAN_TIME_PAST_WINDOW];
