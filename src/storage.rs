@@ -1508,6 +1508,12 @@ impl Storage {
     /// application yields `state`. The blocks must already be validated, and
     /// `effects` holds what applying each one changed in the bond set (each
     /// state's [`State::effects`] as it was applied).
+    ///
+    /// # Postconditions
+    /// - No PQ payload row is left at a height at or above `state.height` that
+    ///   the replacement reverted: a payload row belongs to the branch that
+    ///   stored it, and one left above the tip would be read as the payload of
+    ///   a height this chain has not reached (see `node::lact_payload_matches`).
     pub fn commit_chain(
         &self,
         first_height: u64,
@@ -1585,6 +1591,7 @@ impl Storage {
         {
             let mut blocks = txn.open_table(BATCHES)?;
             let mut headers = txn.open_table(HEADERS)?;
+            let mut payloads = txn.open_table(LACT_BATCHES)?;
             let mut utxos = txn.open_table(UTXOS)?;
             let mut kernels = txn.open_table(KERNELS)?;
             let mut groups = txn.open_table(GROUPS)?;
@@ -1659,6 +1666,14 @@ impl Storage {
                 }
                 blocks.remove(h)?;
                 headers.remove(h)?;
+                // A height the new chain does not reach. Its payload row
+                // belongs to the branch being dropped: left above the tip it
+                // sits at a height a later sync chunk reads as this chain's
+                // payload, and its block hashes to a header that is not the
+                // one pre-verified there.
+                if h >= state.height {
+                    payloads.remove(h)?;
+                }
                 signer_log.remove(h)?;
                 capped_table.remove(h)?;
                 subsidy_table.remove(h)?;

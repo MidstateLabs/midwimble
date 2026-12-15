@@ -106,6 +106,12 @@ const TX_RATE_WINDOW_SECS: u64 = 60;
 const MAX_TX_PER_PEER_PER_WINDOW: u32 = 200;
 const SEEN_TX_LIMIT: usize = 20_000;
 const MAX_PENDING_BLOCKS: usize = 16;
+/// How long a PQ payload request may stay unanswered before its height is
+/// asked for again.
+const LACT_PAYLOAD_RETRY_SECS: u64 = 15;
+/// Refused PQ payload answers (no block, or not the one the verified header
+/// commits to) after which a sync session gives up instead of asking forever.
+const LACT_PAYLOAD_REFUSALS_MAX: u32 = 4;
 const MAX_ORPHAN_CHECKS: usize = 4;
 const MAX_TX_VALIDATIONS: usize = 64;
 /// Anchor-evidence verifications at once (each can keep every core busy for
@@ -881,6 +887,41 @@ pub(crate) fn lact_payload_needed(batch: &Batch, header: &BatchHeader) -> bool {
     header.post_tx_midstate != crate::core::types::fold_block(&header.prev_midstate, batch)
 }
 
+/// Whether `block` is the block `header` commits to.
+///
+/// `LACT_BATCHES` is keyed by height, and a height is a position, not an
+/// identity: a payload row left above the tip by a branch the chain left
+/// belongs to that branch, not to this one. The chunk's `header` has already
+/// passed the proof-of-work check, so its `post_tx_midstate` is the one
+/// commitment a payload has to reproduce: a row whose block hashes to a
+/// different header is not this block's payload.
+pub(crate) fn lact_payload_matches(header: &BatchHeader, block: &LactBatch) -> bool {
+    let Ok(Some(root)) = block.pq_root() else {
+        return false;
+    };
+    if block.batch.prev_midstate != header.prev_midstate {
+        return false;
+    }
+    let mut derived = block.batch.header_with_pq(Some(root));
+    derived.height = header.height;
+    compute_header_hash(&derived) == compute_header_hash(header)
+}
+
+/// The payload this node already holds at `header.height`, if it is the block
+/// `header` commits to.
+///
+/// `None` for a legacy row, a missing row, and a stale row whose block hashes
+/// to another header: all three mean the payload still has to be asked for
+/// over the PQ lane, which overwrites the row with the answer.
+pub(crate) fn stored_lact_payload(storage: &Storage, header: &BatchHeader) -> Option<LactBatch> {
+    match storage.load_lact_batch(header.height) {
+        Ok(Some(block)) if !block.txs.is_empty() && lact_payload_matches(header, &block) => {
+            Some(block)
+        }
+        _ => None,
+    }
+}
+
 /// Checks a PQ block on the state and PQ set at `parent`, and returns what
 /// taking it would leave.
 ///
@@ -1062,9 +1103,15 @@ pub struct Node {
     /// Whether this producer has already said it has no `--mine-to-pq` and so
     /// stops at activation; keeps the tick from repeating the warning.
     warned_no_pq_payout: bool,
-    /// PQ payload requests in flight, by the height asked for, so a response
-    /// that arrives during sync is stored where the chunk will look.
-    lact_requests: HashMap<OutboundRequestId, u64>,
+    /// PQ payload requests in flight: by request id, the height asked for and
+    /// when. A `LactMessage::Block` reply that belongs to one is stored where
+    /// the chunk will look; an answer that does not match the verified header
+    /// is refused instead.
+    lact_requests: HashMap<OutboundRequestId, (u64, Instant)>,
+    /// Heights whose PQ payload the lane has failed to deliver this session —
+    /// a missing answer, or a block that is not the one the verified header
+    /// commits to — counted so the chunk cannot ask for one forever.
+    lact_refusals: HashMap<u64, u32>,
     reorg_cache: ReorgCache,
     stem_pool: HashMap<[u8; 32], (Transaction, Instant)>,
     seen_txs: HashSet<[u8; 32]>,
@@ -1308,6 +1355,7 @@ impl Node {
             migration_pool: crate::core::lact::migration::MigrationPool::new(),
             warned_no_pq_payout: false,
             lact_requests: HashMap::new(),
+            lact_refusals: HashMap::new(),
             reorg_cache: ReorgCache::default(),
             stem_pool: HashMap::new(),
             seen_txs: HashSet::new(),
@@ -3126,6 +3174,49 @@ impl Node {
         }
     }
 
+    /// Whether `block` is the payload of the verified header at `height`.
+    ///
+    /// The header is the one header sync verified and stored for this session
+    /// ([`Storage::load_sync_headers`]), or the committed header once the block
+    /// was applied. A height with no header at all cannot be checked here and
+    /// is refused: `stored_lact_payload` refuses it in `try_apply_next` anyway.
+    fn payload_matches_verified(&self, height: u64, block: &LactBatch) -> bool {
+        let expected = self
+            .storage
+            .load_sync_headers(height, 1)
+            .ok()
+            .and_then(|headers| headers.into_iter().next())
+            .or_else(|| self.storage.load_header(height).ok().flatten());
+        expected.is_some_and(|header| lact_payload_matches(&header, block))
+    }
+
+    /// Counts a PQ payload the lane could not deliver for `height`, and ends
+    /// the session once a few answers in a row have been refused.
+    ///
+    /// Without the limit a peer that cannot serve the payload — or serves one
+    /// from another branch — is asked for it again on every reply and on every
+    /// tick, and the chunk never applies or moves on.
+    fn refuse_lact_payload(&mut self, peer: PeerId, height: u64) {
+        let refusals = self.lact_refusals.entry(height).or_insert(0);
+        *refusals += 1;
+        if *refusals < LACT_PAYLOAD_REFUSALS_MAX {
+            tracing::debug!(
+                "PQ payload for {} from {} is not the verified block ({} of {})",
+                height,
+                peer,
+                *refusals,
+                LACT_PAYLOAD_REFUSALS_MAX
+            );
+            return;
+        }
+        self.lact_refusals.clear();
+        self.lact_requests.clear();
+        self.abort_sync(
+            &format!("PQ payload for block {height} was never the verified block"),
+            Blame::Pause,
+        );
+    }
+
     /// Answers one message on the PQ lane.
     ///
     /// Requests are served from this node's own state and storage; a block or
@@ -3154,14 +3245,24 @@ impl Node {
             },
             LactMessage::Block(bytes) => match LactBatch::from_bytes(&bytes) {
                 Ok(block) => match request.and_then(|id| self.lact_requests.remove(&id)) {
-                    // A payload this node asked for to go with a sync chunk:
-                    // store it where the chunk looks, then try the chunk again.
-                    Some(height) => match self.storage.save_lact_batch(height, &block) {
-                        Ok(()) => self.try_apply_next(),
-                        Err(e) => {
-                            tracing::warn!("PQ payload for {} did not persist: {e:#}", height)
+                    // A payload this node asked for to go with a sync chunk.
+                    // It has to be the block the verified header commits to:
+                    // storing one that is not would fail the chunk's integrity
+                    // check, and asking again in response to the same answer
+                    // would never end.
+                    Some((height, _sent)) => {
+                        if self.payload_matches_verified(height, &block) {
+                            self.lact_refusals.remove(&height);
+                            match self.storage.save_lact_batch(height, &block) {
+                                Ok(()) => self.try_apply_next(),
+                                Err(e) => {
+                                    tracing::warn!("PQ payload for {} did not persist: {e:#}", height)
+                                }
+                            }
+                        } else {
+                            self.refuse_lact_payload(peer, height);
                         }
-                    },
+                    }
                     None => self.on_lact_block(block, Some(peer)),
                 },
                 Err(e) => tracing::debug!("PQ block from {} does not decode: {e}", peer),
@@ -3217,7 +3318,17 @@ impl Node {
                     );
                 }
             }
-            LactMessage::StateInfo { .. } | LactMessage::Blocks { .. } | LactMessage::Pong => {}
+            LactMessage::Pong => {
+                // An answer to a `GetBlock`: the peer does not hold the
+                // payload. Counting it keeps the chunk from asking a peer
+                // that cannot answer forever.
+                if let Some((height, _sent)) = request.and_then(|id| self.lact_requests.remove(&id))
+                {
+                    tracing::debug!("PQ payload for {} is not held by {}", height, peer);
+                    self.refuse_lact_payload(peer, height);
+                }
+            }
+            LactMessage::StateInfo { .. } | LactMessage::Blocks { .. } => {}
         }
     }
 
@@ -3711,6 +3822,10 @@ impl Node {
     /// Ends the session, holds its peer to `blame` (`sync::SyncRecord`),
     /// and starts one with the next best peer.
     fn abort_sync(&mut self, reason: &str, blame: Blame) {
+        // Requests and refusals belong to the session that made them: the
+        // next session starts with its own chunk and must not inherit either.
+        self.lact_requests.clear();
+        self.lact_refusals.clear();
         if let Some(s) = self.sync.take() {
             let peer = s.peer;
             drop(s);
@@ -3846,6 +3961,8 @@ impl Node {
                     self.state.height
                 );
                 self.sync = None;
+                self.lact_requests.clear();
+                self.lact_refusals.clear();
                 self.sync_record.succeeded(&peer);
                 self.network.send(peer, Message::GetState);
                 self.refresh_mining();
@@ -4417,17 +4534,18 @@ impl Node {
         let source = chunk.source;
         // PQ payloads this chunk needs. A block whose header midstate is not
         // the legacy fold of its body carried PQ transactions, and they have to
-        // be applied with it. When this node does not hold one, the chunk is
-        // kept and the payload is fetched over the PQ lane: a legacy peer can
-        // serve the block and a PQ peer the payload, and the chunk goes through
-        // once both are here.
+        // be applied with it. When this node does not hold one — or holds a
+        // row from another branch at that height, which hashes to a different
+        // header — the chunk is kept and the payload is fetched over the PQ
+        // lane: a legacy peer can serve the block and a PQ peer the payload,
+        // and the chunk goes through once both are here.
         let mut payloads: Vec<Option<LactBatch>> = Vec::with_capacity(chunk.batches.len());
         let mut missing: Vec<u64> = Vec::new();
         for (batch, header) in chunk.batches.iter().zip(chunk.headers.iter()) {
             if lact_payload_needed(batch, header) {
-                match self.storage.load_lact_batch(header.height) {
-                    Ok(Some(block)) if !block.txs.is_empty() => payloads.push(Some(block)),
-                    _ => {
+                match stored_lact_payload(&self.storage, header) {
+                    Some(block) => payloads.push(Some(block)),
+                    None => {
                         payloads.push(None);
                         missing.push(header.height);
                     }
@@ -4437,14 +4555,33 @@ impl Node {
             }
         }
         if !missing.is_empty() {
-            let asked = missing.len();
+            // A height whose request is still in flight is not asked for
+            // again: the chunk is retried on every payload that lands and on
+            // every tick, and a run of stale rows would otherwise multiply
+            // one chunk's requests into a flood the peer rate-limits.
+            let now = Instant::now();
+            let retry_after = Duration::from_secs(LACT_PAYLOAD_RETRY_SECS);
+            let mut asked = 0usize;
             for height in missing {
+                if self
+                    .lact_requests
+                    .values()
+                    .any(|(h, sent)| *h == height && sent.elapsed() < retry_after)
+                {
+                    continue;
+                }
+                // An unanswered request is dropped before asking again, so a
+                // lost answer does not leave the height unaskable.
+                self.lact_requests.retain(|_, (h, _)| *h != height);
                 let id = self.network.lact_request(source, LactMessage::GetBlock { height });
-                self.lact_requests.insert(id, height);
+                self.lact_requests.insert(id, (height, now));
+                asked += 1;
             }
-            tracing::info!(
-                "{asked} PQ payload(s) missing from {source} for the chunk at {k}: asked the PQ lane, chunk kept"
-            );
+            if asked > 0 {
+                tracing::info!(
+                    "{asked} PQ payload(s) missing from {source} for the chunk at {k}: asked the PQ lane, chunk kept"
+                );
+            }
             b.applying = false;
             b.buffered_bytes += chunk.bytes;
             b.buffer.insert(k, chunk);
@@ -6082,6 +6219,238 @@ mod liveness_tests {
         node.state = state;
         node.timestamps = vec![node.state.timestamp].into();
         (node, handle)
+    }
+
+    /// A sync chunk does not take a payload row from another branch for its
+    /// own block: the row at that height is not the block the pre-verified
+    /// header commits to, so the chunk is kept and the payload asked for over
+    /// the PQ lane.
+    ///
+    /// Taking the row was the old behaviour: `apply_lact_batch_skip_pow`
+    /// computed its header hash from the stale block, failed `Batch integrity`
+    /// against the chunk's own header, and banned the peer that served it.
+    #[tokio::test]
+    async fn a_chunk_does_not_apply_a_stale_payload_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spend, output) = coin(1_000_000);
+        let (mut node, _handle) = node_at(dir.path(), H_PQ, &output).await;
+        let height = node.state.height;
+
+        // The chunk's block and the header the session pre-verified for it: a
+        // PQ block, whose post-tx midstate is not the legacy fold of its body.
+        let (template, _) = crate::core::template::build_template_relayed(
+            &node.state,
+            &[node.state.timestamp],
+            &[],
+            &[],
+            [0u8; 32],
+            None,
+            None,
+            None,
+        )
+        .expect("template");
+        let batch = template.batch.clone();
+        let mut header = batch.header();
+        header.height = height;
+        header.post_tx_midstate = [0x77; 32];
+        assert!(
+            lact_payload_needed(&batch, &header),
+            "the chunk needs a payload"
+        );
+
+        // A payload row left at that height by some other branch: a real PQ
+        // transaction, but not the block this header commits to.
+        let mut rng = TestRng { state: 0x57A1E };
+        let stale = LactBatch {
+            batch: batch.clone(),
+            txs: vec![bundle(&spend, &pq_address(1), &mut rng).mint],
+        };
+        node.storage
+            .save_lact_batch(height, &stale)
+            .expect("stale row saved");
+
+        // One buffered chunk at the cursor, as `on_batches` leaves it.
+        let peer = PeerId::random();
+        let mut blocks = BlockSync::new(height, VecDeque::from([node.state.timestamp]), true);
+        blocks.candidate = Some(node.state.clone());
+        blocks.buffer.insert(
+            height,
+            Chunk {
+                source: peer,
+                batches: vec![batch],
+                headers: vec![header],
+                bytes: 0,
+            },
+        );
+        node.sync = Some(SyncSession {
+            id: 1,
+            peer,
+            peer_height: height + 1,
+            peer_weight: 0,
+            step_back: 0,
+            last_progress: Instant::now(),
+            headers: HeaderSync {
+                start: height,
+                fork: None,
+                tip: None,
+                window: VecDeque::new(),
+                verified_to: height,
+                verified_weight: 0,
+                work_floor: im::Vector::new(),
+                queue: VecDeque::new(),
+                verifying: false,
+                next_fetch: height,
+                fetch_in_flight: false,
+                fetch_deferred: false,
+                done: false,
+                expect_overlap: None,
+                resumed: false,
+                request: None,
+            },
+            blocks: Some(blocks),
+            backed: false,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+
+        node.try_apply_next();
+
+        let blocks = node
+            .sync
+            .as_ref()
+            .expect("session")
+            .blocks
+            .as_ref()
+            .expect("blocks");
+        assert!(!blocks.applying, "the stale row did not start an apply");
+        assert!(blocks.candidate.is_some(), "the candidate state stays staged");
+        assert!(blocks.buffer.contains_key(&height), "the chunk is kept");
+        assert_eq!(
+            node.lact_requests
+                .values()
+                .map(|(h, _)| *h)
+                .collect::<Vec<_>>(),
+            vec![height],
+            "the chunk's payload is asked for over the PQ lane"
+        );
+        // The chunk is retried on the tick and on every payload that lands;
+        // while the request is in flight none of those ask again.
+        node.try_apply_next();
+        assert_eq!(
+            node.lact_requests.len(),
+            1,
+            "a height in flight is not asked for twice"
+        );
+    }
+
+    /// A peer that answers a payload request with a block that is not the
+    /// verified one is refused without storing it, and a height it never
+    /// serves ends the session rather than being asked for forever.
+    #[tokio::test]
+    async fn a_refused_pq_payload_ends_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spend, output) = coin(1_000_000);
+        let (mut node, _handle) = node_at(dir.path(), H_PQ, &output).await;
+        let height = node.state.height;
+
+        // The chunk's block, and the header header sync verified for it. The
+        // header's midstate is not the legacy fold of the body, so the chunk
+        // asks for the payload.
+        let (template, _) = crate::core::template::build_template_relayed(
+            &node.state,
+            &[node.state.timestamp],
+            &[],
+            &[],
+            [0u8; 32],
+            None,
+            None,
+            None,
+        )
+        .expect("template");
+        let batch = template.batch.clone();
+        let mut header = batch.header();
+        header.height = height;
+        header.post_tx_midstate = [0x77; 32];
+        node.storage
+            .save_sync_headers(std::slice::from_ref(&header))
+            .expect("verified header saved");
+
+        // A well-formed payload, but not this header's block.
+        let mut rng = TestRng { state: 0x57A1F };
+        let stale = LactBatch {
+            batch: batch.clone(),
+            txs: vec![bundle(&spend, &pq_address(1), &mut rng).mint],
+        };
+
+        // One buffered chunk at the cursor, as `on_batches` leaves it.
+        let peer = PeerId::random();
+        let mut blocks = BlockSync::new(height, VecDeque::from([node.state.timestamp]), true);
+        blocks.candidate = Some(node.state.clone());
+        blocks.buffer.insert(
+            height,
+            Chunk {
+                source: peer,
+                batches: vec![batch],
+                headers: vec![header],
+                bytes: 0,
+            },
+        );
+        node.sync = Some(SyncSession {
+            id: 1,
+            peer,
+            peer_height: height + 1,
+            peer_weight: 0,
+            step_back: 0,
+            last_progress: Instant::now(),
+            headers: HeaderSync {
+                start: height,
+                fork: None,
+                tip: None,
+                window: VecDeque::new(),
+                verified_to: height,
+                verified_weight: 0,
+                work_floor: im::Vector::new(),
+                queue: VecDeque::new(),
+                verifying: false,
+                next_fetch: height,
+                fetch_in_flight: false,
+                fetch_deferred: false,
+                done: false,
+                expect_overlap: None,
+                resumed: false,
+                request: None,
+            },
+            blocks: Some(blocks),
+            backed: false,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+
+        // A refused answer is not stored, and each one only leads to one new
+        // request; the session ends at the limit instead of looping.
+        for attempt in 1..=LACT_PAYLOAD_REFUSALS_MAX {
+            node.try_apply_next();
+            let id = *node
+                .lact_requests
+                .keys()
+                .next()
+                .expect("a payload request in flight");
+            let answer = LactMessage::block(&stale).expect("payload message");
+            node.handle_lact_message(peer, answer, None, Some(id));
+            assert!(
+                node.storage.lact_payload_at(height).expect("read").is_none(),
+                "a refused payload is not stored"
+            );
+            if attempt < LACT_PAYLOAD_REFUSALS_MAX {
+                assert!(node.sync.is_some(), "the session is still open");
+                node.try_apply_next();
+                assert_eq!(
+                    node.lact_requests.len(),
+                    1,
+                    "one request per answer, not a flood"
+                );
+            }
+        }
+        assert!(node.sync.is_none(), "the session ends instead of asking forever");
+        assert!(node.lact_requests.is_empty());
     }
 
     /// A bundle whose coin an ordinary legacy block spent must not stop the

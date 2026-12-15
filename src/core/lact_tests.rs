@@ -702,6 +702,110 @@ fn a_pq_block_on_a_fork_is_rewound_to_the_fork_point() {
     );
 }
 
+/// A reorg that ends below the branch it replaces must not leave the dropped
+/// branch's payload rows above the new tip.
+///
+/// `LACT_BATCHES` is keyed by height only, so a row left above the tip sits at
+/// a height a later sync chunk reads as its own payload, and that block hashes
+/// to a header the chunk did not pre-verify. The payload row belongs to the
+/// branch that stored it and goes when that branch does.
+#[cfg(feature = "node")]
+#[test]
+fn a_shorter_reorg_drops_payload_rows_above_the_new_tip() {
+    use crate::storage::{LactUndo, Storage};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Storage::open(dir.path()).expect("storage");
+    let mut rng = TestRng { state: 6_101 };
+    let ctx = LactContext::lab();
+    let mut lact = LactUtxoSet::new(ctx.clone());
+    let (mut state, mut ts) = chain();
+    storage
+        .commit_chain(
+            0,
+            std::slice::from_ref(&Batch::genesis().clone()),
+            std::slice::from_ref(&state.effects),
+            &state,
+        )
+        .expect("genesis commits");
+    let (alice, alice_key) = wallet(1);
+    let (bob, _) = wallet(2);
+
+    // Three PQ blocks (heights 1, 2, 3), each committed with its payload row.
+    let mut after_one: Option<(State, Vec<u64>, LactUtxoSet)> = None;
+    for _ in 0..3 {
+        let height = state.height;
+        let (coin, opening, outpoint) = fund_pq(&ctx, &mut lact, 500_000, &alice, &mut rng);
+        let funded = lact.clone();
+        let transfer = pq_transfer(
+            &ctx,
+            outpoint,
+            &coin,
+            &opening,
+            &alice_key,
+            &bob,
+            opening.value,
+            &mut rng,
+        );
+        let mut block = next_block(&state, &ts);
+        block.txs = vec![transfer];
+        let undo = LactUndo::record(&funded, &block.txs).expect("undo");
+        apply(&mut state, &mut lact, &block, &mut ts).expect("block applies");
+        storage
+            .commit_chain_lact(
+                height,
+                std::slice::from_ref(&block),
+                std::slice::from_ref(&state.effects),
+                &state,
+            )
+            .expect("commit");
+        storage.save_lact_batch(height, &block).expect("payload");
+        storage.attach_lact_undo(height, undo).expect("undo");
+        if height == 1 {
+            after_one = Some((state.clone(), ts.clone(), lact.clone()));
+        }
+    }
+    let old_tip = state.height - 1;
+    assert_eq!(old_tip, 3);
+    assert!(
+        storage.lact_payload_at(old_tip).expect("read").is_some(),
+        "the branch stores a payload at its tip"
+    );
+
+    // A shorter branch wins from height 2: one legacy block there, so the new
+    // tip is 2 and height 3 is not on the chain any more.
+    let (mut fork_state, mut fork_ts, mut fork_lact) = after_one.expect("state after height 1");
+    let height = fork_state.height;
+    let alt = next_block(&fork_state, &fork_ts);
+    apply(&mut fork_state, &mut fork_lact, &alt, &mut fork_ts).expect("alt applies");
+    storage
+        .commit_chain_lact(
+            height,
+            std::slice::from_ref(&alt),
+            std::slice::from_ref(&fork_state.effects),
+            &fork_state,
+        )
+        .expect("shorter branch commits");
+    // What the node then does for the new block at height 2.
+    storage
+        .save_lact_batch(height, &LactBatch::legacy(alt.batch.clone()))
+        .expect("clear 2");
+
+    assert_eq!(fork_state.height, 3, "new tip is block 2");
+    assert!(
+        storage.lact_payload_at(old_tip).expect("read").is_none(),
+        "the dropped branch's payload row survived above the new tip"
+    );
+    assert!(
+        storage.load_batch(old_tip).expect("read").is_none(),
+        "the dropped block is gone"
+    );
+    assert!(
+        storage.lact_payload_at(height).expect("read").is_none(),
+        "the replaced payload at height 2 is cleared"
+    );
+}
+
 /// A chunk of blocks says which of them carry a PQ payload: a legacy block's
 /// header midstate is the fold of its body, a PQ block's is not.
 #[cfg(feature = "node")]
@@ -738,6 +842,96 @@ fn a_sync_chunk_tells_pq_blocks_from_legacy_ones() {
         header.post_tx_midstate,
         fold_block(&state.mw_midstate, &pq.batch)
     );
+}
+
+/// A stored payload row is this chunk's payload only when its block hashes to
+/// the header the chunk pre-verified.
+///
+/// `LACT_BATCHES` is keyed by height, so a row left above the tip by a branch
+/// the chain left sits at the right key with the wrong block. Taking it was
+/// the `CRITICAL: Batch integrity failure` that failed the apply and banned an
+/// honest seed; the row has to be treated as absent, so the PQ lane fetches
+/// the payload that does hash to the header and overwrites it.
+#[cfg(feature = "node")]
+#[test]
+fn a_stale_payload_row_is_not_the_chunks_block() {
+    use crate::node::{lact_payload_matches, lact_payload_needed, stored_lact_payload};
+    use crate::storage::Storage;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Storage::open(dir.path()).expect("storage");
+    let mut rng = TestRng { state: 8_009 };
+    let ctx = LactContext::lab();
+    let (state, ts) = activation_chain();
+    let (alice, _) = wallet(1);
+
+    // The block the chunk's header commits to: a PQ coinbase at the next height.
+    // From activation the coinbase is the whole schedule reward, no less.
+    let total = block_reward(state.height);
+    let mut block = next_block(&state, &ts);
+    block.txs = vec![pq_coinbase(&ctx, total, &alice, &mut rng).0];
+    let mut header = block.header().expect("header");
+    header.height = state.height;
+    header.prev_midstate = state.mw_midstate;
+    assert!(lact_payload_needed(&block.batch, &header));
+    assert!(lact_payload_matches(&header, &block));
+
+    // A well-formed payload from another branch: same height, different
+    // parent, so it folds to a header of its own.
+    let (mut other, other_ts) = activation_chain();
+    other.mw_midstate[0] ^= 0xff;
+    other.header_hash[0] ^= 0xff;
+    let mut stale = next_block(&other, &other_ts);
+    stale.txs = vec![pq_coinbase(&ctx, total, &alice, &mut rng).0];
+    assert!(
+        !lact_payload_matches(&header, &stale),
+        "another branch's block is not this header's payload"
+    );
+
+    // The stale row sits at the height the chunk will apply.
+    storage
+        .save_lact_batch(state.height, &stale)
+        .expect("stale row stored");
+    assert!(
+        stored_lact_payload(&storage, &header).is_none(),
+        "a row from another branch is not taken for the chunk's payload"
+    );
+
+    // What the unchecked load used to do: apply that block against the
+    // pre-verified hash — the CRITICAL failure that banned the seed.
+    let mut probe_state = state.clone();
+    let mut probe_lact = LactUtxoSet::new(ctx.clone());
+    let err = apply_lact_batch_skip_pow(
+        &mut probe_state,
+        &mut probe_lact,
+        &stale,
+        &ts,
+        compute_header_hash(&header),
+    )
+    .expect_err("the stale block does not hash to the verified header");
+    assert!(format!("{err}").contains("Batch integrity failure"), "{err}");
+
+    // Once the PQ lane's answer overwrites the row, the same lookup takes it
+    // and the block applies to the pre-verified hash.
+    storage
+        .save_lact_batch(state.height, &block)
+        .expect("payload stored");
+    let held = stored_lact_payload(&storage, &header).expect("the header's own block");
+    assert_eq!(
+        held.to_bytes().expect("bytes"),
+        block.to_bytes().expect("bytes")
+    );
+    let mut next_state = state.clone();
+    let mut next_lact = LactUtxoSet::new(ctx.clone());
+    apply_lact_batch_skip_pow(
+        &mut next_state,
+        &mut next_lact,
+        &held,
+        &ts,
+        compute_header_hash(&header),
+    )
+    .expect("the block applies");
+    assert_eq!(next_state.height, state.height + 1);
 }
 
 /// What the pool selects, sealed into a template, is a block that applies: the
