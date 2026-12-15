@@ -1889,3 +1889,150 @@ fn a_pq_block_must_beat_its_bonds_escalated_target() {
         .expect("a valid escalated PQ block was refused");
     assert_eq!(state_ok.height, height + 1);
 }
+
+
+/// A PQ block's header commits to its payload, so the row a node stores and
+/// serves must be that header — not `Batch::header()`, whose fold omits the
+/// payload's root.
+///
+/// At activation this is load-bearing: two blocks built by `next_block` and
+/// given a reward coinbase differ from their legacy fold, and the header the
+/// proof of work is over is the one `LactBatch::header` builds.
+#[test]
+fn a_pq_blocks_header_folds_the_root_its_work_was_over() {
+    let (state, ts) = activation_chain();
+    let ctx = LactContext::network();
+    let mut rng = TestRng { state: 11_311 };
+    let to = wallet(30).0;
+    let coinbase = reward_coinbase(&ctx, state.height, &to, &mut rng);
+    let payout = crate::core::mw::WalletKeys::random().address();
+    let stamp = ts.last().copied().expect("timestamps") + 60;
+    let (template, _) = build_template_relayed(
+        &state,
+        &ts,
+        &[],
+        &[(payout, 1)],
+        [0u8; 32],
+        Some(stamp),
+        None,
+        None,
+    )
+    .expect("template");
+    let block = template
+        .with_lact(vec![coinbase])
+        .expect("payload")
+        .mine_blocking_lact();
+    let root = block.pq_root().expect("root").expect("a payload has a root");
+    let header = block.header().expect("header");
+
+    // The v2.1.1 fold, reproduced: the legacy half alone.
+    let legacy = block.batch.header();
+    assert_ne!(
+        legacy.post_tx_midstate, header.post_tx_midstate,
+        "the payload must move the midstate at activation"
+    );
+    // What storage must write (and now does) is the fold the work was over.
+    let stored = block.batch.header_with_pq(Some(root));
+    assert_eq!(stored.post_tx_midstate, header.post_tx_midstate);
+    assert_eq!(stored.state_root, header.state_root);
+    assert_eq!(
+        compute_header_hash(&stored),
+        compute_header_hash(&header),
+        "the stored header is the one the block was mined under"
+    );
+    // A legacy block is untouched by the fold.
+    assert_eq!(
+        block.batch.header_with_pq(None).post_tx_midstate,
+        legacy.post_tx_midstate
+    );
+}
+
+/// Committing PQ blocks stores headers that link, and a database written with
+/// the legacy fold is repaired when `Storage` opens it.
+///
+/// The two rows are the whole bug in miniature: v2.1.1 wrote
+/// `Batch::header()` for block 1 and block 2, so row 1's `post_tx_midstate` was
+/// not the `prev_midstate` row 2 linked to, and a peer checking the chain
+/// rejected it at index 1.
+#[test]
+fn a_stored_pq_header_links_and_an_old_one_is_repaired_on_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = crate::storage::Storage::open(dir.path()).expect("open");
+    let (mut state, ts) = chain();
+    storage
+        .commit_chain(
+            0,
+            std::slice::from_ref(&Batch::genesis()),
+            std::slice::from_ref(&state.effects),
+            &state,
+        )
+        .expect("genesis commits");
+
+    let ctx = LactContext::network();
+    let mut lact = LactUtxoSet::new(LactContext::network());
+    let mut rng = TestRng { state: 8_008 };
+    let (alice, alice_key) = wallet(40);
+    let (bob, _) = wallet(41);
+    let mut mined = Vec::new();
+    let mut blocks = Vec::new();
+    for _ in 0..2 {
+        let (coin, opening, outpoint) = fund_pq(&ctx, &mut lact, 400_000, &alice, &mut rng);
+        let transfer = pq_transfer(
+            &ctx, outpoint, &coin, &opening, &alice_key, &bob, opening.value, &mut rng,
+        );
+        let mut block = next_block(&state, &ts);
+        block.txs = vec![transfer];
+        let height = state.height;
+        let undo = crate::storage::LactUndo::record(&lact, &block.txs).expect("undo");
+        let mut header = block.header().expect("header");
+        header.height = height;
+        let hash = compute_header_hash(&header);
+        apply_lact_batch_skip_pow(&mut state, &mut lact, &block, &ts, hash).expect("applies");
+        storage
+            .commit_chain_lact(
+                height,
+                std::slice::from_ref(&block),
+                std::slice::from_ref(&state.effects),
+                &state,
+            )
+            .expect("commits");
+        storage.save_lact_batch(height, &block).expect("payload stored");
+        storage.save_lact_utxos(&lact).expect("set stored");
+        storage.attach_lact_undo(height, undo).expect("undo attached");
+        mined.push(header);
+        blocks.push(block);
+    }
+
+    // The rows a peer is served are the headers the blocks were mined under,
+    // and each one produces the midstate the next links to.
+    let stored = storage.load_headers(1, 2).expect("headers");
+    assert_eq!(stored.len(), 2);
+    for (i, header) in mined.iter().enumerate() {
+        assert_eq!(stored[i].post_tx_midstate, header.post_tx_midstate, "row {i}");
+    }
+    assert_eq!(stored[0].post_tx_midstate, stored[1].prev_midstate, "the chain links");
+
+    // Rewrite the rows the way v2.1.1 did: `Batch::header()`, no PQ root.
+    for (i, block) in blocks.iter().enumerate() {
+        let mut legacy = block.batch.header();
+        legacy.height = 1 + i as u64;
+        assert_ne!(legacy.post_tx_midstate, mined[i].post_tx_midstate, "the fold differs");
+        storage.put_header_for_test(1 + i as u64, &legacy).expect("old row");
+    }
+    assert_ne!(
+        storage.load_headers(1, 1).expect("row")[0].post_tx_midstate,
+        mined[0].post_tx_midstate,
+        "the old build's row is on disk"
+    );
+
+    // Opening the database repairs it.
+    drop(storage);
+    let repaired_storage = crate::storage::Storage::open(dir.path()).expect("reopen");
+    let after = repaired_storage.load_headers(1, 2).expect("headers");
+    for (i, header) in mined.iter().enumerate() {
+        assert_eq!(after[i].post_tx_midstate, header.post_tx_midstate, "repaired row {i}");
+    }
+    assert_eq!(after[0].post_tx_midstate, after[1].prev_midstate, "and it links again");
+    // Idempotent: a second pass changes nothing.
+    assert_eq!(repaired_storage.repair_pq_headers().expect("second pass"), 0);
+}

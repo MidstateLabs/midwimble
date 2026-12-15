@@ -1309,6 +1309,27 @@ impl LactBatch {
 }
 
 impl Batch {
+    /// [`Batch::header`] with a block's PQ commitment folded in.
+    ///
+    /// Exists because [`Batch::header`] folds only the legacy parts, and a block
+    /// that carries PQ transactions commits to their root as well: every header
+    /// a node stores, serves on header sync, or hashes for proof of work must
+    /// carry the fold the block was mined under. `height` is left for the
+    /// caller, as [`Batch::header`] leaves it.
+    ///
+    /// # Postconditions
+    /// - With `pq_root == None`, identical to [`Batch::header`].
+    /// - With a root, `post_tx_midstate == fold_block_pq(prev_midstate, self,
+    ///   Some(root))`, which is what `state::apply_batch` and the template's
+    ///   `with_lact` compute for the same block.
+    pub fn header_with_pq(&self, pq_root: Option<[u8; 32]>) -> BatchHeader {
+        let mut header = self.header();
+        if let Some(root) = pq_root {
+            header.post_tx_midstate = fold_block_pq(&self.prev_midstate, self, Some(root));
+        }
+        header
+    }
+
     /// Header derived from the full batch; `height` is left for the caller.
     pub fn header(&self) -> BatchHeader {
         BatchHeader {

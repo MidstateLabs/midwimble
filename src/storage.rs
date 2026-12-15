@@ -49,7 +49,7 @@ use crate::core::lact::tx::{LactTx, COINBASE_ACCOUNT_OUTPOINT};
 use crate::core::lact::params::SEED_LEN;
 use crate::core::lact::LactContext;
 use crate::core::state::{calculate_target, calculate_work};
-use crate::core::types::{utxo_leaf, BlockEffects, UtxoEntry};
+use crate::core::types::{fold_block_pq, utxo_leaf, BlockEffects, UtxoEntry};
 use crate::core::{Batch, BatchHeader, LactBatch, State};
 use anyhow::{anyhow, bail, Context, Result};
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -715,7 +715,131 @@ impl Storage {
             txn.open_table(RELAY)?;
         }
         txn.commit()?;
-        Ok(Self { db: Arc::new(db) })
+        let storage = Self { db: Arc::new(db) };
+        // v2.1.1 and earlier wrote every stored header with `Batch::header()`,
+        // whose midstate fold knows nothing of a PQ payload: from `H_PQ` a node
+        // stored a `post_tx_midstate` no other node accepts, served it on header
+        // sync, and was banned for a chain that does not link. The state's own
+        // midstate was always folded with the root, so the repair is local to
+        // the `headers` table and idempotent.
+        match storage.repair_pq_headers() {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(
+                "repaired {n} stored header(s) that were folded without their PQ root"
+            ),
+            // Headers that disagree for another reason are not something this
+            // repair may paper over: it reports and writes nothing.
+            Err(e) => tracing::error!("stored-header repair failed: {e:#}"),
+        }
+        Ok(storage)
+    }
+
+    /// Rewrites stored headers whose `post_tx_midstate` was folded without the
+    /// block's PQ commitment.
+    ///
+    /// Exists for databases written by v2.1.1 and earlier, where
+    /// [`Storage::commit_chain_inner`] stored `Batch::header()` for every block —
+    /// a fold that omits `lact_root`, so every block at or after `H_PQ` was
+    /// stored with a midstate nothing else computes. `StateMeta::mw_midstate`
+    /// was always right (`advance_with` folds the root), so no state is
+    /// rewritten, no block is re-applied, and the work is one pass over the
+    /// payload rows: a height with no `lact_batches` row is never looked at, and
+    /// only a row whose stored header disagrees with its child is decoded.
+    ///
+    /// # Postconditions
+    /// - Every stored block that carries a PQ payload has a header whose
+    ///   `post_tx_midstate` is `fold_block_pq(batch.prev_midstate, batch,
+    ///   Some(root))`, and the stored chain links:
+    ///   `header[h].post_tx_midstate == header[h + 1].prev_midstate`.
+    /// - Returns how many rows it rewrote. `0` on a chain with no PQ blocks, on
+    ///   a database already correct, and on a second run — it is idempotent.
+    /// - `Err` when a block's own fold disagrees with what its child links to:
+    ///   that is not this bug, and the row is left alone.
+    pub fn repair_pq_headers(&self) -> Result<usize> {
+        let Some(meta) = self.load_meta()? else { return Ok(0) };
+        if meta.height < 2 {
+            return Ok(0);
+        }
+        let tip = meta.height - 1;
+        // A snapshot installs `HEADERS` from its base up; there is nothing below
+        // it to link against.
+        let first = self.base()?.map_or(0, |b| b.height);
+        let txn = self.db.begin_write()?;
+        let mut repaired = 0usize;
+        {
+            let mut headers = txn.open_table(HEADERS)?;
+            let payloads = txn.open_table(LACT_BATCHES)?;
+            // Only a block with a payload row can have been mis-folded this way,
+            // so the whole scan is over those rows: a chain below activation, or
+            // one that never carried a PQ transaction, reads no header at all and
+            // decodes no block. A height outside the stored range (below the
+            // snapshot base, above the tip) is a payload the reorg path has not
+            // trimmed yet.
+            let heights = payloads
+                .iter()?
+                .map(|entry| entry.map(|(key, _)| key.value()))
+                .collect::<std::result::Result<Vec<u64>, _>>()?;
+            for height in heights {
+                if height < first || height > tip {
+                    continue;
+                }
+                let Some(stored) = headers.get(height)?.map(|v| v.value().to_vec()) else {
+                    continue;
+                };
+                let mut header: BatchHeader = bincode::deserialize(&stored)?;
+                // What the block above says its parent produced — a batch's own
+                // `prev_midstate`, which no fold touched — or, at the tip, the
+                // state's midstate. Reading it here is what keeps the fast path
+                // free: a correct row costs one header read and one comparison.
+                let expected = if height == tip {
+                    meta.mw_midstate
+                } else {
+                    match headers.get(height + 1)?.map(|v| v.value().to_vec()) {
+                        Some(next) => bincode::deserialize::<BatchHeader>(&next)?.prev_midstate,
+                        None => continue,
+                    }
+                };
+                if header.post_tx_midstate == expected {
+                    continue;
+                }
+                // Mis-folded: rebuild the row from the payload's own batch (the
+                // bytes `save_lact_batch` stored are the block's), which is what
+                // the proof of work was over.
+                let Some(raw) = payloads.get(height)?.map(|v| v.value().to_vec()) else {
+                    continue;
+                };
+                let block = LactBatch::from_bytes(&raw)?;
+                let Some(root) = block.pq_root()? else { continue };
+                let folded =
+                    fold_block_pq(&block.batch.prev_midstate, &block.batch, Some(root));
+                if folded != expected {
+                    bail!(
+                        "header {height}: folding its PQ root gives {}, its child links to {} \
+                         — not the v2.1.1 fold bug",
+                        hex::encode(folded),
+                        hex::encode(expected)
+                    );
+                }
+                header.post_tx_midstate = folded;
+                headers.insert(height, enc(&header)?.as_slice())?;
+                repaired += 1;
+            }
+        }
+        txn.commit()?;
+        Ok(repaired)
+    }
+
+    /// Writes one header row as it stands, for a test that has to reproduce a
+    /// database v2.1.1 wrote.
+    #[cfg(test)]
+    pub(crate) fn put_header_for_test(&self, height: u64, header: &BatchHeader) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut headers = txn.open_table(HEADERS)?;
+            headers.insert(height, enc(header)?.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// The bytes stored under `key` in the metadata table, if any.
@@ -1720,13 +1844,12 @@ impl Storage {
                     height,
                     batch.timestamp,
                 );
-                let next = meta.advance_with(
-                    batch,
-                    subsidy,
-                    roots
-                        .and_then(|roots| roots.get(i).copied())
-                        .flatten(),
-                )?;
+                // The PQ commitment this block carries, if any. Its header and
+                // the state's midstate must be folded with it: a header folded
+                // without it is one no other node accepts, and `advance_with`
+                // (which writes `StateMeta::mw_midstate`) already takes it.
+                let pq_root = roots.and_then(|roots| roots.get(i).copied()).flatten();
+                let next = meta.advance_with(batch, subsidy, pq_root)?;
                 capped = capped.saturating_add(work - credited);
                 if batch.chain_weight != next.depth.saturating_sub(capped) {
                     bail!(
@@ -1756,7 +1879,7 @@ impl Storage {
                 };
                 undo_table.insert(height, enc(&undo)?.as_slice())?;
 
-                let mut header = batch.header();
+                let mut header = batch.header_with_pq(pq_root);
                 header.height = height;
                 blocks.insert(height, enc(batch)?.as_slice())?;
                 headers.insert(height, enc(&header)?.as_slice())?;

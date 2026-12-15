@@ -2228,6 +2228,17 @@ impl Node {
             // to Midstate Walk it is screened under both algorithms, and
             // checked properly at its real height if it is ever applied.
             let tip_height = self.state.height;
+            // A block at or past activation commits to its PQ payload, and an
+            // orphan arrives here as a bare `Batch` with no payload: its header
+            // cannot be rebuilt, so hashing it would screen the wrong block and
+            // discard every PQ orphan — which is how two nodes on different
+            // chains stop rejoining. Such a batch is held unjudged instead; the
+            // real check runs with the payload in hand (`on_lact_block_validated`),
+            // and a block below activation is screened as it always was.
+            if tip_height.saturating_add(1) >= crate::core::turnstile::H_PQ {
+                let _ = tx.send(Internal::OrphanChecked { batch, from, pow_ok: true });
+                return;
+            }
             tokio::task::spawn_blocking(move || {
                 let mining_hash = compute_header_hash(&batch.header());
                 let pow_ok = verify_pow_near(

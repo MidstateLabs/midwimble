@@ -16,7 +16,10 @@ old chain has a dormant hash-based recovery claim under it either way.
 **Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
 31 October 2026. Not audited.
 
-The current release is **v2.1.1**, the per-bond escalator at block **95,000**
+The current release is **v2.1.2**, a storage/header fix: a node that wrote its
+`headers` rows without their block's PQ root (every v2.1.1 node at or past
+block **87,000**) repairs them when it opens the database. The per-bond
+escalator at block **95,000** is unchanged
 (scheduled for 21 December 2026, 03:01 UTC, if blocks arrive on time).
 **Every node, follower, pool and bond operator must run v2.1.1 before that
 block: it supersedes v2.1.0, whose `N` also counts idle bonds — so it charges
@@ -27,7 +30,8 @@ per-bond block cap is gone.
 The escalator's `N` counts the bonds that are *in use* — those that signed the
 trailing 1,440-block window — so an idle registered bond set cannot move the
 schedule, and the built-in miner grinds the escalated target rather than the
-one the header claims. Notes: `docs/releases/v2.1.1.md`.
+one the header claims. Notes: `docs/releases/v2.1.2.md` (the escalator is
+v2.1.1's: `docs/releases/v2.1.1.md`).
 
 A v2.0.0 database needs care as well, for the earlier switch at block 87,000:
 v2.0.0 derived its PQ ledger from the laboratory seed (`LAB_SEED`), while
