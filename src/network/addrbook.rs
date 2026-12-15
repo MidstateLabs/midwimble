@@ -166,6 +166,11 @@ impl AddressBook {
         &self.pinned
     }
 
+    /// Whether `peer` is one of the operator's `--peer`s.
+    pub fn is_pinned(&self, peer: &PeerId) -> bool {
+        self.pinned.iter().any(|(_, p)| p == peer)
+    }
+
     /// Up to `n` addresses to dial, of peers `skip` lets through: proven
     /// ones first, with one place in three kept for an unproven one when
     /// there is any (so the book keeps learning), at random within each kind.

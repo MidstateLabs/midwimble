@@ -576,6 +576,28 @@ impl Network {
         banned_peers: HashSet<PeerId>,
         data_dir: Option<&std::path::Path>,
     ) -> Result<Self> {
+        Self::with_data_dir_options(
+            keypair,
+            listen_addr,
+            bootstrap_peers,
+            banned_peers,
+            data_dir,
+            true,
+        )
+        .await
+    }
+
+    /// [`Self::with_data_dir`] with `join_kademlia`: `false` keeps the
+    /// bootstrap peers (still dialled) out of Kademlia and skips its
+    /// bootstrap, for a `--connect-only` node.
+    pub async fn with_data_dir_options(
+        keypair: Keypair,
+        listen_addr: Multiaddr,
+        bootstrap_peers: Vec<Multiaddr>,
+        banned_peers: HashSet<PeerId>,
+        data_dir: Option<&std::path::Path>,
+        join_kademlia: bool,
+    ) -> Result<Self> {
         tracing::info!("Local peer id: {}", keypair.public().to_peer_id());
         let mut swarm = build_swarm(keypair, data_dir)?;
         let light_incoming = swarm
@@ -632,19 +654,21 @@ impl Network {
         }
 
         for addr in &bootstrap_peers {
-            if let Some(peer) = extract_peer_id(addr) {
-                // No relay reservation here: see maintain_relays() and midstate's
-                // note on relay addresses polluting external_addrs.
-                net.swarm
-                    .behaviour_mut()
-                    .kademlia
-                    .add_address(&peer, addr.clone());
+            if join_kademlia {
+                if let Some(peer) = extract_peer_id(addr) {
+                    // No relay reservation here: see maintain_relays() and midstate's
+                    // note on relay addresses polluting external_addrs.
+                    net.swarm
+                        .behaviour_mut()
+                        .kademlia
+                        .add_address(&peer, addr.clone());
+                }
             }
             if let Err(e) = net.swarm.dial(addr.clone()) {
                 tracing::warn!("Failed to dial {}: {}", addr, e);
             }
         }
-        if !bootstrap_peers.is_empty() {
+        if join_kademlia && !bootstrap_peers.is_empty() {
             if let Err(e) = net.swarm.behaviour_mut().kademlia.bootstrap() {
                 tracing::debug!("Kademlia bootstrap not ready: {}", e);
             }

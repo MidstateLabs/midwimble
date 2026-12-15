@@ -42,6 +42,11 @@ enum Cmd {
         /// Peer to connect to (multiaddr with /p2p/<id>); repeatable.
         #[arg(long = "peer")]
         peers: Vec<String>,
+        /// Connect only to the `--peer` addresses: do not load, dial or save
+        /// any other address, do not ask for or act on peer exchange, do not
+        /// join Kademlia, and start sync sessions only from a pinned peer.
+        #[arg(long)]
+        connect_only: bool,
         /// The JSON RPC (no authentication: keep it local). It also serves
         /// the block explorer, for this machine.
         #[arg(long, default_value = "127.0.0.1:9434")]
@@ -1449,6 +1454,7 @@ fn run(cli: Cli) -> Result<()> {
             data_dir,
             listen,
             peers,
+            connect_only,
             rpc,
             rpc_allow_hosts,
             rpc_cors,
@@ -1487,6 +1493,10 @@ fn run(cli: Cli) -> Result<()> {
             }
             let mut config = NodeConfig::new(data_dir, listen.parse()?);
             config.bootstrap = peers.iter().map(|p| p.parse()).collect::<Result<_, _>>()?;
+            config.connect_only = connect_only;
+            if config.connect_only && config.bootstrap.is_empty() {
+                bail!("--connect-only needs at least one --peer to connect to");
+            }
             config.mine_to = mine_to.as_deref().map(StealthAddress::decode).transpose()?;
             // Parsed here, at startup, so a mistyped address cannot be
             // discovered only when the chain reaches activation.

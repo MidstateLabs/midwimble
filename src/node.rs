@@ -143,6 +143,11 @@ pub struct NodeConfig {
     pub data_dir: PathBuf,
     pub listen: Multiaddr,
     pub bootstrap: Vec<Multiaddr>,
+    /// Connect only to the `--peer` addresses: no saved or learned addresses
+    /// are loaded, dialled or saved, peer exchange is not asked for or acted
+    /// on, Kademlia is not joined, and sync sessions start only from a pinned
+    /// peer. For a node that must hear one seed and nothing it might point at.
+    pub connect_only: bool,
     pub mine_to: Option<StealthAddress>,
     /// The `mwpq1…` address rewards pay from `H_PQ` on. `mine_to` is the
     /// legacy payout used below activation; with both set a producer keeps
@@ -214,6 +219,7 @@ impl NodeConfig {
             data_dir: data_dir.into(),
             listen,
             bootstrap: Vec::new(),
+            connect_only: false,
             mine_to: None,
             mine_to_pq: None,
             mining_threads: 0,
@@ -1209,12 +1215,13 @@ impl Node {
     pub async fn new(config: NodeConfig) -> Result<(Node, NodeHandle)> {
         let storage = Storage::open(&config.data_dir)?;
         let keypair = load_or_create_identity(&config.data_dir)?;
-        let mut network = Network::with_data_dir(
+        let mut network = Network::with_data_dir_options(
             keypair.clone(),
             config.listen.clone(),
             config.bootstrap.clone(),
             HashSet::new(),
             Some(&config.data_dir),
+            !config.connect_only,
         )
         .await?;
         if let Some(addr) = &config.public_address {
@@ -1266,7 +1273,14 @@ impl Node {
         let (miner, mined_rx) = Miner::new(config.mining_threads);
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let (cmd_tx, commands) = mpsc::unbounded_channel();
-        let addr_book = AddressBook::new(storage.load_peers()?, &config.bootstrap);
+        let addr_book = AddressBook::new(
+            if config.connect_only {
+                Vec::new()
+            } else {
+                storage.load_peers()?
+            },
+            &config.bootstrap,
+        );
 
         // The PQ set as stored, or an empty one on a chain that has carried no
         // PQ block yet. Its pool verifies against the same context, so a
@@ -1472,8 +1486,10 @@ impl Node {
                 }
                 Some(msg) = self.internal_rx.recv() => self.handle_internal(msg),
                 Some(addrs) = amino_rx => {
-                    for a in addrs {
-                        self.network.dial_addr(&a);
+                    if !self.config.connect_only {
+                        for a in addrs {
+                            self.network.dial_addr(&a);
+                        }
                     }
                 }
                 _ = fast.tick() => {
@@ -1672,7 +1688,9 @@ impl Node {
                 }
             }
         }
-        if self.network.outbound_peer_count() < TARGET_OUTBOUND_PEERS {
+        if !self.config.connect_only
+            && self.network.outbound_peer_count() < TARGET_OUTBOUND_PEERS
+        {
             let network = &self.network;
             let picks = self.addr_book.pick(3, |p| {
                 network.is_connected(p) || network.is_dialing(p) || network.is_banned(p)
@@ -1722,8 +1740,12 @@ impl Node {
     async fn maintenance(&mut self) {
         self.network.gc_stale_light_peers().await;
         self.network.maintain_relays();
-        if let Err(e) = self.storage.save_peers(&self.addr_book.to_save()) {
-            tracing::debug!("Saving address book failed: {}", e);
+        // A `--connect-only` node keeps whatever book its earlier runs left
+        // untouched: it neither loads that book nor saves its empty one back.
+        if !self.config.connect_only {
+            if let Err(e) = self.storage.save_peers(&self.addr_book.to_save()) {
+                tracing::debug!("Saving address book failed: {}", e);
+            }
         }
         if let Some((handle, _)) = &self.amino {
             if self.network.nat_status() != crate::network::NatStatus::Private {
@@ -1735,7 +1757,9 @@ impl Node {
                     .collect();
                 handle.announce(dialable);
             }
-            if self.network.outbound_peer_count() < TARGET_OUTBOUND_PEERS {
+            if !self.config.connect_only
+                && self.network.outbound_peer_count() < TARGET_OUTBOUND_PEERS
+            {
                 handle.discover();
             }
         }
@@ -1935,7 +1959,9 @@ impl Node {
                 // Its address is written down once it identifies as a
                 // midwimble node (`PeerIdentified`), not before.
                 self.network.send(peer, Message::GetState);
-                self.network.send(peer, Message::GetAddr);
+                if !self.config.connect_only {
+                    self.network.send(peer, Message::GetAddr);
+                }
                 self.network.send(peer, Message::GetAnchors);
             }
             NetworkEvent::PeerDisconnected(peer) => {
@@ -1952,12 +1978,15 @@ impl Node {
                 dialled, listening, ..
             } => {
                 // Where this node reached a midwimble peer is proven; where
-                // a peer says it listens is only heard, until dialled.
-                if let Some(a) = dialled {
-                    self.addr_book.proven(&a);
-                }
-                for a in listening {
-                    self.addr_book.heard(&a);
+                // a peer says it listens is only heard, until dialled. A
+                // `--connect-only` node keeps its pinned list and nothing else.
+                if !self.config.connect_only {
+                    if let Some(a) = dialled {
+                        self.addr_book.proven(&a);
+                    }
+                    for a in listening {
+                        self.addr_book.heard(&a);
+                    }
                 }
             }
             NetworkEvent::OutgoingConnectionFailed(addr) => self.addr_book.dial_failed(&addr),
@@ -2045,6 +2074,9 @@ impl Node {
             }
             Message::Addr(addrs) => {
                 self.ack(channel);
+                if self.config.connect_only {
+                    return;
+                }
                 let need = self.network.outbound_peer_count() < TARGET_OUTBOUND_PEERS;
                 for a in addrs.into_iter().take(crate::network::MAX_PEX_ADDRS) {
                     if let Ok(ma) = a.parse::<Multiaddr>() {
@@ -3624,7 +3656,10 @@ impl Node {
             .peer_tips
             .iter()
             .filter(|(p, (_, w))| {
-                *w > ours && connected.contains(*p) && !self.sync_record.barred(p)
+                *w > ours
+                    && connected.contains(*p)
+                    && !self.sync_record.barred(p)
+                    && (!self.config.connect_only || self.addr_book.is_pinned(p))
             })
             .max_by_key(|(p, (_, w))| (self.network.is_outbound(p), *w))
             .map(|(p, (h, w))| (*p, *h, *w));
@@ -4382,7 +4417,10 @@ impl Node {
                 .peer_tips
                 .iter()
                 .filter(|(p, (h, _))| {
-                    *h >= start + count && connected.contains(*p) && !b.excluded.contains(*p)
+                    *h >= start + count
+                        && connected.contains(*p)
+                        && !b.excluded.contains(*p)
+                        && (!self.config.connect_only || self.addr_book.is_pinned(p))
                 })
                 .map(|(p, _)| *p)
                 .collect();
@@ -6219,6 +6257,59 @@ mod liveness_tests {
         node.state = state;
         node.timestamps = vec![node.state.timestamp].into();
         (node, handle)
+    }
+
+    /// `--connect-only` keeps to the `--peer` addresses: saved peers are not
+    /// loaded, peer exchange is neither asked for nor acted on, and the
+    /// picker `poll_peers` dials from hands out nothing else.
+    #[tokio::test]
+    async fn a_connect_only_node_keeps_to_its_pinned_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = PeerId::random();
+        let stale = PeerId::random();
+        let pinned_addr = format!("/ip4/127.0.0.1/tcp/9433/p2p/{pinned}");
+        let stale_addr = format!("/ip4/127.0.0.1/tcp/9434/p2p/{stale}");
+        // A previous run saved a peer; connect-only must not load it.
+        {
+            let data = dir.path().join("node");
+            std::fs::create_dir_all(&data).unwrap();
+            let storage = Storage::open(&data).unwrap();
+            storage
+                .save_peers(std::slice::from_ref(&stale_addr))
+                .unwrap();
+        }
+        let mut config = NodeConfig::new(
+            dir.path().join("node"),
+            "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        );
+        config.poll_interval = Duration::from_secs(60);
+        config.connect_only = true;
+        config.bootstrap = vec![pinned_addr.parse().unwrap()];
+        let (mut node, _handle) = Node::new(config).await.expect("node");
+        assert_eq!(
+            node.addr_book.counts(),
+            (0, 0),
+            "saved peers are not loaded"
+        );
+        assert_eq!(node.addr_book.pinned().len(), 1);
+        assert!(node.addr_book.is_pinned(&pinned));
+        assert!(!node.addr_book.is_pinned(&stale));
+
+        // Peer exchange says nothing is added (or dialled) either.
+        node.handle_message(
+            PeerId::random(),
+            Message::Addr(vec![stale_addr.clone()]),
+            None,
+        );
+        assert_eq!(
+            node.addr_book.counts(),
+            (0, 0),
+            "peer exchange is ignored"
+        );
+        assert!(
+            node.addr_book.pick(3, |_: &PeerId| false).is_empty(),
+            "nothing but the pinned peer can be dialled"
+        );
     }
 
     /// A sync chunk does not take a payload row from another branch for its
