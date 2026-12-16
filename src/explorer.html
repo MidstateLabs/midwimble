@@ -224,6 +224,43 @@ h2 .aside a:hover { color: var(--gold); }
 @media (max-width: 900px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 760px) { .kpi .value { font-size: 22px; } }
 
+/* ---------- turnstile ---------------------------------------------------- */
+.ts-hero { position: relative; overflow: hidden; padding: 20px 22px 18px; }
+.ts-hero::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background:
+    radial-gradient(720px 250px at 6% -10%, color-mix(in srgb, var(--gold) 13%, transparent), transparent 70%),
+    radial-gradient(640px 260px at 98% 16%, color-mix(in srgb, var(--green) 11%, transparent), transparent 72%);
+}
+.ts-hero > * { position: relative; }
+.ts-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.ts-head h1 { margin: 0; font: 700 25px/1.15 var(--sans); letter-spacing: -.028em; }
+.ts-head .ts-lede { color: var(--muted); font-size: 13.5px; max-width: 660px; }
+.ts-pill { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ts-drain { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 22px; align-items: center; }
+.ts-big { font: 700 40px/1 var(--sans); letter-spacing: -.045em; color: var(--green); font-variant-numeric: tabular-nums; }
+.ts-big small { font: 600 12.5px var(--sans); color: var(--muted); letter-spacing: 0; margin-left: 8px; }
+.ts-poolbar { position: relative; height: 28px; margin-top: 10px; border-radius: 999px; background: var(--panel3); border: 1px solid var(--line); overflow: hidden; }
+.ts-poolbar .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; background: linear-gradient(90deg, var(--green), color-mix(in srgb, var(--green) 58%, var(--gold))); transition: width .5s ease; }
+.ts-poolbar .lbl { position: absolute; inset: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; font: 600 10.5px var(--sans); letter-spacing: .07em; text-transform: uppercase; }
+.ts-poolbar .lbl span { background: color-mix(in srgb, var(--panel) 76%, transparent); padding: 1px 7px; border-radius: 5px; }
+.ts-scale { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 11.5px; margin-top: 7px; }
+.ts-scale b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.ts-horizon { padding: 2px 18px 8px; }
+.ts-horizon .track { position: relative; height: 8px; border-radius: 999px; background: var(--panel3); border: 1px solid var(--line); }
+.ts-horizon .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; background: linear-gradient(90deg, var(--gold), color-mix(in srgb, var(--gold) 55%, var(--green))); opacity: .85; }
+.ts-horizon .mark { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--text); border-radius: 1px; }
+.ts-horizon .lbl { display: flex; justify-content: space-between; gap: 10px; color: var(--muted); font-size: 11px; margin-top: 5px; }
+.ts-count { text-align: right; }
+.ts-count .k { color: var(--muted); font: 600 10px var(--sans); letter-spacing: .12em; text-transform: uppercase; }
+.ts-count .n { font: 700 27px/1.1 var(--sans); letter-spacing: -.03em; color: var(--gold); font-variant-numeric: tabular-nums; }
+.ts-count .d { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+.ts-mini { width: 88px; }
+.ts-mini .meter { margin-top: 0; height: 6px; }
+.ts-mini .meter.hot span { background: linear-gradient(90deg, var(--amber), var(--fire)); }
+.ts-gap { color: var(--amber); }
+@media (max-width: 760px) { .ts-drain { grid-template-columns: 1fr; } .ts-count { text-align: left; } }
+
 /* ---------- conveyor ----------------------------------------------------- */
 .hero { padding: 18px 18px 16px; }
 .hero-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
@@ -537,6 +574,7 @@ footer a:hover { color: var(--gold); }
       <a href="#/blocks">Blocks</a>
       <a href="#/bonds">Bonds</a>
       <a href="#/burn">Burn</a>
+      <a href="#/turnstile">Turnstile</a>
       <a href="#/mempool">Mempool</a>
       <a href="#/charts">Charts</a>
       <a href="#/privacy">Privacy</a>
@@ -646,6 +684,11 @@ function coinShort(units) {
   const whole = units / COIN;
   if (Math.abs(whole) >= 1000) return Math.round(whole).toLocaleString() + " MDW";
   return whole.toLocaleString(undefined, { maximumFractionDigits: 4 }) + " MDW";
+}
+// Two decimals: the pool figures are large, and rounding them to whole MDW is
+// how a 15,246 MDW cap came to be read as a 12,704 MDW supply.
+function coin2(units) {
+  return (units / COIN).toLocaleString(undefined, { maximumFractionDigits: 2 }) + " MDW";
 }
 function dur(s) {
   if (s == null) return "\u2014";
@@ -875,7 +918,7 @@ function lineChart(host, opts = {}) {
   const crossLine = svg("line", { y1: m.t, y2: m.t + ph, stroke: COL().gold, "stroke-width": 1, "stroke-dasharray": "3 3", opacity: .8 });
   cross.appendChild(crossLine);
   const dots = series.map(se => {
-    const c = svg("circle", { r: mini ? 2.5 : 4, fill: COL().panel, stroke: se.colour, "stroke-width": 2 });
+    const c = svg("circle", { r: se.noDot ? 0 : (mini ? 2.5 : 4), fill: COL().panel, stroke: se.colour, "stroke-width": 2 });
     cross.appendChild(c);
     return c;
   });
@@ -1383,7 +1426,7 @@ function pqStrip(s, net) {
           h("div", { class: "pqcell" }, h("div", { class: "k" }, "pq utxos"), h("div", { class: "v" }, num(pq.utxos || 0))),
           h("div", { class: "pqcell" }, h("div", { class: "k" }, "pq mempool"), h("div", { class: "v" }, num(pq.mempool_count || 0))),
           h("div", { class: "pqcell" }, h("div", { class: "k" }, "pq peers"), h("div", { class: "v" }, num(pq.peers || 0))),
-          h("div", { class: "pqcell" }, h("div", { class: "k" }, "legacy pool left"), h("div", { class: "v" }, coinShort(net.legacy_pool_remaining || 0))))));
+          h("div", { class: "pqcell" }, h("div", { class: "k" }, "legacy pool"), h("div", { class: "v" }, coin2(net.legacy_pool || 0))))));
   }
   const remaining = Math.max(0, hPq - height);
   const progress = hPq ? Math.min(1, height / hPq) : 0;
@@ -2381,8 +2424,8 @@ async function networkPage() {
       h("div", { class: "grid four" },
         stat("H_PQ", num(n.h_pq), n.pq_active ? "activated" : "activation height"),
         stat("H_SUNSET", num(n.h_sunset), "legacy pool sealed"),
-        stat("legacy pool left", coinShort(n.legacy_pool_remaining || 0), "burnable into the PQ set"),
-        stat("burn cap", coinShort(n.max_burn_per_block || 0), "per block"),
+        stat("legacy pool left", coin2(n.legacy_pool || 0), "coins still in legacy outputs"),
+        stat("burn cap", coinShort(n.max_burn_per_block || 0), "per block \u00b7 " + coin2(n.legacy_pool_remaining || 0) + " budget left"),
         stat("PQ set height", num(pq.height || 0), "this node's view"),
         stat("PQ mempool", num(pq.mempool_count || 0), num(pq.mempool_bytes || 0) + " bytes"),
         stat("PQ state", pq.ready === false ? tag("warn", "out of step") : tag("ok", "in step"), pq.error || "no error"),
@@ -2390,7 +2433,9 @@ async function networkPage() {
       pq.error ? h("div", { class: "callout", style: "margin:14px 18px" }, "PQ work is refused while this node's set is out of step: ", h("b", null, pq.error)) : null,
       h("div", { class: "note" }, "From ", h("b", null, num(n.h_pq)), " the legacy pool is exit-only and rewards are minted into the PQ set; at ",
         h("b", null, num(n.h_sunset)), " it is sealed. The two caps bound what a curve break could burn: ",
-        coinShort(n.max_burn_per_block || 0), " a block, and no more than the pool's opening balance in total.")),
+        coinShort(n.max_burn_per_block || 0), " a block, and no more than the pool's opening balance in total."),
+      h("div", { class: "note", style: "border-top:0" }, "The pool draining block by block, burn pressure against the cap and every recent migration: ",
+        h("a", { href: "#/turnstile" }, "Turnstile \u2192"))),
     section("Dandelion++", "as this node would route a transaction right now", dandelionDiagram(d)),
     section("Peers", num(peers.length) + " connected", peerMap(n),
       peers.length ? table(["peer id", "direction", "transport", "address"], peerRows) : h("div", { class: "empty" }, "no peers connected")),
@@ -2403,6 +2448,191 @@ async function networkPage() {
       ["anyone reading this page", ["peer ids", "directions", "transports"], ["peer addresses"]],
     ]), h("div", { class: "note" }, "Timing is the real limit: enough well-connected nodes can still guess an origin. Dandelion++ raises the cost of that guess; it does not remove it.")));
   schedule(networkPage, 15000);
+}
+
+// ---------- turnstile ------------------------------------------------------
+// Burn volume against the 100 MDW per-block cap. Bars are the busiest block in
+// each bucket, so a saturated block reaches the dashed line; the tooltip has
+// the bucket's total and average.
+function burnPressureChart(host, t) {
+  const box = h("div", { class: "chartbox" });
+  const pts = t.series || [];
+  if (!pts.length) {
+    host.appendChild(h("div", { class: "empty" }, t.active ? "no post-activation blocks indexed yet" : "the turnstile opens at block " + num(t.h_pq)));
+    return box;
+  }
+  const cap = t.burn_cap_per_block || 1;
+  const W = 860, H = 230, m = { l: 54, r: 16, t: 14, b: 30 };
+  const pw = W - m.l - m.r, ph = H - m.t - m.b;
+  const vals = pts.map(p => Math.max(p.max_block_burned || 0, Math.round((p.block_burned || 0) / Math.max(1, p.blocks || 1))));
+  const y1 = Math.max(cap, ...vals, 1);
+  const Y = v => m.t + ph - (v / y1) * ph;
+  const s = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "burn volume per block against the 100 MDW cap" });
+  niceTicks(0, y1, 4).forEach(v => {
+    const y = Y(v);
+    s.appendChild(svg("line", { x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: COL().line, "stroke-width": 1, "stroke-dasharray": v === 0 ? null : "2 5", opacity: .75 }));
+    s.appendChild(svgText(m.l - 9, y + 3.5, num(Math.round(v / COIN)), COL().muted, 10, "end"));
+  });
+  const bw = pw / pts.length, w = Math.min(26, bw * 0.7);
+  const step = Math.max(1, Math.ceil(pts.length / 7));
+  const tip = tooltipEl(box);
+  pts.forEach((p, i) => {
+    const v = vals[i];
+    const saturated = (p.max_block_burned || 0) >= cap;
+    s.appendChild(svg("rect", {
+      x: m.l + i * bw + (bw - w) / 2, y: Y(v), width: w, height: Math.max(0.5, Y(0) - Y(v)),
+      fill: saturated ? COL().fire : COL().green, opacity: .9, rx: Math.min(2, w / 3),
+    }));
+    if (i % step === 0 || i === pts.length - 1) {
+      s.appendChild(svgText(m.l + i * bw + bw / 2, H - 9, num(p.height), COL().muted, 10, "middle"));
+    }
+    const hit = svg("rect", { x: m.l + i * bw, y: m.t, width: bw, height: ph, fill: "transparent", style: "cursor:crosshair" });
+    hit.addEventListener("pointerenter", ev => {
+      const rect = s.getBoundingClientRect();
+      tip.replaceChildren(tipRows([
+        ["blocks", num(p.height) + (p.height_end != null && p.height_end !== p.height ? "\u2013" + num(p.height_end) : "")],
+        ["burned", coins(p.block_burned)],
+        ["busiest block", coins(p.max_block_burned) + " (" + ((p.max_block_burned || 0) * 100 / cap).toFixed(1) + "% of cap)"],
+        ["average", coins(Math.round((p.block_burned || 0) / Math.max(1, p.blocks || 1)))],
+      ]));
+      tip.classList.add("on");
+      placeTip(box, tip, ((m.l + i * bw + bw / 2) / W) * rect.width, ev.clientY - rect.top);
+    });
+    hit.addEventListener("pointerleave", () => tip.classList.remove("on"));
+    s.appendChild(hit);
+  });
+  s.appendChild(svg("line", { x1: m.l, x2: W - m.r, y1: Y(cap), y2: Y(cap), stroke: COL().fire, "stroke-width": 1.5, "stroke-dasharray": "6 5" }));
+  s.appendChild(svgText(W - m.r, Y(cap) - 6, coinShort(cap) + " / block cap", COL().fire, 10, "end", 600));
+  box.appendChild(s);
+  host.appendChild(box);
+  return box;
+}
+
+async function turnstilePage() {
+  const t = await get("/explorer/turnstile");
+  const p = t.pool || {};
+  const drained = p.drained_pct || 0;
+  const poolPct = Math.max(0, Math.min(100, drained));
+  const capGap = Math.max(0, (p.opening_cap || 0) - (p.opening || 0));
+  const status = t.sealed ? tag("legacy", "SEALED") : t.active ? tag("pq", "\u25cf LACT+ ACTIVE") : tag("gold", "SCHEDULED");
+  const sunsetIn = t.blocks_to_sunset != null ? num(t.blocks_to_sunset) + " blocks" : "\u2014";
+  const sunsetWhen = t.sunset_eta_secs != null ? dur(t.sunset_eta_secs) : "\u2014";
+
+  const hero = h("section", null, h("div", { class: "ts-hero" },
+    h("div", { class: "ts-head" },
+      h("h1", null, "Turnstile"),
+      h("span", { class: "ts-lede" }, "The legacy pool is exit-only from block " + num(t.h_pq) + ": value can leave it one burn at a time, and nothing can move inside it. Every burn mints the same value into the post-quantum set."),
+      h("div", { class: "ts-pill" }, status, tag("gold", drained.toFixed(2) + "% migrated"))),
+    h("div", { class: "ts-drain" },
+      h("div", null,
+        h("div", { class: "ts-big" }, drained.toFixed(2) + "%", h("small", null, "of the real legacy supply has migrated")),
+        h("div", { class: "ts-poolbar", title: "Actual legacy supply: migrated vs remaining" },
+          h("div", { class: "fill", style: "width:" + poolPct + "%" }),
+          h("div", { class: "lbl" },
+            h("span", null, coin2(p.migrated || 0) + " migrated"),
+            h("span", null, coin2(p.remaining || 0) + " left"))),
+        h("div", { class: "ts-scale" },
+          h("span", null, "opening supply ", h("b", null, coin2(p.opening || 0)), " at block " + num(t.h_pq)),
+          h("span", null, "still in legacy outputs ", h("b", null, coin2(p.remaining || 0)))),
+        h("div", { class: "ts-scale" },
+          h("span", null, "consensus cap left ", h("b", null, coin2(p.remaining_cap || 0)), " of ", h("b", null, coin2(p.opening_cap || 0)), " schedule ceiling"),
+          capGap > 0 ? h("span", { class: "ts-gap" }, "cap exceeds real supply by " + coin2(capGap) + ": the pre-activation per-bond taper never minted it") : null)),
+      h("div", { class: "ts-count" },
+        h("div", { class: "k" }, "until the pool seals"),
+        h("div", { class: "n" }, sunsetIn),
+        h("div", { class: "d" }, "\u2248 " + sunsetWhen + " at 60 s blocks"),
+        h("div", { class: "d" }, "block " + num(t.h_sunset) + " \u00b7 " + utc(t.estimated_sunset_at)),
+        h("div", { class: "d" }, "24h burn " + coinShort(p.burn_24h || 0) + " \u00b7 drain " + (p.days_to_drain != null ? dur(p.days_to_drain * 86400) : "\u2014"))))));
+
+  const kpis = h("div", { class: "kpis" },
+    kpi("opening legacy supply", coin2(p.opening || 0), "minted before block " + num(t.h_pq), { accent: true }),
+    kpi("migrated to PQ", coin2(p.migrated || 0), drained.toFixed(2) + "% of the pool"),
+    kpi("legacy supply remaining", coin2(p.remaining || 0), "still in legacy outputs"),
+    kpi("consensus cap remaining", coin2(p.remaining_cap || 0), "of " + coin2(p.opening_cap || 0) + " schedule ceiling", { small: true }),
+    kpi("burn cap", coinShort(t.burn_cap_per_block || 0), "per block"),
+    kpi("24h burn rate", coin2(p.burn_24h || 0), num(p.blocks_24h || 0) + " blocks \u00b7 drain in " + (p.days_to_drain != null ? dur(p.days_to_drain * 86400) : "\u2014")),
+    kpi("PQ UTXOs", num(t.pq_utxos || 0), "in this node's set"),
+    kpi("PQ mempool", num(t.pq_mempool_count || 0), num(t.pq_mempool_bytes || 0) + " bytes"),
+    kpi("finality floor", t.finality_floor != null ? num(t.finality_floor) : "\u2014", "finalized checkpoint"));
+
+  // The pool chart is driven by the actual legacy supply, not the cap: the cap
+  // includes what the taper never minted, so a chart of it could never reach
+  // zero and would overstate what is left.
+  const pts = (t.series || []).slice();
+  const chartHost = h("div");
+  let chartBody;
+  if (pts.length) {
+    const toMdw = u => (u || 0) / COIN;
+    const xOf = s => s.height_end != null ? s.height_end : s.height;
+    const remaining = pts.map(s => ({ x: xOf(s), y: toMdw(s.legacy_pool_remaining) }));
+    const migrated = pts.map(s => ({ x: xOf(s), y: toMdw(s.cumulative_migrated) }));
+    const pqsup = pts.map(s => ({ x: xOf(s), y: toMdw(s.pq_supply) }));
+    const series = [
+      { name: "legacy pool", colour: COL().amber, values: remaining, fill: true, width: 2.6 },
+      { name: "migrated to PQ", colour: COL().green, values: migrated, fill: true, width: 2.6 },
+      { name: "PQ supply", colour: COL().gold, values: pqsup, dash: "5 4", width: 1.6, opacity: .9 },
+    ];
+    lineChart(chartHost, {
+      height: 300, yZero: true, series,
+      xFmt: v => num(Math.round(v)), yFmt: v => num(Math.round(v)) + " MDW",
+      ariaLabel: "the legacy pool draining as value migrates into the PQ set",
+      tip: (i, p0) => {
+        const s = pts[Math.min(i, pts.length - 1)];
+        return [
+          ["blocks", num(s.height) + (s.height_end != null && s.height_end !== s.height ? "\u2013" + num(s.height_end) : "")],
+          ["time", utc(s.timestamp)],
+          ["legacy remaining", coins(s.legacy_pool_remaining)],
+          ["migrated", coins(s.cumulative_migrated)],
+          ["drained", ((s.cumulative_migrated || 0) * 100 / Math.max(1, p.opening)).toFixed(2) + "%"],
+          ["burned in bucket", coins(s.block_burned)],
+        ];
+      },
+    });
+    chartBody = [
+      h("div", { class: "chart" }, h("div", { class: "k" }, "MDW \u00b7 remaining vs migrated, from block " + num(t.h_pq) + " to the tip"), chartHost),
+      h("div", { class: "ts-horizon" },
+        h("div", { class: "track" },
+          h("div", { class: "fill", style: "width:" + Math.max(0, Math.min(100, ((t.height - t.h_pq) * 100) / Math.max(1, t.h_sunset - t.h_pq))) + "%" }),
+          h("div", { class: "mark", style: "left:" + Math.max(0, Math.min(100, ((t.height - t.h_pq) * 100) / Math.max(1, t.h_sunset - t.h_pq))) + "%" })),
+        h("div", { class: "lbl" },
+          h("span", null, num(t.h_pq) + " \u00b7 exit-only"),
+          h("span", null, "tip " + num(t.height)),
+          h("span", null, num(t.h_sunset) + " \u00b7 sealed"))),
+      h("div", { class: "legend", style: "padding:0 18px 12px" },
+        h("span", null, h("i", { style: "background:" + COL().amber }), "legacy pool remaining"),
+        h("span", null, h("i", { style: "background:" + COL().green }), "migrated to PQ"),
+        h("span", null, h("i", { style: "background:" + COL().gold }), "PQ supply")),
+    ];
+  } else {
+    chartBody = [h("div", { class: "empty" }, "No post-activation blocks indexed yet: the series starts at block " + num(t.h_pq) + ".")];
+  }
+
+  const pressureHost = h("div");
+  burnPressureChart(pressureHost, t);
+
+  const recent = t.recent || [];
+  const recentBody = recent.length
+    ? table(["height", "burned", "cap used", "mints", "when"], recent.map(r => [
+        link("block", r.height, num(r.height)),
+        coinShort(r.burned),
+        h("div", { class: "ts-mini" }, meter(Math.min(1, (r.cap_pct || 0) / 100), (r.cap_pct || 0) >= 100)),
+        num(r.tx_count),
+        agoEl(r.timestamp),
+      ]), [1, 3], recent.map(r => "#/block/" + r.height))
+    : h("div", { class: "empty" }, "No migration has burned anything yet.");
+
+  view.replaceChildren(
+    h("div", { class: "title" }, h("h1", null, "Turnstile"),
+      h("span", { class: "dim" }, "block " + num(t.h_pq) + " \u2192 " + num(t.h_sunset) + " \u00b7 " + num(t.index ? t.index.rows : 0) + " indexed blocks" + (t.index && !t.index.complete ? " \u00b7 partial index (pruned below " + num(t.index.pruned_below) + ")" : ""))),
+    hero,
+    kpis,
+    section("The legacy pool being eaten", "block " + num(t.h_pq) + " \u2192 tip", ...chartBody),
+    section("Burn cap pressure", coinShort(t.burn_cap_per_block || 0) + " a block",
+      h("div", { class: "chart" }, h("div", { class: "k" }, "busiest block per bucket, against the dashed cap"), pressureHost),
+      h("div", { class: "note" }, "Bars are the busiest single block in each bucket, so a saturated block reaches the dashed line. A block may burn at most " + coinShort(t.burn_cap_per_block || 0) + "; the tooltip gives the bucket's total and average.")),
+    section("Recent migrations", num(recent.length) + " blocks with burns", recentBody),
+    h("div", { class: "note" }, "Read from this node's stored headers and PQ payloads. Mints in a valid post-fork block name burns of the same value, so a block's burned figure is its mint total. The consensus cap counts the emission schedule, not what was minted: the per-bond taper withheld part of it before activation, which is the gap between the cap and the real supply."));
+  schedule(turnstilePage, 20000);
 }
 
 async function anchorsPage() {
@@ -2662,6 +2892,7 @@ const routes = [
   [/^#\/kernel\/([0-9a-fA-F]{64})$/, kernelPage],
   [/^#\/bonds$/, bondsPage],
   [/^#\/burn$/, burnPage],
+  [/^#\/turnstile$/, turnstilePage],
   [/^#\/charts$/, chartsPage],
   [/^#\/privacy$/, privacyPage],
   [/^#\/network$/, networkPage],

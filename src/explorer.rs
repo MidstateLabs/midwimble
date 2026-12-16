@@ -13,6 +13,7 @@
 //! aggregation removes.
 
 pub mod burn;
+pub mod turnstile;
 
 use crate::core::bond::{next_bonds_in_use, next_signer_cap, CAP_WINDOW};
 use crate::core::lact::ledger::output_outpoint;
@@ -90,6 +91,8 @@ pub struct ExplorerIndex {
     /// itself level with the chain from block records alone, so it shares
     /// this index's lock but none of its bookkeeping.
     burn: burn::BurnIndex,
+    /// The turnstile tracker's rows and report (`explorer::turnstile`).
+    turnstile: turnstile::TurnstileIndex,
 }
 
 fn body_outputs(b: &Batch) -> impl Iterator<Item = &Output> {
@@ -1155,6 +1158,13 @@ pub async fn network(AxState(node): AxState<NodeHandle>) -> Json<Value> {
     let state = node.state();
     let pq = node.lact_view();
     let finality = node.storage().finality().ok();
+    // The legacy pool the tile shows is the real one: what the schedule
+    // minted through the fork, less what burned through the turnstile. The
+    // consensus ceiling (`state.legacy_pool_remaining`) stays published beside
+    // it as the burn budget, labelled as a cap.
+    let opening_cap = crate::core::turnstile::Turnstile::default().pool_at_activation();
+    let legacy_burned = opening_cap.saturating_sub(state.legacy_pool_remaining);
+    let legacy_pool = state.supply.saturating_sub(legacy_burned);
     let d = &info.dandelion;
     let peers: Vec<Value> = info
         .peer_details
@@ -1180,7 +1190,18 @@ pub async fn network(AxState(node): AxState<NodeHandle>) -> Json<Value> {
         "h_sunset": H_SUNSET,
         "pq_active": state.height >= H_PQ,
         "pq_sealed": state.height >= H_SUNSET,
+        // Both pools, because one word for two numbers is what made this tile
+        // read 15,246 MDW beside a 12,704 MDW supply:
+        // - `legacy_pool_remaining` is the consensus burn ceiling left
+        //   (`issued_before(H_PQ)` less burned). It is NOT coins in wallets.
+        // - `legacy_pool` is what is actually left in legacy outputs: the
+        //   supply the schedule minted (frozen at H_PQ) less what burned.
         "legacy_pool_remaining": state.legacy_pool_remaining,
+        "legacy_pool": legacy_pool,
+        "legacy_pool_opening": state.supply,
+        "legacy_pool_burned": legacy_burned,
+        "legacy_pool_cap_opening": opening_cap,
+        "supply": state.supply,
         "max_burn_per_block": MAX_TURNSTILE_BURN_PER_BLOCK,
         // The PQ set as this node holds it: what a reader needs to tell an
         // activated chain with no PQ traffic from one that has some.
@@ -1453,6 +1474,7 @@ pub async fn api() -> Json<Value> {
             "GET /explorer/bonds": "Every registered bond with its fork-choice window share",
             "GET /explorer/bond/{id}": "One bond: terms, quota, blocks signed, burn figures",
             "GET /explorer/burn": "Burn tracker: over-cap taper totals over time and per bond",
+            "GET /explorer/turnstile": "Turnstile: legacy pool drain, per-block burn pressure and recent migrations, cached per tip",
             "GET /explorer/mempool": "Mempool transactions, highest fee rate first",
             "GET /explorer/network": "This node's view of the network",
             "GET /explorer/search/{q}": "What a search term names: height, hash, commitment, kernel or bond",
