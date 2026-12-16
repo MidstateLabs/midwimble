@@ -50,15 +50,14 @@
 //!
 //! Coin creation needs unpredictable masks, and the engine's [`RngCore`] trait
 //! exists so the caller supplies them. [`LactWallet::build_transfer`] uses
-//! [`SystemRng`], which reads the operating system's `/dev/urandom`;
-//! [`LactWallet::build_transfer_with_rng`] takes any generator, for a test or a
-//! hardware signer. The wallet never derives masks from the master seed: doing
-//! so would make a restored wallet rebuild the same commitments for the same
-//! amounts, and equal commitments across two payments would reveal that the
-//! amounts are equal.
+//! [`SystemRng`], the operating system's generator (rand's `OsRng`, drawn
+//! through `getrandom`); [`LactWallet::build_transfer_with_rng`] takes any
+//! generator, for a test or a hardware signer. The wallet never derives masks
+//! from the master seed: doing so would make a restored wallet rebuild the same
+//! commitments for the same amounts, and equal commitments across two payments
+//! would reveal that the amounts are equal.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 
 use crate::core::lact::coin::{Coin, LactContext, Opening};
 use crate::core::lact::ledger::output_outpoint;
@@ -106,18 +105,20 @@ pub struct ScanReport {
 /// dependency on an RNG crate: the module's contract is that a caller supplies
 /// randomness through [`RngCore`], and this is the caller.
 ///
-/// # Preconditions
-/// - `/dev/urandom` exists and is readable. A host without it cannot build
-///   transactions by this route; use [`LactWallet::build_transfer_with_rng`]
-///   with a real generator instead.
+/// # Postconditions
+/// - Every byte of `dst` comes from the operating system's generator, drawn
+///   through `getrandom` (rand's `OsRng`): no file is opened, so a process at
+///   its descriptor limit cannot fail here with `EMFILE`.
+/// - Panics only when the operating system has no usable entropy source at all
+///   (a kernel without `getrandom` and without `/dev/urandom`), which is not a
+///   resource error any caller could recover from — and never because a
+///   descriptor could not be spared for `/dev/urandom`, which is what killed a
+///   v2.1.3 node (`TooManyOpenFiles` in this function).
 pub struct SystemRng;
 
 impl RngCore for SystemRng {
     fn fill_bytes(&mut self, dst: &mut [u8]) {
-        let mut f = std::fs::File::open("/dev/urandom")
-            .expect("a host without /dev/urandom cannot build transactions");
-        f.read_exact(dst)
-            .expect("reading /dev/urandom must not fail");
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, dst);
     }
 }
 

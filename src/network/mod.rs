@@ -70,6 +70,31 @@ const IDENTIFY_PROTOCOL: &str = "/midwimble/id/1.0.0";
 const MAX_INBOUND_PEERS: usize = 200;
 const MAX_PEERS_PER_SUBNET: usize = 4;
 
+// ── Descriptor budget ───────────────────────────────────────────────────────
+//
+// Every pending and established libp2p connection holds a socket, and with the
+// `webrtc` feature each WebRTC one holds a second socket: webrtc-ice opens a
+// UDP socket for its opportunistic mDNS listener for the life of each
+// connection (libp2p-webrtc's `SettingEngine` leaves `MulticastDnsMode` at its
+// `QueryOnly` default). The swarm's own limits are therefore part of the
+// process's file-descriptor budget, not just its bandwidth budget: at the old
+// 500 pending / 800 established / 20 per peer, a connection flood could take
+// the node past a 1,024-descriptor limit before the behaviour refused anything,
+// and every later `open` in the process failed with `EMFILE` — a v2.1.3 node
+// died that way when its miner opened `/dev/urandom` for a template.
+//
+// The three caps below plus [`MAX_LIGHT_PEERS`] (500 × 2 descriptors, the web
+// wallets' allowance) stay under a 4,096-descriptor floor. That floor is what a
+// node should be run with (`LimitNOFILE=4096` in a unit file, or the systemd
+// default once `DefaultLimitNOFILE` is set); the 1,024 default is not enough
+// for a public node that accepts WebRTC wallets.
+const MAX_CONNECTIONS_PER_PEER: u32 = 8;
+const MAX_PENDING_INCOMING: u32 = 128;
+/// Above [`MAX_INBOUND_PEERS`]: the app refuses the 201st peer after its
+/// handshake completes, so a few in handshake may still be in flight.
+const MAX_INBOUND_ESTABLISHED: u32 = 256;
+const MAX_OUTBOUND_ESTABLISHED: u32 = 64;
+
 // ── Light client protection (midstate) ──────────────────────────────────────
 
 const MAX_LIGHT_PEERS: usize = 500;
@@ -328,10 +353,10 @@ fn make_behaviour(key: &Keypair, relay_client: relay::client::Behaviour) -> Midw
     );
 
     let limits = libp2p::connection_limits::ConnectionLimits::default()
-        .with_max_established_per_peer(Some(20))
-        .with_max_pending_incoming(Some(500))
-        .with_max_established_incoming(Some(800))
-        .with_max_established_outgoing(Some(200));
+        .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER))
+        .with_max_pending_incoming(Some(MAX_PENDING_INCOMING))
+        .with_max_established_incoming(Some(MAX_INBOUND_ESTABLISHED))
+        .with_max_established_outgoing(Some(MAX_OUTBOUND_ESTABLISHED));
 
     MidwimbleBehaviour {
         rr,
