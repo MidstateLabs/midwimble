@@ -1128,6 +1128,22 @@ pub const MAX_LACT_TX_BYTES: u64 = 200_000;
 /// byte of the payload rather than after doing the work.
 pub const MAX_LACT_BLOCK_BYTES: u64 = 400_000;
 
+/// Largest serialized PQ block a submit path will take, in bytes.
+///
+/// This bounds the whole envelope [`LactBatch::to_bytes`] produces — the legacy
+/// block, the transaction count, and every length-framed PQ transaction — and
+/// it is what `/lact/submit` checks before it decodes a block.
+///
+/// [`MAX_LACT_BLOCK_BYTES`] bounds only the PQ transactions, and
+/// [`MAX_BLOCK_WEIGHT`] bounds the legacy half by *weight*, which is not a byte
+/// count: an output weighs 21 and serializes to hundreds of bytes, and a
+/// relayed midstate header weighs 4 and serializes to 144. A producer that
+/// fills the PQ budget while its legacy half is also large therefore writes a
+/// block that no node accepts — a v2.1.3 merge-mine template serialized to
+/// 486,215 bytes against this cap. Templates are trimmed to it in
+/// [`crate::core::template::BlockTemplate::with_lact`].
+pub const MAX_LACT_SUBMIT_BYTES: u64 = MAX_LACT_BLOCK_BYTES + MAX_BLOCK_WEIGHT;
+
 /// Commitment to a block's PQ transactions, or `None` for none.
 ///
 /// Each transaction is identified by [`LactTx::id`] — SHAKE256 over its
@@ -1244,6 +1260,26 @@ impl LactBatch {
             out.extend_from_slice(&bytes);
         }
         Ok(out)
+    }
+
+    /// The exact length [`LactBatch::to_bytes`] produces for `batch` and `txs`,
+    /// without materializing the envelope.
+    ///
+    /// Exists so a producer can hold a block to
+    /// [`MAX_LACT_SUBMIT_BYTES`] — the cap `/lact/submit` and the relay paths
+    /// check — while it is still assembling one. Every part of the envelope is
+    /// counted: the legacy block's bincode bytes, the u32 transaction count and
+    /// each transaction's u32 length prefix.
+    ///
+    /// # Postconditions
+    /// - `Ok(n)` where `n` is the byte length of the envelope `to_bytes` would
+    ///   write for the same pair, and `Err` only where that call fails.
+    pub fn serialized_len(batch: &Batch, txs: &[LactTx]) -> anyhow::Result<u64> {
+        let mut total = bincode::serialized_size(batch)?.saturating_add(4);
+        for tx in txs {
+            total = total.saturating_add(4 + tx.to_bytes()?.len() as u64);
+        }
+        Ok(total)
     }
 
     /// Decodes [`LactBatch::to_bytes`].

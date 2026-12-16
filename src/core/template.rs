@@ -13,7 +13,7 @@ use super::bond::{
 use super::extension::create_extension_at;
 use super::lact::coin::Coin;
 use super::lact::stealth::PqAddress;
-use super::lact::tx::{LactTx, PayRef};
+use super::lact::tx::{LactKind, LactTx, PayRef};
 use super::lact::{LactContext, RngCore};
 use super::mw::{build_coinbase_with, PayoutReceipt, StealthAddress, Transaction};
 use super::relay::{
@@ -119,14 +119,19 @@ impl BlockTemplate {
     /// - Otherwise `mining_hash` folds [`lact_root`] into the post-transaction
     ///   midstate exactly as [`fold_block_pq`] does at validation, and the
     ///   payload is held for [`BlockTemplate::seal_lact`].
+    /// - The payload is trimmed (see [`fit_payload`]) so that the serialized
+    ///   block is within [`MAX_LACT_SUBMIT_BYTES`]: a template that fills the PQ
+    ///   byte budget beside a large legacy half would otherwise be a block no
+    ///   node accepts.
     /// - `Err` if the payload breaks `validate_lact_contents_with_burns` for this
-    ///   height, or a transaction cannot be encoded; the template is consumed
-    ///   either way.
+    ///   height, if not even a coinbase fits under the cap, or if a transaction
+    ///   cannot be encoded; the template is consumed either way.
     pub fn with_lact(mut self, txs: Vec<LactTx>) -> Result<BlockTemplate> {
         if txs.is_empty() {
             self.lact_txs = Vec::new();
             return Ok(self);
         }
+        let txs = fit_payload(&self.batch, txs)?;
         // The template's own legacy body may carry a burn the payload mints
         // against, so the cap is checked with the burns this body holds.
         let burns = crate::core::lact::burn::burns_in(&self.batch)?;
@@ -159,6 +164,42 @@ impl BlockTemplate {
             batch: self.mine_blocking(),
             txs: self.lact_txs.clone(),
         }
+    }
+}
+
+/// `txs`, less whatever the block's serialized envelope cannot hold.
+///
+/// A PQ block is submitted, relayed and stored as one [`LactBatch::to_bytes`]
+/// envelope, and every path that takes one bounds it by
+/// [`MAX_LACT_SUBMIT_BYTES`] (`/lact/submit` decodes nothing larger). The PQ
+/// budget [`MAX_LACT_BLOCK_BYTES`] counts only the transactions, so it is not a
+/// bound on the block: a legacy half that serializes larger than
+/// [`MAX_BLOCK_WEIGHT`] bytes — a relayed midstate header is 144 bytes for its
+/// 4 units of weight — leaves less room than the PQ budget assumes.
+///
+/// # Postconditions
+/// - `Ok(txs)` unchanged when the envelope already fits.
+/// - Otherwise [`LactKind::Transfer`]s are dropped from the back, one at a
+///   time, until it does. The coinbase and every [`LactKind::Mint`] stay: a
+///   burn in the body is only valid in a block whose payload mints it, and the
+///   coinbase is what makes the block PQ. Dropped transfers are not consumed
+///   anywhere — the pool keeps them — so they wait for a later block instead of
+///   making this template invalid.
+/// - `Err` when even the coinbase and mints do not fit: no payload can make
+///   this block acceptable.
+fn fit_payload(batch: &Batch, mut txs: Vec<LactTx>) -> Result<Vec<LactTx>> {
+    loop {
+        let len = LactBatch::serialized_len(batch, &txs)?;
+        if len <= MAX_LACT_SUBMIT_BYTES {
+            return Ok(txs);
+        }
+        let Some(pos) = txs.iter().rposition(|tx| tx.kind == LactKind::Transfer) else {
+            bail!(
+                "no PQ block can be built on this body: its legacy half plus the coinbase and \
+                 mints serialize to {len} bytes, over the {MAX_LACT_SUBMIT_BYTES} a block may be"
+            );
+        };
+        txs.remove(pos);
     }
 }
 
@@ -976,7 +1017,7 @@ mod lact_template_tests {
     use super::*;
     use crate::core::lact::coin::{Coin, LactContext};
     use crate::core::lact::stealth::{MasterSeed, PqAddress};
-    use crate::core::lact::tx::{LactTx, PayRef};
+    use crate::core::lact::tx::{LactTx, PayRef, SpendRef};
     use crate::core::lact::RngCore;
 
     /// SplitMix64, for a reproducible payload.
@@ -1121,6 +1162,182 @@ mod lact_template_tests {
         let tx = pq_coinbase(&ctx, 1_000, &mut rng);
         let err = at_zero.with_lact(vec![tx]).expect_err("no PQ at genesis");
         assert!(format!("{err}").contains("genesis carries no PQ"), "{err}");
+    }
+
+    /// A 2-in/2-out transfer: the largest transaction shape the envelope can
+    /// express (150,611 bytes).
+    fn big_transfer(ctx: &LactContext, rng: &mut TestRng) -> LactTx {
+        let key = MasterSeed::from_bytes([2u8; 32]).spend_key();
+        let pk = key.verifying_key();
+        let (a, oa) = Coin::create(ctx, 300_000, rng).expect("coin");
+        let (b, ob) = Coin::create(ctx, 200_000, rng).expect("coin");
+        let (c, oc) = Coin::create(ctx, 300_000, rng).expect("coin");
+        let (d, od) = Coin::create(ctx, 200_000, rng).expect("coin");
+        let mut tx = LactTx::transfer(
+            ctx,
+            &[
+                SpendRef {
+                    outpoint: [1u8; 32],
+                    u: &a.u,
+                    value: oa.value,
+                    mask: &oa.mask,
+                    spend_pk: &pk,
+                },
+                SpendRef {
+                    outpoint: [2u8; 32],
+                    u: &b.u,
+                    value: ob.value,
+                    mask: &ob.mask,
+                    spend_pk: &pk,
+                },
+            ],
+            &[
+                PayRef {
+                    coin: &c,
+                    opening: &oc,
+                    to: &address(3),
+                },
+                PayRef {
+                    coin: &d,
+                    opening: &od,
+                    to: &address(4),
+                },
+            ],
+            0,
+            rng,
+        )
+        .expect("2-in/2-out transfer");
+        tx.sign(&key).expect("sign");
+        tx
+    }
+
+    /// The midstate headers a block relays: 144 bytes each against 4 units of
+    /// weight, so a full run writes far more bytes than its weight suggests.
+    fn relay_of(headers: usize) -> RelayHeaders {
+        use crate::core::anchor::HeaderLink;
+        RelayHeaders {
+            prev: [0x42; 32],
+            headers: (0..headers)
+                .map(|i| HeaderLink {
+                    post_tx_midstate: [i as u8; 32],
+                    state_root: [0xa1; 32],
+                    timestamp: 1_792_000_000 + i as u64,
+                    target: [0xff; 32],
+                    nonce: i as u64,
+                    final_hash: [i as u8 ^ 0x5a; 32],
+                })
+                .collect(),
+        }
+    }
+
+    /// A PQ block is submitted as one serialized envelope, and `/lact/submit`
+    /// takes none over [`MAX_LACT_SUBMIT_BYTES`]. The PQ budget counts only the
+    /// transactions, so a payload that fits it beside a full relay run used to
+    /// serialize to ~470,000 bytes — the class of block a v2.1.3 merge-mine
+    /// template fell into when it was `486215 bytes, over 440000` and rejected
+    /// by its own node.
+    #[test]
+    fn a_fat_legacy_half_is_trimmed_to_the_submit_cap() {
+        use crate::core::relay::MAX_RELAY_HEADERS_PER_BLOCK;
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 9_003 };
+        let mut fat = template();
+        let reward = block_reward(fat.height);
+        // The coinbase a PQ block must carry, and the largest transfer the
+        // pool's budget will let ride beside it.
+        let mut payload = vec![pq_coinbase(&ctx, reward, &mut rng)];
+        payload.push(big_transfer(&ctx, &mut rng));
+        let pq_bytes: u64 = payload
+            .iter()
+            .map(|t| t.to_bytes().expect("bytes").len() as u64)
+            .sum();
+        assert!(
+            pq_bytes <= MAX_LACT_BLOCK_BYTES,
+            "the payload itself is within the PQ budget: {pq_bytes}"
+        );
+
+        // The legacy half at its limit: every header a block may relay.
+        fat.batch.relay = Some(relay_of(MAX_RELAY_HEADERS_PER_BLOCK));
+        assert!(fat.batch.weight() <= MAX_BLOCK_WEIGHT, "the body is within weight");
+        let untrimmed = LactBatch::serialized_len(&fat.batch, &payload).expect("len");
+        assert!(
+            untrimmed > MAX_LACT_SUBMIT_BYTES,
+            "this is the bug: the payload as chosen serializes to {untrimmed}"
+        );
+
+        let t = fat.with_lact(payload.clone()).expect("a trimmed payload is accepted");
+        assert_eq!(t.lact_txs[0].kind, LactKind::Coinbase, "the coinbase stays first");
+        let block = t.seal_lact(extension());
+        let bytes = block.to_bytes().expect("bytes");
+        assert!(
+            bytes.len() as u64 <= MAX_LACT_SUBMIT_BYTES,
+            "the block the miner submits is {} bytes, over {MAX_LACT_SUBMIT_BYTES}",
+            bytes.len()
+        );
+        assert_eq!(t.lact_txs.len(), payload.len() - 1, "one transfer waits for the next block");
+        // The measurement the producer trimmed against is the one the submit
+        // handler and the relay apply: `serde`-free, byte for byte.
+        assert_eq!(
+            LactBatch::serialized_len(&t.batch, &t.lact_txs).expect("len"),
+            bytes.len() as u64
+        );
+        // And what `/lact/submit` would decode is a block the stateless rules
+        // accept, so the rejection is not merely deferred to the apply path.
+        let decoded = LactBatch::from_bytes(&bytes).expect("decodes");
+        validate_lact_contents_with_burns(
+            &decoded.txs,
+            t.height,
+            &[],
+            &crate::core::turnstile::Turnstile::default(),
+        )
+        .expect("the stateless PQ rules accept the trimmed block");
+    }
+
+    /// The solo miner and the merge-mine/RPC templates share this path: the
+    /// payload `pq_payload` draws (coinbase first, then what fits) and the
+    /// template it is attached to, serialized the way `/lact/submit` measures.
+    #[test]
+    fn the_solo_payload_is_assembled_under_the_submit_cap() {
+        use crate::core::relay::MAX_RELAY_HEADERS_PER_BLOCK;
+        let ctx = LactContext::lab();
+        let mut rng = TestRng { state: 9_004 };
+        let mut fat = template();
+        fat.batch.relay = Some(relay_of(MAX_RELAY_HEADERS_PER_BLOCK));
+
+        // What the node's own miner and `/lact/template` hand to `with_lact`:
+        // the coinbase the block must carry, then the pool's best.
+        let rest = vec![
+            big_transfer(&ctx, &mut rng),
+            big_transfer(&ctx, &mut rng),
+            big_transfer(&ctx, &mut rng),
+        ];
+        let payload = pq_payload(&ctx, fat.height, &address(9), rest, &mut rng)
+            .expect("a payload");
+        assert_eq!(payload[0].kind, LactKind::Coinbase);
+        assert!(payload.len() <= MAX_LACT_TXS_PER_BLOCK);
+        let pq_bytes: u64 = payload
+            .iter()
+            .map(|t| t.to_bytes().expect("bytes").len() as u64)
+            .sum();
+        assert!(pq_bytes <= MAX_LACT_BLOCK_BYTES, "{pq_bytes}");
+
+        let t = fat.with_lact(payload).expect("accepted");
+        let block = t.seal_lact(extension());
+        let bytes = block.to_bytes().expect("bytes");
+        assert!(
+            bytes.len() as u64 <= MAX_LACT_SUBMIT_BYTES,
+            "{} bytes, over {MAX_LACT_SUBMIT_BYTES}",
+            bytes.len()
+        );
+        assert!(t.lact_txs.len() <= MAX_LACT_TXS_PER_BLOCK);
+        assert_eq!(t.lact_txs[0].kind, LactKind::Coinbase);
+        validate_lact_contents_with_burns(
+            &t.lact_txs,
+            t.height,
+            &[],
+            &crate::core::turnstile::Turnstile::default(),
+        )
+        .expect("the stateless PQ rules accept it");
     }
 }
 

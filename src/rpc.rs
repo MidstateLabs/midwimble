@@ -50,7 +50,7 @@ use crate::core::lact::ledger::LactUtxo;
 use crate::core::lact::tx::LactTx;
 use crate::core::mw::{StealthAddress, Transaction};
 use crate::core::types::{
-    LactBatch, MAX_BLOCK_WEIGHT, MAX_LACT_BLOCK_BYTES, MAX_LACT_TXS_PER_BLOCK, MAX_LACT_TX_BYTES,
+    LactBatch, MAX_LACT_BLOCK_BYTES, MAX_LACT_SUBMIT_BYTES, MAX_LACT_TXS_PER_BLOCK, MAX_LACT_TX_BYTES,
 };
 use crate::network::protocol::BATCH_RESPONSE_SOFT_LIMIT;
 use crate::node::{LactTxSummary, LactView, NodeHandle};
@@ -1211,9 +1211,11 @@ fn decode_lact_tx_body(body: &str) -> Result<LactTx> {
 /// weight plus the PQ payload).
 fn decode_lact_block_body(body: &str) -> Result<LactBatch> {
     let bytes = hex::decode(body.trim())?;
-    let cap = MAX_LACT_BLOCK_BYTES as usize + MAX_BLOCK_WEIGHT as usize;
-    if bytes.len() > cap {
-        bail!("PQ block is {} bytes, over {cap}", bytes.len());
+    if bytes.len() as u64 > MAX_LACT_SUBMIT_BYTES {
+        bail!(
+            "PQ block is {} bytes, over {MAX_LACT_SUBMIT_BYTES}",
+            bytes.len()
+        );
     }
     LactBatch::from_bytes(&bytes).map_err(|e| anyhow!("not a PQ block: {e}"))
 }
@@ -2014,8 +2016,7 @@ mod tests {
         assert!(back.is_legacy());
 
         // And an envelope over the whole block budget is refused.
-        let cap = MAX_LACT_BLOCK_BYTES as usize + MAX_BLOCK_WEIGHT as usize;
-        let over = "00".repeat(cap + 1);
+        let over = "00".repeat(MAX_LACT_SUBMIT_BYTES as usize + 1);
         assert!(decode_lact_block_body(&over).is_err());
     }
 
