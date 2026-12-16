@@ -67,7 +67,7 @@ use crate::mempool::{Mempool, ReorgCache};
 use crate::miner::{MinedBlock, Miner};
 use crate::network::addrbook::AddressBook;
 use crate::network::amino::{self, AminoHandle};
-use crate::network::lact::LactMessage;
+use crate::network::lact::{LactMessage, LactRate};
 use crate::network::light_protocol::{
     LightNotification, LightRequest, LightResponse, LIGHT_BLOCKS_BYTE_LIMIT, MAX_LIGHT_BLOCKS,
     MAX_LIGHT_MEMPOOL_HASHES, MAX_LIGHT_MEMPOOL_TXS, MAX_LIGHT_SCAN_BLOCKS,
@@ -112,6 +112,13 @@ const LACT_PAYLOAD_RETRY_SECS: u64 = 15;
 /// Refused PQ payload answers (no block, or not the one the verified header
 /// commits to) after which a sync session gives up instead of asking forever.
 const LACT_PAYLOAD_REFUSALS_MAX: u32 = 4;
+/// PQ payload requests this node sends a peer per `LACT_WINDOW`. A 64-block
+/// chunk needs one `GetBlock` per block, and the peer charges inbound requests
+/// against [`LACT_MSGS_PER_WINDOW`] (60): asking for all of them at once
+/// overruns it, the excess is answered `Pong`, and those payloads never
+/// arrive. Staying below leaves room for retries.
+const LACT_PAYLOAD_REQUESTS_PER_WINDOW: u32 =
+    crate::network::lact::LACT_MSGS_PER_WINDOW - 12;
 const MAX_ORPHAN_CHECKS: usize = 4;
 const MAX_TX_VALIDATIONS: usize = 64;
 /// Anchor-evidence verifications at once (each can keep every core busy for
@@ -1118,6 +1125,10 @@ pub struct Node {
     /// a missing answer, or a block that is not the one the verified header
     /// commits to — counted so the chunk cannot ask for one forever.
     lact_refusals: HashMap<u64, u32>,
+    /// The payload-request budget this node keeps per peer, so one chunk
+    /// cannot overrun what the peer admits per window and lose payloads to
+    /// `Pong`.
+    lact_ask_rates: HashMap<PeerId, LactRate>,
     reorg_cache: ReorgCache,
     stem_pool: HashMap<[u8; 32], (Transaction, Instant)>,
     seen_txs: HashSet<[u8; 32]>,
@@ -1370,6 +1381,7 @@ impl Node {
             warned_no_pq_payout: false,
             lact_requests: HashMap::new(),
             lact_refusals: HashMap::new(),
+            lact_ask_rates: HashMap::new(),
             reorg_cache: ReorgCache::default(),
             stem_pool: HashMap::new(),
             seen_txs: HashSet::new(),
@@ -3338,7 +3350,17 @@ impl Node {
                         if self.payload_matches_verified(height, &block) {
                             self.lact_refusals.remove(&height);
                             match self.storage.save_lact_batch(height, &block) {
-                                Ok(()) => self.try_apply_next(),
+                                Ok(()) => {
+                                    // A payload is the peer working for this
+                                    // session: refresh the idle clock, or a
+                                    // chunk whose payloads stream in for longer
+                                    // than the session timeout aborts as if the
+                                    // peer had gone quiet while it was serving.
+                                    if let Some(s) = self.sync.as_mut() {
+                                        s.last_progress = Instant::now();
+                                    }
+                                    self.try_apply_next()
+                                }
                                 Err(e) => {
                                     tracing::warn!("PQ payload for {} did not persist: {e:#}", height)
                                 }
@@ -3888,6 +3910,7 @@ impl Node {
             our_height
         );
         self.sync_stats.sessions += 1;
+        self.lact_ask_rates.clear();
         self.sync = Some(SyncSession {
             id,
             peer,
@@ -3909,10 +3932,12 @@ impl Node {
     /// Ends the session, holds its peer to `blame` (`sync::SyncRecord`),
     /// and starts one with the next best peer.
     fn abort_sync(&mut self, reason: &str, blame: Blame) {
-        // Requests and refusals belong to the session that made them: the
-        // next session starts with its own chunk and must not inherit either.
+        // Requests, refusals and the pacing budget belong to the session that
+        // made them: the next session starts with its own chunk and must not
+        // inherit any of them.
         self.lact_requests.clear();
         self.lact_refusals.clear();
+        self.lact_ask_rates.clear();
         if let Some(s) = self.sync.take() {
             let peer = s.peer;
             drop(s);
@@ -4050,6 +4075,7 @@ impl Node {
                 self.sync = None;
                 self.lact_requests.clear();
                 self.lact_refusals.clear();
+                self.lact_ask_rates.clear();
                 self.sync_record.succeeded(&peer);
                 self.network.send(peer, Message::GetState);
                 self.refresh_mining();
@@ -4658,6 +4684,18 @@ impl Node {
                     .values()
                     .any(|(h, sent)| *h == height && sent.elapsed() < retry_after)
                 {
+                    continue;
+                }
+                // The peer charges inbound requests against its own budget, so
+                // a 64-payload chunk asked for at once overruns it and the
+                // excess is answered `Pong` (the payload never arrives). Ask
+                // only what this window admits; the tick asks the rest when the
+                // window rolls over.
+                let rate = self
+                    .lact_ask_rates
+                    .entry(source)
+                    .or_insert_with(|| LactRate::limited_at(LACT_PAYLOAD_REQUESTS_PER_WINDOW, now));
+                if !rate.allow(LactRate::cost(&LactMessage::GetBlock { height }), now) {
                     continue;
                 }
                 // An unanswered request is dropped before asking again, so a
@@ -6435,6 +6473,143 @@ mod liveness_tests {
         assert!(
             node.fork_checking.is_empty(),
             "no legacy fork check was started for a block that has a payload"
+        );
+    }
+
+    /// One buffered chunk at `node`'s cursor, in a session with `peer`, as
+    /// `on_batches` leaves it.
+    fn session_with_chunk(node: &mut Node, peer: PeerId, chunk: Chunk, last_progress: Instant) {
+        let height = node.state.height;
+        let tip = height + chunk.batches.len() as u64;
+        let mut blocks = BlockSync::new(height, VecDeque::from([node.state.timestamp]), true);
+        blocks.candidate = Some(node.state.clone());
+        blocks.buffer.insert(height, chunk);
+        node.sync = Some(SyncSession {
+            id: 1,
+            peer,
+            peer_height: tip,
+            peer_weight: 0,
+            step_back: 0,
+            last_progress,
+            headers: HeaderSync {
+                start: height,
+                fork: None,
+                tip: None,
+                window: VecDeque::new(),
+                verified_to: height,
+                verified_weight: 0,
+                work_floor: im::Vector::new(),
+                queue: VecDeque::new(),
+                verifying: false,
+                next_fetch: height,
+                fetch_in_flight: false,
+                fetch_deferred: false,
+                done: false,
+                expect_overlap: None,
+                resumed: false,
+                request: None,
+            },
+            blocks: Some(blocks),
+            backed: false,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+    }
+
+    /// A 64-block chunk asks a peer for only as many payloads as its inbound
+    /// window admits: asking for all 64 at once overruns that budget, the
+    /// excess is answered `Pong`, and the chunk stalls on the ones that never
+    /// arrive.
+    #[tokio::test]
+    async fn a_chunk_paces_its_payload_requests_to_the_peers_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spend, output) = coin(1_000_000);
+        let (mut node, _handle) = node_at(dir.path(), H_PQ, &output).await;
+        let height = node.state.height;
+        let peer = PeerId::random();
+
+        // 64 blocks that all need a payload: the header's midstate is not the
+        // legacy fold of the block. Their bodies need not be real; only the
+        // request phase runs here.
+        let batch = Batch::genesis().clone();
+        let mut batches = Vec::new();
+        let mut headers = Vec::new();
+        for i in 0..64 {
+            let mut header = batch.header();
+            header.height = height + i as u64;
+            header.post_tx_midstate = [0x77; 32];
+            batches.push(batch.clone());
+            headers.push(header);
+        }
+        session_with_chunk(
+            &mut node,
+            peer,
+            Chunk {
+                source: peer,
+                batches,
+                headers,
+                bytes: 0,
+            },
+            Instant::now(),
+        );
+
+        node.try_apply_next();
+        assert_eq!(
+            node.lact_requests.len(),
+            LACT_PAYLOAD_REQUESTS_PER_WINDOW as usize,
+            "the chunk asks for what one window admits, not all 64 at once"
+        );
+        // A second attempt in the same window asks for nothing more.
+        node.try_apply_next();
+        assert_eq!(
+            node.lact_requests.len(),
+            LACT_PAYLOAD_REQUESTS_PER_WINDOW as usize,
+            "the rest wait for the window to roll over"
+        );
+    }
+
+    /// A payload that lands for a sync session is the peer working for it: the
+    /// idle clock is refreshed, so payloads streaming in slowly do not make
+    /// the session look quiet and end it as `timed out`.
+    #[tokio::test]
+    async fn a_streaming_payload_refreshes_the_sync_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spend, output) = coin(1_000_000);
+        let (mut node, _handle) = node_at(dir.path(), H_PQ, &output).await;
+        let (block, header) = pq_block_at(&mut node);
+        let height = node.state.height;
+        let peer = PeerId::random();
+        node.storage
+            .save_sync_headers(std::slice::from_ref(&header))
+            .expect("the verified header is stored");
+
+        // A session that has already been idle for longer than the sync
+        // timeout would be dropped before any payload arrives.
+        session_with_chunk(
+            &mut node,
+            peer,
+            Chunk {
+                source: peer,
+                batches: vec![block.batch.clone()],
+                headers: vec![header.clone()],
+                bytes: 0,
+            },
+            Instant::now() - Duration::from_secs(SYNC_TIMEOUT_SECS + 5),
+        );
+
+        let id = node.network.lact_request(peer, LactMessage::GetBlock { height });
+        node.lact_requests.insert(id, (height, Instant::now()));
+        let answer = LactMessage::block(&block).expect("payload message");
+        node.handle_lact_message(peer, answer, None, Some(id));
+
+        let session = node.sync.as_ref().expect("the session is still open");
+        assert!(
+            session.last_progress.elapsed() < Duration::from_secs(1),
+            "the payload refreshed the session's idle clock"
+        );
+        node.check_sync_timeouts();
+        assert!(
+            node.sync.is_some(),
+            "a peer serving payloads is not a peer gone quiet"
         );
     }
 

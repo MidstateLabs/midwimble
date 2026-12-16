@@ -225,6 +225,9 @@ impl LactMessage {
 pub struct LactRate {
     window_start: std::time::Instant,
     used: u32,
+    /// Cost units one window admits. [`LACT_MSGS_PER_WINDOW`] for a peer's
+    /// inbound traffic; a node pacing its own requests keeps a lower one.
+    limit: u32,
 }
 
 /// Length of a [`LactRate`] window.
@@ -249,9 +252,18 @@ impl LactRate {
     /// A budget whose window opened at `now`: the same as [`LactRate::default`]
     /// for a running node, and what lets a test drive the clock.
     pub fn starting_at(now: std::time::Instant) -> Self {
+        Self::limited_at(LACT_MSGS_PER_WINDOW, now)
+    }
+
+    /// A budget of `limit` cost units per window, for a node pacing what it
+    /// sends: a peer charges this node's requests against [`LACT_MSGS_PER_WINDOW`],
+    /// so a requester keeps itself below that instead of having the excess
+    /// answered with a `Pong`.
+    pub fn limited_at(limit: u32, now: std::time::Instant) -> Self {
         LactRate {
             window_start: now,
             used: 0,
+            limit,
         }
     }
 
@@ -276,9 +288,9 @@ impl LactRate {
     /// Charges `cost` against the window and says whether it fits.
     ///
     /// # Postconditions
-    /// - `true` while the window's total is within [`LACT_MSGS_PER_WINDOW`];
-    ///   the charge is still made, so a peer that overruns does not get a free
-    ///   reset by being refused.
+    /// - `true` while the window's total is within `limit`; the charge is still
+    ///   made, so a peer that overruns does not get a free reset by being
+    ///   refused.
     /// - Once judged, the window has run for [`LACT_WINDOW`], the total starts
     ///   again from this charge.
     pub fn allow(&mut self, cost: u32, now: std::time::Instant) -> bool {
@@ -287,7 +299,7 @@ impl LactRate {
             self.used = 0;
         }
         self.used = self.used.saturating_add(cost);
-        self.used <= LACT_MSGS_PER_WINDOW
+        self.used <= self.limit
     }
 }
 
@@ -554,6 +566,30 @@ mod tests {
         // transaction, which costs more than a state query.
         assert!(LactRate::cost(&LactMessage::GetState) < LACT_TX_COST);
         assert!(LACT_TX_COST < LACT_BLOCK_COST);
+    }
+
+    /// A requester keeps its own window below the peer's: a chunk that needs
+    /// one payload request per block asks for no more than this per window,
+    /// and the rest wait for the rollover rather than being answered `Pong`.
+    #[test]
+    fn a_requesters_own_budget_is_below_the_peers() {
+        let start = std::time::Instant::now();
+        let ask = LactMessage::GetBlock { height: 1 };
+        assert_eq!(LactRate::cost(&ask), 1);
+        let limit = LACT_MSGS_PER_WINDOW - 12;
+        let mut rate = LactRate::limited_at(limit, start);
+        for i in 0..limit {
+            assert!(
+                rate.allow(LactRate::cost(&ask), start),
+                "request {i} is within the pacing budget"
+            );
+        }
+        assert!(
+            !rate.allow(LactRate::cost(&ask), start),
+            "asking beyond it would overrun the peer"
+        );
+        // The next window admits the rest.
+        assert!(rate.allow(LactRate::cost(&ask), start + LACT_WINDOW));
     }
 
     /// The decoder refuses what the consensus budget would too, before the node
