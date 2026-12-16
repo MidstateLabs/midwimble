@@ -2337,6 +2337,26 @@ impl Node {
             });
             return;
         }
+        // While the schedule pays a reward, a block from activation on commits
+        // to a PQ payload and the bare legacy half carries none: it has no PQ
+        // coinbase, and its work was ground over the payload-folded header, so
+        // the legacy path can neither apply it nor verify its proof. Every
+        // v2.1.2 node broadcasts a PQ block on both lanes
+        // (`on_lact_block_validated`), the legacy one first, and an orphan at
+        // this height is already held for the same reason. A tip-extending one
+        // is held here: it is judged when its payload arrives (`on_lact_block`),
+        // and its sender is not blamed for a half that cannot be judged. Once
+        // the schedule has paid out its last reward a block may dispense with a
+        // payload, and the legacy path stays correct for it.
+        if self.state.height >= crate::core::turnstile::H_PQ
+            && crate::core::types::block_reward(self.state.height) > 0
+        {
+            self.resolve_block(
+                &hash,
+                Err("a PQ block is applied from its payload; the bare block carries none".into()),
+            );
+            return;
+        }
         if batch.target != self.state.target {
             self.resolve_block(&hash, Err("block does not use the current target".into()));
             return;
@@ -2394,8 +2414,14 @@ impl Node {
                             // costly to make: the relayer is broken or hostile.
                             // A timestamp ahead of our clock is the exception:
                             // that block is merely early, and an honest peer
-                            // with a faster clock can relay it.
-                            if !crate::core::state::is_future_timestamp(&e) {
+                            // with a faster clock can relay it. So is a bare
+                            // block past the last reward at/after activation: it
+                            // may be the legacy half of one whose work commits
+                            // to a PQ payload, which no legacy check can judge.
+                            if !crate::core::state::is_future_timestamp(&e)
+                                && !(self.state.height >= crate::core::turnstile::H_PQ
+                                    && crate::core::types::block_reward(self.state.height) == 0)
+                            {
                                 self.ban_peer(peer, "relayed an invalid block");
                             }
                         }
@@ -2532,6 +2558,23 @@ impl Node {
     /// (`on_fork_block_checked`).
     fn check_fork_block(&mut self, batch: Batch, from: Option<PeerId>, parent: u64) {
         let hash = batch.extension.final_hash;
+        // While the schedule pays a reward, a block at or past activation has
+        // to be checked with its payload: `on_lact_fork_block` is that path. A
+        // bare `Batch` has no PQ coinbase and its work commits to the payload
+        // it does not carry, so applying it here can only fail — and blaming
+        // the sender for the legacy half of a block v2.1.2 nodes broadcast on
+        // both lanes is wrong. Past the last reward a block may dispense with a
+        // payload, so the legacy check stays correct there.
+        let height = parent.saturating_add(1);
+        if height >= crate::core::turnstile::H_PQ
+            && crate::core::types::block_reward(height) > 0
+        {
+            self.resolve_block(
+                &hash,
+                Err("a PQ block is checked from its payload; the bare block carries none".into()),
+            );
+            return;
+        }
         if self.fork_checking.contains(&hash) {
             return;
         }
@@ -2585,7 +2628,12 @@ impl Node {
                 tracing::debug!("Block on an earlier parent rejected: {:#}", e);
                 self.resolve_block(&hash, Err(format!("block rejected: {e:#}")));
                 if let Some(peer) = from {
-                    if !crate::core::state::is_future_timestamp(&e) {
+                    // Past the last reward a bare block at/after activation may
+                    // be the legacy half of a PQ one (see `on_block_validated`).
+                    if !crate::core::state::is_future_timestamp(&e)
+                        && !(parent + 1 >= crate::core::turnstile::H_PQ
+                            && crate::core::types::block_reward(parent + 1) == 0)
+                    {
                         self.ban_peer(peer, "relayed an invalid block");
                     }
                 }
@@ -2930,8 +2978,12 @@ impl Node {
             let moved: Vec<[u8; 32]> = burns.iter().map(|b| b.commitment).collect();
             self.migration_pool.remove_confirmed(&moved);
         }
-        self.network
-            .broadcast_except(from, Message::Batch(block.batch.clone()));
+        // Only on the PQ lane: `Message::Batch` carries no payload, so a block
+        // whose work commits to one can be neither applied nor even have its
+        // proof verified from that half. Broadcasting it made every v2.1.2 peer
+        // try the legacy path at activation and ban the producer of a valid
+        // block (`handle_new_batch`); a legacy peer cannot follow such a block
+        // anyway.
         if let Some(msg) = LactMessage::block(&block) {
             self.network.lact_broadcast_except(from, msg);
         }
@@ -3087,8 +3139,8 @@ impl Node {
             true,
             Some(rebuilt),
         );
-        self.network
-            .broadcast_except(from, Message::Batch(block.batch.clone()));
+        // Only on the PQ lane: the bare half of this block cannot be checked at
+        // its height (see `on_lact_block_validated`).
         if let Some(msg) = LactMessage::block(&block) {
             self.network.lact_broadcast_except(from, msg);
         }
@@ -6257,6 +6309,133 @@ mod liveness_tests {
         node.state = state;
         node.timestamps = vec![node.state.timestamp].into();
         (node, handle)
+    }
+
+    /// A valid PQ reward-coinbase block at this node's tip, and the header a
+    /// sync chunk would carry for it. The synthetic chain's target is set as
+    /// easy as a target can be, so the proof is one grind; nothing here needs
+    /// the launch difficulty.
+    fn pq_block_at(node: &mut Node) -> (LactBatch, BatchHeader) {
+        node.state.target = [0xffu8; 32];
+        let ctx = LactContext::network();
+        let mut rng = TestRng { state: 0xBEEF };
+        let to = pq_address(1);
+        let total = crate::core::types::block_reward(node.state.height);
+        let (coin, opening) = Coin::create(&ctx, total, &mut rng).expect("coin");
+        let coinbase = LactTx::coinbase(
+            &ctx,
+            total,
+            &PayRef {
+                coin: &coin,
+                opening: &opening,
+                to: &to,
+            },
+            &mut rng,
+        )
+        .expect("coinbase");
+        let (template, _) = crate::core::template::build_template_relayed_with_lact(
+            &node.state,
+            &[node.state.timestamp],
+            &[],
+            &[],
+            [0u8; 32],
+            None,
+            None,
+            None,
+            vec![coinbase],
+        )
+        .expect("template");
+        let block = template.mine_blocking_lact();
+        let mut header = block.header().expect("header");
+        header.height = node.state.height;
+        (block, header)
+    }
+
+    /// A PQ block's bare legacy half is not judged at activation: every
+    /// v2.1.2 node broadcasts both halves (legacy first), and judging the one
+    /// without the payload can only fail — which used to blame the sender of
+    /// a valid block. The block itself is taken from the PQ lane.
+    #[tokio::test]
+    async fn a_bare_pq_block_does_not_ban_its_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spend, output) = coin(1_000_000);
+        let (mut node, _handle) = node_at(dir.path(), H_PQ, &output).await;
+        let (block, _header) = pq_block_at(&mut node);
+        let peer = PeerId::random();
+
+        node.handle_new_batch(block.batch.clone(), Some(peer));
+        // Let a legacy check finish if one was started at all (the unfixed
+        // path starts one, and its failure is what banned the sender).
+        if let Ok(Some(msg)) = tokio::time::timeout(
+            Duration::from_millis(750),
+            node.internal_rx.recv(),
+        )
+        .await
+        {
+            node.handle_internal(msg);
+        }
+        assert!(
+            !node.network.is_banned(&peer),
+            "the sender of a bare PQ block must not be banned"
+        );
+        assert!(
+            node.block_validation.is_none(),
+            "no legacy validation was started for a block that has a payload"
+        );
+
+        // The block arrives with its payload on the PQ lane, and is judged
+        // there.
+        node.on_lact_block(block.clone(), Some(peer));
+        let msg = tokio::time::timeout(Duration::from_secs(20), node.internal_rx.recv())
+            .await
+            .expect("the PQ lane answered")
+            .expect("a validation result");
+        let judged = match &msg {
+            Internal::LactBlockValidated { result, .. } => result.is_ok(),
+            _ => false,
+        };
+        assert!(judged, "the PQ lane validates the block");
+        node.handle_internal(msg);
+        assert!(
+            !node.network.is_banned(&peer),
+            "a PQ block accepted on its lane does not blame its sender"
+        );
+    }
+
+    /// A bare PQ block on an earlier parent is not run through the legacy fork
+    /// check, which can only fail at activation and used to blame the sender;
+    /// `on_lact_fork_block` is its path.
+    #[tokio::test]
+    async fn a_bare_pq_fork_block_is_not_judged_by_the_legacy_fork_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spend, output) = coin(1_000_000);
+        let (mut node, _handle) = node_at(dir.path(), H_PQ + 1, &output).await;
+        let (block, _header) = pq_block_at(&mut node);
+        let peer = PeerId::random();
+
+        // The parent's state, which `check_fork_block` would check against.
+        let mut parent = node.state.clone();
+        parent.height = H_PQ;
+        node.state_cache
+            .insert(H_PQ + 1, (parent, VecDeque::from([node.state.timestamp])));
+
+        node.check_fork_block(block.batch.clone(), Some(peer), H_PQ);
+        if let Ok(Some(msg)) = tokio::time::timeout(
+            Duration::from_millis(750),
+            node.internal_rx.recv(),
+        )
+        .await
+        {
+            node.handle_internal(msg);
+        }
+        assert!(
+            !node.network.is_banned(&peer),
+            "the sender of a PQ fork block's bare half must not be banned"
+        );
+        assert!(
+            node.fork_checking.is_empty(),
+            "no legacy fork check was started for a block that has a payload"
+        );
     }
 
     /// `--connect-only` keeps to the `--peer` addresses: saved peers are not
