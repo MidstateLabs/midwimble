@@ -16,22 +16,28 @@ old chain has a dormant hash-based recovery claim under it either way.
 **Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
 31 October 2026. Not audited.
 
-The current release is **v2.1.2**, a storage/header fix: a node that wrote its
-`headers` rows without their block's PQ root (every v2.1.1 node at or past
-block **87,000**) repairs them when it opens the database. The per-bond
-escalator at block **95,000** is unchanged
-(scheduled for 21 December 2026, 03:01 UTC, if blocks arrive on time).
-**Every node, follower, pool and bond operator must run v2.1.1 before that
-block: it supersedes v2.1.0, whose `N` also counts idle bonds — so it charges
-premium this release does not and refuses blocks this release accepts, and a
-follower left on v2.1.0 stops at the first one.** From the height a valid block
-must also beat a target its bond's recent cadence has hardened, and the hard
-per-bond block cap is gone.
+The current release is **v2.1.3**, a sync and relay fix: a chunk applies only
+the PQ payload its verified header commits to, so a node left with stale
+post-reorg payload rows repairs itself as it syncs; a 64-block chunk paces its
+payload requests below the serving peer's rate-limit window and counts arriving
+payloads as progress, so it no longer times out mid-stream; and a node no longer
+bans a peer for relaying the bare legacy half of a valid PQ block — every
+v2.1.2 node, including a `midstate v7.1.5` wallet, broadcast it first.
+`--connect-only` keeps a node to its `--peer`s. The per-bond escalator at block
+**95,000** is unchanged (scheduled for 21 December 2026, 03:01 UTC, if blocks
+arrive on time).
+**Every node, follower, pool and bond operator must run v2.1.1 or later before
+that block: it supersedes v2.1.0, whose `N` also counts idle bonds — so it
+charges premium this release does not and refuses blocks this release accepts,
+and a follower left on v2.1.0 stops at the first one.** From the height a valid
+block must also beat a target its bond's recent cadence has hardened, and the
+hard per-bond block cap is gone.
 The escalator's `N` counts the bonds that are *in use* — those that signed the
 trailing 1,440-block window — so an idle registered bond set cannot move the
 schedule, and the built-in miner grinds the escalated target rather than the
-one the header claims. Notes: `docs/releases/v2.1.2.md` (the escalator is
-v2.1.1's: `docs/releases/v2.1.1.md`).
+one the header claims. Notes: `docs/releases/v2.1.3.md` (v2.1.2's storage
+repair: `docs/releases/v2.1.2.md`; the escalator is v2.1.1's:
+`docs/releases/v2.1.1.md`).
 
 A v2.0.0 database needs care as well, for the earlier switch at block 87,000:
 v2.0.0 derived its PQ ledger from the laboratory seed (`LAB_SEED`), while
@@ -346,6 +352,10 @@ Midstate anchors serve as the horizon instead.
   and not dialled or let in for a day. Addresses heard in peer exchange are
   tried and dropped at their first failure; saved ones survive a few; the
   operator's `--peer`s are redialled whenever they are not connected.
+  `--connect-only` makes those the only peers: the book is neither loaded nor
+  saved, `GetAddr`/`Addr` is neither asked for nor acted on, Kademlia is not
+  joined, the amino DHT is not asked to discover peers, and sync sessions start
+  from a pinned peer.
 - **Bans end:** an hour at first, twice as long for each further ban of the
   same peer, up to a day. `/state` lists the peers banned now, and why.
 - **Light clients:** a light-client protocol with a reputation-based rate
@@ -456,7 +466,7 @@ Each hash is exactly its nonce's walk (`core/walk.rs`, midstate's, whole).
 ## Usage
 
 ```sh
-midwimble --version                               # 2.0.3
+midwimble --version                               # 2.1.3
 midwimble params                                  # launch parameters, emission, activation height, turnstile cap
 export MIDWIMBLE_PASSWORD=...
 midwimble wallet --wallet w.mww create            # prints a v1 address + 24 words (recovery key: ~seconds to a minute)
@@ -464,6 +474,7 @@ midwimble wallet --wallet w.mww phrase            # prints the 24 words again
 midwimble node --data-dir ./node \
     --peer /dns4/rpc.cypherpunk.gold/tcp/9433/p2p/12D3KooWCvjd2SBokjWMH712NXNFWHKr7kJAeBsUQ447LHk7wrzu \
     --mine-to <address> --mine-to-pq <mwpq1…> [--backend gpu] [--prune]
+midwimble node --data-dir ./node --peer <seed> --connect-only   # only that seed, no discovery
 midwimble node --data-dir ./node --checkpoint <checkpoint id>   # checkpoint verification
 midwimble wallet --wallet w.mww balance           # incoming: payments to it still waiting for a block
 midwimble wallet --wallet w.mww sync              # what changed: payments received and confirmed, reorgs
