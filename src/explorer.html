@@ -2451,9 +2451,11 @@ async function networkPage() {
 }
 
 // ---------- turnstile ------------------------------------------------------
-// Burn volume against the 100 MDW per-block cap. Bars are the busiest block in
-// each bucket, so a saturated block reaches the dashed line; the tooltip has
-// the bucket's total and average.
+// Burn volume against the per-block cap. Bars are the busiest block in each
+// bucket, so a saturated block reaches the dashed line; the tooltip has the
+// bucket's total and average. The cap itself steps once (100 -> 1,000 MDW at
+// H_BURN_CAP_RAISE), so the reference is drawn bucket by bucket from the cap
+// each one was judged by instead of one flat line at today's figure.
 function burnPressureChart(host, t) {
   const box = h("div", { class: "chartbox" });
   const pts = t.series || [];
@@ -2461,13 +2463,17 @@ function burnPressureChart(host, t) {
     host.appendChild(h("div", { class: "empty" }, t.active ? "no post-activation blocks indexed yet" : "the turnstile opens at block " + num(t.h_pq)));
     return box;
   }
-  const cap = t.burn_cap_per_block || 1;
+  const capNow = t.burn_cap_active || t.burn_cap_per_block || 1;
+  // Each bucket's own cap; a bucket from before the raise was judged by the
+  // old figure, so it stays at 100% utilisation after the step-up.
+  const caps = pts.map(p => p.burn_cap || capNow);
+  const capTop = Math.max(capNow, ...caps, 1);
   const W = 860, H = 230, m = { l: 54, r: 16, t: 14, b: 30 };
   const pw = W - m.l - m.r, ph = H - m.t - m.b;
   const vals = pts.map(p => Math.max(p.max_block_burned || 0, Math.round((p.block_burned || 0) / Math.max(1, p.blocks || 1))));
-  const y1 = Math.max(cap, ...vals, 1);
+  const y1 = Math.max(capTop, ...vals, 1);
   const Y = v => m.t + ph - (v / y1) * ph;
-  const s = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "burn volume per block against the 100 MDW cap" });
+  const s = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "burn volume per block against the per-block cap" });
   niceTicks(0, y1, 4).forEach(v => {
     const y = Y(v);
     s.appendChild(svg("line", { x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: COL().line, "stroke-width": 1, "stroke-dasharray": v === 0 ? null : "2 5", opacity: .75 }));
@@ -2478,6 +2484,7 @@ function burnPressureChart(host, t) {
   const tip = tooltipEl(box);
   pts.forEach((p, i) => {
     const v = vals[i];
+    const cap = caps[i];
     const saturated = (p.max_block_burned || 0) >= cap;
     s.appendChild(svg("rect", {
       x: m.l + i * bw + (bw - w) / 2, y: Y(v), width: w, height: Math.max(0.5, Y(0) - Y(v)),
@@ -2492,8 +2499,9 @@ function burnPressureChart(host, t) {
       tip.replaceChildren(tipRows([
         ["blocks", num(p.height) + (p.height_end != null && p.height_end !== p.height ? "\u2013" + num(p.height_end) : "")],
         ["burned", coins(p.block_burned)],
-        ["busiest block", coins(p.max_block_burned) + " (" + ((p.max_block_burned || 0) * 100 / cap).toFixed(1) + "% of cap)"],
+        ["busiest block", coins(p.max_block_burned) + " (" + ((p.max_block_burned || 0) * 100 / Math.max(1, cap)).toFixed(1) + "% of cap)"],
         ["average", coins(Math.round((p.block_burned || 0) / Math.max(1, p.blocks || 1)))],
+        ["cap then", coinShort(cap) + " / block"],
       ]));
       tip.classList.add("on");
       placeTip(box, tip, ((m.l + i * bw + bw / 2) / W) * rect.width, ev.clientY - rect.top);
@@ -2501,8 +2509,25 @@ function burnPressureChart(host, t) {
     hit.addEventListener("pointerleave", () => tip.classList.remove("on"));
     s.appendChild(hit);
   });
-  s.appendChild(svg("line", { x1: m.l, x2: W - m.r, y1: Y(cap), y2: Y(cap), stroke: COL().fire, "stroke-width": 1.5, "stroke-dasharray": "6 5" }));
-  s.appendChild(svgText(W - m.r, Y(cap) - 6, coinShort(cap) + " / block cap", COL().fire, 10, "end", 600));
+  // The cap reference: a step, bucket by bucket, with a connector where it
+  // rises so the 100 -> 1,000 MDW jump is visible and not a jump in the bars.
+  let prevY = null;
+  pts.forEach((p, i) => {
+    const cap = caps[i];
+    const x0 = m.l + i * bw, x1 = x0 + bw, y = Y(cap);
+    s.appendChild(svg("line", { x1: x0, x2: x1, y1: y, y2: y, stroke: COL().fire, "stroke-width": 1.5, "stroke-dasharray": "6 5" }));
+    if (prevY !== null && Math.abs(prevY - y) > 0.5) {
+      s.appendChild(svg("line", { x1: x0, x2: x0, y1: prevY, y2: y, stroke: COL().fire, "stroke-width": 1.5, "stroke-dasharray": "6 5", opacity: .8 }));
+    }
+    prevY = y;
+  });
+  s.appendChild(svgText(W - m.r, Y(caps[caps.length - 1]) - 6, coinShort(caps[caps.length - 1]) + " / block cap", COL().fire, 10, "end", 600));
+  const raised = pts.findIndex((p, i) => i > 0 && caps[i] !== caps[i - 1]);
+  if (raised > 0 && t.h_burn_cap_raise != null) {
+    const x = m.l + raised * bw;
+    s.appendChild(svg("line", { x1: x, x2: x, y1: m.t, y2: m.t + ph, stroke: COL().gold, "stroke-width": 1, "stroke-dasharray": "3 4", opacity: .7 }));
+    s.appendChild(svgText(x + 4, m.t + 10, "cap steps up at " + num(t.h_burn_cap_raise), COL().gold, 9, "start", 600));
+  }
   box.appendChild(s);
   host.appendChild(box);
   return box;
@@ -2549,7 +2574,7 @@ async function turnstilePage() {
     kpi("migrated to PQ", coin2(p.migrated || 0), drained.toFixed(2) + "% of the pool"),
     kpi("legacy supply remaining", coin2(p.remaining || 0), "still in legacy outputs"),
     kpi("consensus cap remaining", coin2(p.remaining_cap || 0), "of " + coin2(p.opening_cap || 0) + " schedule ceiling", { small: true }),
-    kpi("burn cap", coinShort(t.burn_cap_per_block || 0), "per block"),
+    kpi("burn cap", coinShort(t.burn_cap_active || t.burn_cap_per_block || 0), t.burn_cap_raised ? "per block since block " + num(t.h_burn_cap_raise) : "per block \u00b7 steps up to " + coinShort(t.burn_cap_after || 0) + " at block " + num(t.h_burn_cap_raise)),
     kpi("24h burn rate", coin2(p.burn_24h || 0), num(p.blocks_24h || 0) + " blocks \u00b7 drain in " + (p.days_to_drain != null ? dur(p.days_to_drain * 86400) : "\u2014")),
     kpi("PQ UTXOs", num(t.pq_utxos || 0), "in this node's set"),
     kpi("PQ mempool", num(t.pq_mempool_count || 0), num(t.pq_mempool_bytes || 0) + " bytes"),
@@ -2627,9 +2652,9 @@ async function turnstilePage() {
     hero,
     kpis,
     section("The legacy pool being eaten", "block " + num(t.h_pq) + " \u2192 tip", ...chartBody),
-    section("Burn cap pressure", coinShort(t.burn_cap_per_block || 0) + " a block",
-      h("div", { class: "chart" }, h("div", { class: "k" }, "busiest block per bucket, against the dashed cap"), pressureHost),
-      h("div", { class: "note" }, "Bars are the busiest single block in each bucket, so a saturated block reaches the dashed line. A block may burn at most " + coinShort(t.burn_cap_per_block || 0) + "; the tooltip gives the bucket's total and average.")),
+    section("Burn cap pressure", coinShort(t.burn_cap_active || t.burn_cap_per_block || 0) + " a block" + (t.burn_cap_raised ? "" : " until block " + num(t.h_burn_cap_raise)),
+      h("div", { class: "chart" }, h("div", { class: "k" }, "busiest block per bucket, against the dashed cap in force then"), pressureHost),
+      h("div", { class: "note" }, "Bars are the busiest single block in each bucket, so a saturated block reaches the dashed line. A block may burn at most " + coinShort(t.burn_cap_active || t.burn_cap_per_block || 0) + " now" + (t.burn_cap_raised ? "" : ", rising from " + coinShort(t.burn_cap_active || t.burn_cap_per_block || 0) + " to " + coinShort(t.burn_cap_after || 0) + " at block " + num(t.h_burn_cap_raise)) + ": the reference steps with it, and a 100 MDW block from before the raise keeps reading as a full block. The tooltip gives the bucket's total, average and the cap then.")),
     section("Recent migrations", num(recent.length) + " blocks with burns", recentBody),
     h("div", { class: "note" }, "Read from this node's stored headers and PQ payloads. Mints in a valid post-fork block name burns of the same value, so a block's burned figure is its mint total. The consensus cap counts the emission schedule, not what was minted: the per-bond taper withheld part of it before activation, which is the gap between the cap and the real supply."));
   schedule(turnstilePage, 20000);

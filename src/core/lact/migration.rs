@@ -521,6 +521,9 @@ mod tests {
             h_pq: 10,
             h_sunset: 20,
             max_burn_per_block: 1_000_000,
+            // No step-up: these tests pin one cap, not the schedule's raise.
+            h_burn_cap_raise: u64::MAX,
+            max_burn_per_block_v2: 1_000_000,
         };
         state.height = 1;
         let mut rng = TestRng { state: 11 };
@@ -549,6 +552,9 @@ mod tests {
             h_pq: 10,
             h_sunset: 20,
             max_burn_per_block: 1_000_000,
+            // No step-up: these tests pin one cap, not the schedule's raise.
+            h_burn_cap_raise: u64::MAX,
+            max_burn_per_block_v2: 1_000_000,
         };
         let mut rng = TestRng { state: 12 };
         let mut pool = MigrationPool::with_limits(4);
@@ -601,6 +607,9 @@ mod tests {
             h_pq: 10,
             h_sunset: 20,
             max_burn_per_block: 1_000_000,
+            // No step-up: these tests pin one cap, not the schedule's raise.
+            h_burn_cap_raise: u64::MAX,
+            max_burn_per_block_v2: 1_000_000,
         };
         state.height = 10;
         let mut rng = TestRng { state: 14 };
@@ -624,6 +633,8 @@ mod tests {
             h_pq: 10,
             h_sunset: 20,
             max_burn_per_block: 400_000,
+            h_burn_cap_raise: u64::MAX,
+            max_burn_per_block_v2: 400_000,
         };
         state.height = 1;
         let mut rng = TestRng { state: 13 };

@@ -1450,6 +1450,9 @@ fn gates() -> crate::core::turnstile::Turnstile {
         // Above the fixture coin's value, so the caps only bite where a test
         // sets them: (c) lowers it deliberately.
         max_burn_per_block: 2_000_000,
+        // No step-up: these fixtures run the phase diagram in a few blocks.
+        h_burn_cap_raise: u64::MAX,
+        max_burn_per_block_v2: 2_000_000,
     }
 }
 
@@ -1636,6 +1639,300 @@ fn a_burn_after_the_sunset_is_refused() {
     assert!(
         err.to_string().contains("after the turnstile sealed"),
         "expected the sunset to refuse the burn, got: {err:#}"
+    );
+    assert_eq!(state.legacy_pool_remaining, pool0);
+}
+
+// ── The burn cap's step-up at `H_BURN_CAP_RAISE` ─────────────────────────
+
+/// A chain at `height` holding one legacy coin of `value`, judged by the
+/// default turnstile schedule.
+///
+/// The height is set synthetically, as the fixtures above do: the escalator's
+/// window is padded to the length that height implies and the target is made
+/// as easy as a target can be, because the proof of work is taken as checked
+/// and what these tests pin is the cap a block is judged by.
+fn cap_fixture(
+    height: u64,
+    value: u64,
+) -> (
+    LactContext,
+    State,
+    Vec<u64>,
+    LactUtxoSet,
+    crate::core::mw::builder::Spendable,
+) {
+    let ctx = LactContext::lab();
+    let (mut state, _) = chain();
+    state.height = height;
+    state.timestamp =
+        crate::core::state::current_timestamp().saturating_sub(TARGET_BLOCK_TIME);
+    state.target = [0xffu8; 32];
+    pad_escalation_window(&mut state);
+    let ts = vec![state.timestamp; MEDIAN_TIME_PAST_WINDOW];
+    let lact = LactUtxoSet::new(ctx.clone());
+    let coin = legacy_coin(&mut state, value);
+    (ctx, state, ts, lact, coin)
+}
+
+/// A whole-coin migration at the fixture's height, built and not applied.
+fn cap_migration(
+    ctx: &LactContext,
+    state: &State,
+    ts: &[u64],
+    coin: &crate::core::mw::builder::Spendable,
+    rng: &mut TestRng,
+) -> (LactBatch, [u8; 32]) {
+    let (recipient, _) = wallet(31);
+    migration_block(ctx, state, ts, coin, coin.value, &recipient, rng)
+}
+
+/// `envelope`'s block with `body` in place of its transaction.
+///
+/// The envelope carries what a body does not affect — timestamp, target, chain
+/// weight, the relay and registrations — and the state root is recomputed from
+/// the body the block actually carries, so the result is a block the apply path
+/// can judge. Needed where a builder refuses to assemble the body under test
+/// (`build_template_relayed` will not build a post-fork body whose fee no
+/// coinbase can claim), which is itself the rule being checked.
+fn swap_body(state: &State, mut envelope: Batch, body: crate::core::mw::Transaction) -> Batch {
+    envelope.body = body;
+    let next = crate::core::state::apply_body(state, &envelope.body, None, 0)
+        .expect("the body applies on its own");
+    envelope.state_root = next.state_root();
+    envelope
+}
+
+/// `H_BURN_CAP_RAISE - 1` (104,999) is still judged by 100 MDW: exactly the
+/// cap applies, one unit over it does not, and the state is untouched when it
+/// is refused.
+#[test]
+fn the_block_before_the_raise_still_burns_at_most_a_hundred_coins() {
+    use crate::core::turnstile::{
+        max_turnstile_burn_per_block, H_BURN_CAP_RAISE, MAX_TURNSTILE_BURN_PER_BLOCK,
+        MAX_TURNSTILE_BURN_PER_BLOCK_V2,
+    };
+
+    let height = H_BURN_CAP_RAISE - 1;
+    assert_eq!(height, 104_999);
+    assert_eq!(
+        max_turnstile_burn_per_block(height),
+        MAX_TURNSTILE_BURN_PER_BLOCK
+    );
+    assert_eq!(
+        max_turnstile_burn_per_block(height + 1),
+        MAX_TURNSTILE_BURN_PER_BLOCK_V2,
+        "the very next block is the raised one"
+    );
+
+    // Exactly the cap applies, and the pool falls by what burned.
+    let (ctx, mut state, ts, mut lact, coin) =
+        cap_fixture(height, MAX_TURNSTILE_BURN_PER_BLOCK);
+    let pool0 = state.legacy_pool_remaining;
+    let mut rng = TestRng { state: 6_101 };
+    let (block, burn_ref) = cap_migration(&ctx, &state, &ts, &coin, &mut rng);
+    apply_gated(&mut state, &mut lact, &block, &ts, &Default::default())
+        .expect("100 MDW is exactly the cap");
+    assert_eq!(
+        state.legacy_pool_remaining,
+        pool0 - MAX_TURNSTILE_BURN_PER_BLOCK
+    );
+    assert!(state.utxos.contains_key(&burn_ref), "the burn is a UTXO");
+
+    // One unit over the cap: refused, and nothing moved.
+    let (ctx, mut state, ts, mut lact, coin) =
+        cap_fixture(height, MAX_TURNSTILE_BURN_PER_BLOCK + 1);
+    let pool0 = state.legacy_pool_remaining;
+    let utxos = state.utxos.len();
+    let mut rng = TestRng { state: 6_102 };
+    let (block, _) = cap_migration(&ctx, &state, &ts, &coin, &mut rng);
+    let err = apply_gated(&mut state, &mut lact, &block, &ts, &Default::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("per-block cap"),
+        "expected the velocity cap to refuse it, got: {err:#}"
+    );
+    assert_eq!(state.legacy_pool_remaining, pool0, "nothing burned");
+    assert_eq!(state.utxos.len(), utxos, "nothing moved");
+    assert_eq!(state.height, height);
+}
+
+/// `H_BURN_CAP_RAISE` (105,000) accepts a single-output burn of up to 1,000
+/// MDW — including the 105.999975 MDW output the raise exists for — and
+/// refuses one unit over it, with the pool still bounding the total.
+#[test]
+fn the_raise_lets_one_output_up_to_a_thousand_coins_migrate() {
+    use crate::core::turnstile::{
+        H_BURN_CAP_RAISE, MAX_TURNSTILE_BURN_PER_BLOCK, MAX_TURNSTILE_BURN_PER_BLOCK_V2,
+    };
+    use crate::core::types::COIN;
+
+    let height = H_BURN_CAP_RAISE;
+    assert_eq!(height, 105_000);
+    assert_eq!(MAX_TURNSTILE_BURN_PER_BLOCK_V2, 1_000 * COIN);
+
+    // The output that motivated the raise: 105.999975 MDW, burned whole. It
+    // could not be migrated at 104,999 (see the test above) because it is over
+    // the 100 MDW cap and a legacy output keeps no change to split it with.
+    let awkward = 105 * COIN + 99_997_500;
+    assert_eq!(awkward, 10_599_997_500, "105.999975 MDW");
+    assert!(awkward > MAX_TURNSTILE_BURN_PER_BLOCK);
+    let (ctx, mut state, ts, mut lact, coin) = cap_fixture(height, awkward);
+    let pool0 = state.legacy_pool_remaining;
+    let mut rng = TestRng { state: 6_201 };
+    let (block, burn_ref) = cap_migration(&ctx, &state, &ts, &coin, &mut rng);
+    apply_gated(&mut state, &mut lact, &block, &ts, &Default::default())
+        .expect("105.999975 MDW applies at the raise");
+    assert_eq!(state.legacy_pool_remaining, pool0 - awkward);
+    assert!(!state.utxos.contains_key(&coin.commitment), "the coin is spent");
+    assert!(state.utxos.contains_key(&burn_ref), "the burn is a UTXO");
+
+    // Exactly the raised cap.
+    let (ctx, mut state, ts, mut lact, coin) =
+        cap_fixture(height, MAX_TURNSTILE_BURN_PER_BLOCK_V2);
+    let pool0 = state.legacy_pool_remaining;
+    let mut rng = TestRng { state: 6_202 };
+    let (block, _) = cap_migration(&ctx, &state, &ts, &coin, &mut rng);
+    apply_gated(&mut state, &mut lact, &block, &ts, &Default::default())
+        .expect("1,000 MDW is exactly the raised cap");
+    assert_eq!(
+        state.legacy_pool_remaining,
+        pool0 - MAX_TURNSTILE_BURN_PER_BLOCK_V2
+    );
+
+    // One unit over it.
+    let (ctx, mut state, ts, mut lact, coin) =
+        cap_fixture(height, MAX_TURNSTILE_BURN_PER_BLOCK_V2 + 1);
+    let pool0 = state.legacy_pool_remaining;
+    let mut rng = TestRng { state: 6_203 };
+    let (block, _) = cap_migration(&ctx, &state, &ts, &coin, &mut rng);
+    let err = apply_gated(&mut state, &mut lact, &block, &ts, &Default::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("per-block cap"),
+        "expected the raised cap to refuse it, got: {err:#}"
+    );
+    assert_eq!(state.legacy_pool_remaining, pool0);
+
+    // The hard pool cap is unchanged: a burn the cap allows is still refused
+    // when the pool holds less than it.
+    let (ctx, mut state, ts, mut lact, coin) =
+        cap_fixture(height, MAX_TURNSTILE_BURN_PER_BLOCK_V2);
+    state.legacy_pool_remaining = MAX_TURNSTILE_BURN_PER_BLOCK_V2 - 1;
+    let mut rng = TestRng { state: 6_204 };
+    let (block, _) = cap_migration(&ctx, &state, &ts, &coin, &mut rng);
+    let err = apply_gated(&mut state, &mut lact, &block, &ts, &Default::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("remains in the legacy pool"),
+        "expected the pool cap to refuse it, got: {err:#}"
+    );
+}
+
+/// The raise moves the per-block cap and nothing else: at 105,000 a legacy
+/// change output is still refused, a non-zero legacy fee is still refused,
+/// and the sunset still seals the pool.
+#[test]
+fn the_raise_relaxes_no_other_post_fork_rule() {
+    use crate::core::lact::burn::BurnNote;
+    use crate::core::turnstile::{H_BURN_CAP_RAISE, H_SUNSET};
+    use crate::core::types::COIN;
+
+    let height = H_BURN_CAP_RAISE;
+
+    // A burn that keeps change: the change output is a legacy output, and
+    // after `H_PQ` the only legal one is a burn.
+    let (ctx, mut state, ts, mut lact, coin) = cap_fixture(height, 105 * COIN);
+    let mut rng = TestRng { state: 6_301 };
+    let (recipient, _) = wallet(32);
+    let (miner, _) = wallet(90);
+    let (burn, note) = burn_transaction(
+        &coin,
+        100 * COIN,
+        &recipient,
+        &WalletKeys::random().address(),
+    );
+    assert_eq!(burn.output_count(), 2, "the fixture keeps 5 MDW of change");
+    let burn_ref = note.output().expect("burn output").commitment;
+    let mint = mint_tx(
+        &ctx,
+        100 * COIN,
+        burn_ref,
+        BurnNote::recipient_of(&recipient),
+        &recipient,
+        &recipient,
+        &mut rng,
+    );
+    let reward = pq_coinbase(&ctx, block_reward(height), &miner, &mut rng).0;
+    let block = LactBatch {
+        batch: body_only(&state, &ts, burn),
+        txs: vec![reward, mint],
+    };
+    let err = apply_gated(&mut state, &mut lact, &block, &ts, &Default::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("not a turnstile burn"),
+        "expected the legacy change to be refused, got: {err:#}"
+    );
+
+    // A fee of one unit: no legacy coinbase can claim it after `H_PQ`, so a
+    // kernel that charges one is refused.
+    let (ctx, mut state, ts, mut lact, coin) = cap_fixture(height, 105 * COIN);
+    let mut rng = TestRng { state: 6_302 };
+    let note = BurnNote {
+        value: 105 * COIN - 1,
+        mask: crate::core::mw::crypto::random_scalar().to_bytes(),
+        recipient: BurnNote::recipient_of(&recipient),
+    };
+    let paid = crate::core::mw::builder::build_transaction_with_burn(
+        std::slice::from_ref(&coin),
+        &[],
+        Some(&note),
+        &WalletKeys::random().address(),
+        1,
+        0,
+    )
+    .expect("burn with a fee");
+    assert_eq!(paid.tx.output_count(), 1, "no change: the fee is the only other value");
+    assert_eq!(paid.tx.fee().expect("fee"), 1);
+    let burn_ref = note.output().expect("burn output").commitment;
+    let mint = mint_tx(
+        &ctx,
+        note.value,
+        burn_ref,
+        BurnNote::recipient_of(&recipient),
+        &recipient,
+        &recipient,
+        &mut rng,
+    );
+    let reward = pq_coinbase(&ctx, block_reward(height), &miner, &mut rng).0;
+    // The builder will not assemble a post-fork body whose fee no coinbase can
+    // claim — which is the rule under test — so the envelope comes from a
+    // fee-free burn of the same coin and only the body is swapped in. The
+    // state root is recomputed from the body the block actually carries.
+    let (fee_free, _) = burn_transaction(
+        &coin,
+        coin.value,
+        &recipient,
+        &WalletKeys::random().address(),
+    );
+    let envelope = body_only(&state, &ts, fee_free);
+    let block = LactBatch {
+        batch: swap_body(&state, envelope, paid.tx),
+        txs: vec![reward, mint],
+    };
+    let err = apply_gated(&mut state, &mut lact, &block, &ts, &Default::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("charges a legacy fee"),
+        "expected the legacy fee to be refused, got: {err:#}"
+    );
+
+    // And the sunset still comes first: at `H_SUNSET` no legacy spend at all.
+    assert_eq!(H_SUNSET, 130_200);
+    let (ctx, mut state, ts, mut lact, coin) = cap_fixture(H_SUNSET, 100 * COIN);
+    let pool0 = state.legacy_pool_remaining;
+    let mut rng = TestRng { state: 6_303 };
+    let (block, _) = cap_migration(&ctx, &state, &ts, &coin, &mut rng);
+    let err = apply_gated(&mut state, &mut lact, &block, &ts, &Default::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("sealed"),
+        "expected the sunset to refuse every legacy burn, got: {err:#}"
     );
     assert_eq!(state.legacy_pool_remaining, pool0);
 }

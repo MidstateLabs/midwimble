@@ -658,13 +658,17 @@ enter only through `/lact/migrate`, as a burn and its mint drawn together. A
 burn is never relayed as a standalone legacy transaction, at any height: only a
 block whose PQ payload mints it may carry one. From **block 130,200**
 (`H_SUNSET`, 30 days later) it is sealed: no legacy spend of any kind is valid.
-A per-block velocity cap of **100 MDW** bounds how much one block may burn, on
-top of a hard supply cap, so a curve break cannot drain the pool in a block.
-The pool holds at most about **15,650 MDW** at activation (what the emission
-schedule issued before `87,000`; the per-bond taper withheld some, so the real
-figure is lower), which makes a full drain at the cap at least ~156 blocks,
-about 2.6 hours — long enough to see it happen on chain, and short enough that
-the hard pool cap, not the velocity cap, is what bounds the loss.
+A per-block velocity cap bounds how much one block may burn, on top of a hard
+supply cap, so a curve break cannot drain the pool in a block. The cap is
+**100 MDW** until block 105,000 and **1,000 MDW** from it on: an output is
+burned whole and keeps no change, so without the step-up a single UTXO above
+100 MDW could never be migrated at all. Every block below 105,000 is still
+validated at 100 MDW. The pool holds at most about **15,650 MDW** at
+activation (what the emission schedule issued before `87,000`; the per-bond
+taper withheld some, so the real figure is lower), which makes a full drain at
+the first cap at least ~156 blocks, about 2.6 hours — long enough to see it
+happen on chain, and short enough that the hard pool cap, not the velocity cap,
+is what bounds the loss.
 
 What a block may carry is fixed:
 
@@ -710,6 +714,14 @@ Upcoming:
   load a v2.0.0 database's PQ set rather than run on the wrong parameters, and
   that refusal happens at startup, so the upgrade path is a fresh `--data-dir`
   resynced from a checkpoint (`docs/releases/v2.0.4.md`).
+- **Block 105,000 (scheduled 28 December 2026, 01:41 UTC):** the per-block burn
+  cap steps up from 100 MDW to 1,000 MDW, so a single legacy output worth more
+  than 100 MDW — which cannot be split once the pool is exit-only — can
+  migrate. Every block below 105,000 keeps the 100 MDW rule, and nothing else
+  moves: legacy change is still refused, a legacy fee is still refused, and
+  the hard pool cap is unchanged. **Every node must upgrade before this
+  height:** a node still judging burns at 100 MDW refuses the first block that
+  burns more and leaves the chain.
 - **Block 130,200 (`H_SUNSET`, 14 January 2027, 13:41 UTC):** the legacy pool is
   sealed for good. Any legacy value not migrated by then is unspendable.
 

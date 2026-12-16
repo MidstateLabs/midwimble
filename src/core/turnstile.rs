@@ -17,7 +17,7 @@
 //!   Whatever is left is unspendable by construction, and the PQ chain carries
 //!   the supply from there.
 //!
-//! # The two caps
+//! # The caps
 //!
 //! [`H_PQ`] makes the pool exit-only, which is not the same as safe. Someone who
 //! breaks Curve25519 can forge a legacy spend — the ownership check is a curve
@@ -25,11 +25,18 @@
 //! against value that never existed. Two bounds make that expensive instead of
 //! instantaneous:
 //!
-//! - a **per-block velocity cap** ([`MAX_TURNSTILE_BURN_PER_BLOCK`]), so one
-//!   block cannot take the whole pool;
+//! - a **per-block velocity cap** ([`MAX_TURNSTILE_BURN_PER_BLOCK`], raised to
+//!   [`MAX_TURNSTILE_BURN_PER_BLOCK_V2`] at [`H_BURN_CAP_RAISE`]), so one block
+//!   cannot take the whole pool;
 //! - a **hard pool cap**: the total burned over the chain's life may never exceed
 //!   what the legacy schedule ever issued (`legacy_pool_at`), which is carried in
 //!   chain state and audited per block.
+//!
+//! The velocity cap steps up once, at [`H_BURN_CAP_RAISE`], because a legacy
+//! output is burned whole: without the raise a single UTXO above 100 MDW could
+//! never be migrated at all. The step-up is a function of the block's height
+//! ([`max_turnstile_burn_per_block`]), so every block below it is still judged
+//! by the rule it was mined under.
 //!
 //! Together they bound a break to the pool's size and stretch it over thousands
 //! of blocks, which is time to notice and to act — not immunity. The honest
@@ -56,7 +63,7 @@ pub const PQ_SUNSET_BLOCKS: u64 = 43_200;
 /// The height at which the legacy pool is sealed.
 pub const H_SUNSET: u64 = H_PQ + PQ_SUNSET_BLOCKS;
 
-/// The most value one block may burn.
+/// The most value one block may burn, before the cap steps up.
 ///
 /// 100 coins against a pool that holds at most about 15,650 coins when it
 /// becomes exit-only (`issued_before(H_PQ)`; the per-bond taper withheld some
@@ -65,8 +72,58 @@ pub const H_SUNSET: u64 = H_PQ + PQ_SUNSET_BLOCKS;
 /// blocks — about 2.6 hours — and is visible on chain the whole way. That is
 /// time to see a break, not a comfortable margin to organise a response in; the
 /// hard pool cap is what bounds the loss. A legitimate migration is nothing
-/// like this large.
+/// like this large — but one *is* larger than this whenever a single output is,
+/// which is what [`H_BURN_CAP_RAISE`] is for.
 pub const MAX_TURNSTILE_BURN_PER_BLOCK: u64 = 100 * COIN;
+
+/// The height at which the per-block burn cap steps up to
+/// [`MAX_TURNSTILE_BURN_PER_BLOCK_V2`].
+///
+/// A legacy output is burned whole: no change, no fee, and the pool is
+/// exit-only, so the only way out of a UTXO is one burn of its entire value.
+/// An output worth more than [`MAX_TURNSTILE_BURN_PER_BLOCK`] therefore cannot
+/// migrate at all under that cap, and there is nothing its owner can do about
+/// it after [`H_PQ`] (before it, a legacy send-to-self splits the coin). This
+/// height is when the cap rises so those outputs can move.
+///
+/// Announced ahead of time like [`H_PQ`]: the rule is a function of the block's
+/// height, so every block below it is still validated under 100 MDW and a node
+/// that has not upgraded stops following the chain at the first block that
+/// burns more.
+pub const H_BURN_CAP_RAISE: u64 = 105_000;
+
+/// The most value one block may burn from [`H_BURN_CAP_RAISE`] on.
+///
+/// 1,000 coins: enough for any output a wallet is likely to hold, and still a
+/// sixteenth of what the pool holds at activation, so a break of the legacy
+/// curve is still a drain spread over many blocks rather than one block. The
+/// hard pool cap is unchanged and bounds the total either way.
+pub const MAX_TURNSTILE_BURN_PER_BLOCK_V2: u64 = 1_000 * COIN;
+
+/// The per-block burn cap at `height`.
+///
+/// # Postconditions
+/// - `0` at or after [`H_SUNSET`]: the pool is sealed and no burn is valid.
+/// - [`MAX_TURNSTILE_BURN_PER_BLOCK_V2`] in `[H_BURN_CAP_RAISE, H_SUNSET)`.
+/// - [`MAX_TURNSTILE_BURN_PER_BLOCK`] everywhere else, including below
+///   [`H_PQ`], which is what [`Turnstile::burn_budget`] has always answered
+///   there (a burn before activation is a curiosity, not a rule change).
+pub const fn max_turnstile_burn_per_block(height: u64) -> u64 {
+    if height >= H_SUNSET {
+        0
+    } else if height >= H_BURN_CAP_RAISE {
+        MAX_TURNSTILE_BURN_PER_BLOCK_V2
+    } else {
+        MAX_TURNSTILE_BURN_PER_BLOCK
+    }
+}
+
+// The schedule is an ordering, and a height that moved out of it would be a
+// silent split: the raise has to sit inside the exit window it serves, and it
+// has to raise something.
+const _: () = assert!(H_BURN_CAP_RAISE > H_PQ);
+const _: () = assert!(H_BURN_CAP_RAISE < H_SUNSET);
+const _: () = assert!(MAX_TURNSTILE_BURN_PER_BLOCK_V2 > MAX_TURNSTILE_BURN_PER_BLOCK);
 
 /// The gates a block is judged by, and the cap it is held to.
 ///
@@ -77,7 +134,12 @@ pub const MAX_TURNSTILE_BURN_PER_BLOCK: u64 = 100 * COIN;
 pub struct Turnstile {
     pub h_pq: u64,
     pub h_sunset: u64,
+    /// The per-block cap below `h_burn_cap_raise`.
     pub max_burn_per_block: u64,
+    /// The height the cap steps up at. `u64::MAX` for a schedule with no raise.
+    pub h_burn_cap_raise: u64,
+    /// The per-block cap from `h_burn_cap_raise` on.
+    pub max_burn_per_block_v2: u64,
 }
 
 impl Default for Turnstile {
@@ -86,6 +148,8 @@ impl Default for Turnstile {
             h_pq: H_PQ,
             h_sunset: H_SUNSET,
             max_burn_per_block: MAX_TURNSTILE_BURN_PER_BLOCK,
+            h_burn_cap_raise: H_BURN_CAP_RAISE,
+            max_burn_per_block_v2: MAX_TURNSTILE_BURN_PER_BLOCK_V2,
         }
     }
 }
@@ -114,12 +178,25 @@ impl Turnstile {
         u64::try_from(issued_before(self.h_pq)).unwrap_or(u64::MAX)
     }
 
+    /// The per-block burn cap at `height`, before the sealing test.
+    ///
+    /// # Postconditions
+    /// - `max_burn_per_block_v2` from `h_burn_cap_raise` on, and
+    ///   `max_burn_per_block` below it.
+    pub fn max_burn_at(&self, height: u64) -> u64 {
+        if height >= self.h_burn_cap_raise {
+            self.max_burn_per_block_v2
+        } else {
+            self.max_burn_per_block
+        }
+    }
+
     /// The per-block burn budget at `height`: what the velocity cap allows.
     pub fn burn_budget(&self, height: u64) -> u64 {
         if self.sealed(height) {
             0
         } else {
-            self.max_burn_per_block
+            self.max_burn_at(height)
         }
     }
 
@@ -249,6 +326,9 @@ mod tests {
             h_pq: 10,
             h_sunset: 20,
             max_burn_per_block: 1_000,
+            // This schedule has no step-up: its blocks are judged by one cap.
+            h_burn_cap_raise: u64::MAX,
+            max_burn_per_block_v2: 1_000,
         }
     }
 
@@ -275,6 +355,61 @@ mod tests {
         assert_eq!(H_SUNSET, H_PQ + PQ_SUNSET_BLOCKS);
         assert_eq!((H_SUNSET - H_PQ) / 1_440, 30, "1,440 blocks a day");
         assert!(H_PQ > 0, "activation is a height, not genesis");
+    }
+
+    /// The velocity cap steps up once, at its height, and nothing below that
+    /// height moves: every block already mined is still judged by 100 MDW.
+    #[test]
+    fn the_cap_steps_up_at_its_height_and_not_before() {
+        assert_eq!(H_BURN_CAP_RAISE, 105_000);
+        assert!(H_PQ < H_BURN_CAP_RAISE && H_BURN_CAP_RAISE < H_SUNSET);
+
+        // Below the raise, including every block already on chain.
+        assert_eq!(max_turnstile_burn_per_block(0), MAX_TURNSTILE_BURN_PER_BLOCK);
+        assert_eq!(
+            max_turnstile_burn_per_block(H_PQ),
+            MAX_TURNSTILE_BURN_PER_BLOCK
+        );
+        assert_eq!(
+            max_turnstile_burn_per_block(H_BURN_CAP_RAISE - 1),
+            MAX_TURNSTILE_BURN_PER_BLOCK,
+            "104,999 is still 100 MDW"
+        );
+        // The raise and the whole window it serves.
+        assert_eq!(
+            max_turnstile_burn_per_block(H_BURN_CAP_RAISE),
+            MAX_TURNSTILE_BURN_PER_BLOCK_V2
+        );
+        assert_eq!(
+            max_turnstile_burn_per_block(H_SUNSET - 1),
+            MAX_TURNSTILE_BURN_PER_BLOCK_V2
+        );
+        // And the seal overrides it: a sealed pool has no budget at all.
+        assert_eq!(max_turnstile_burn_per_block(H_SUNSET), 0);
+        assert_eq!(max_turnstile_burn_per_block(H_SUNSET + 1), 0);
+
+        // The one cap is a thousand coins, and the raise is a strict increase.
+        assert_eq!(MAX_TURNSTILE_BURN_PER_BLOCK_V2, 1_000 * COIN);
+        assert!(MAX_TURNSTILE_BURN_PER_BLOCK_V2 > MAX_TURNSTILE_BURN_PER_BLOCK);
+    }
+
+    /// The struct version follows its own heights, and a schedule that states
+    /// no raise is judged by one cap at every height (what the pre-raise tests
+    /// rely on).
+    #[test]
+    fn the_struct_cap_follows_its_own_heights() {
+        let mut t = policy();
+        assert_eq!(t.burn_budget(19), 1_000, "no raise, so one cap");
+        t.h_burn_cap_raise = 15;
+        t.max_burn_per_block_v2 = 5_000;
+        assert_eq!(t.burn_budget(14), 1_000);
+        assert_eq!(t.burn_budget(15), 5_000);
+        assert_eq!(t.burn_budget(19), 5_000);
+        assert_eq!(t.burn_budget(20), 0, "the seal still wins");
+        // And the cap bites where it is declared to.
+        assert!(t.check_burn_limits(14, 1_001, 9_000).is_err());
+        assert!(t.check_burn_limits(15, 5_000, 9_000).is_ok());
+        assert!(t.check_burn_limits(15, 5_001, 9_000).is_err());
     }
 
     /// The velocity cap and the pool cap are each enforced, and the pool cap

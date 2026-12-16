@@ -32,7 +32,10 @@
 
 use super::{internal, unix_now, ApiError, SharedIndex};
 use crate::core::lact::tx::LactKind;
-use crate::core::turnstile::{Turnstile, H_PQ, H_SUNSET, MAX_TURNSTILE_BURN_PER_BLOCK};
+use crate::core::turnstile::{
+    max_turnstile_burn_per_block, Turnstile, H_BURN_CAP_RAISE, H_PQ, H_SUNSET,
+    MAX_TURNSTILE_BURN_PER_BLOCK_V2,
+};
 use crate::core::types::State;
 use crate::node::NodeHandle;
 use crate::storage::Storage;
@@ -338,6 +341,10 @@ fn build_report(
             "block_burned": burned,
             "max_block_burned": max_burned,
             "blocks": chunk.len(),
+            // The cap in force at the bucket's last block, so the chart's cap
+            // reference steps at `H_BURN_CAP_RAISE` instead of drawing one flat
+            // line at today's figure across the whole window.
+            "burn_cap": max_turnstile_burn_per_block(last.height),
         }));
     }
 
@@ -348,13 +355,18 @@ fn build_report(
         .filter(|p| p.burned > 0)
         .take(RECENT)
         .map(|p| {
+            // Utilisation against the cap that governed that block, not the one
+            // in force now: a 100 MDW burn before the raise was a full block and
+            // must not read as a tenth of one afterwards.
+            let cap = max_turnstile_burn_per_block(p.height).max(1);
             json!({
                 "height": p.height,
                 "timestamp": p.timestamp,
                 "hash": hex::encode(p.hash),
                 "burned": p.burned,
                 "tx_count": p.mints,
-                "cap_pct": ((p.burned as f64) * 100.0 / MAX_TURNSTILE_BURN_PER_BLOCK as f64 * 10.0).round() / 10.0,
+                "cap_pct": ((p.burned as f64) * 100.0 / cap as f64 * 10.0).round() / 10.0,
+                "burn_cap": max_turnstile_burn_per_block(p.height),
             })
         })
         .collect();
@@ -399,7 +411,15 @@ fn build_report(
         "blocks_to_sunset": blocks_to_sunset,
         "sunset_eta_secs": nominal_secs,
         "estimated_sunset_at": tip_ts.saturating_add(nominal_secs),
-        "burn_cap_per_block": MAX_TURNSTILE_BURN_PER_BLOCK,
+        // The velocity cap as the chain stands: 100 MDW/blk before
+        // `h_burn_cap_raise`, 1,000 MDW/blk from it until the seal. The old
+        // name is kept and now carries the active figure (identical to the
+        // constant until the raise), and the timetable is published beside it.
+        "burn_cap_per_block": max_turnstile_burn_per_block(anchor.height),
+        "h_burn_cap_raise": H_BURN_CAP_RAISE,
+        "burn_cap_active": max_turnstile_burn_per_block(anchor.height),
+        "burn_cap_after": MAX_TURNSTILE_BURN_PER_BLOCK_V2,
+        "burn_cap_raised": anchor.height >= H_BURN_CAP_RAISE,
         "pq_state": pq.state,
         "pq_ready": pq.ready,
         "pq_error": pq.error,
@@ -617,7 +637,7 @@ mod tests {
     /// block with no burns is not in the recent list.
     #[test]
     fn recent_lists_burns_with_their_cap_utilisation() {
-        let cap = MAX_TURNSTILE_BURN_PER_BLOCK;
+        let cap = max_turnstile_burn_per_block(H_PQ);
         let rows = vec![
             row(H_PQ, 1_000, 0, 10),
             row(H_PQ + 1, 1_060, cap, 10),
@@ -667,7 +687,7 @@ mod tests {
     /// whole chain.
     #[test]
     fn the_24h_rate_uses_only_the_last_day() {
-        let cap = MAX_TURNSTILE_BURN_PER_BLOCK;
+        let cap = max_turnstile_burn_per_block(H_PQ);
         let tip_ts = 10 * DAY;
         let rows = vec![
             row(H_PQ, DAY, 10 * COIN, 0),
@@ -690,5 +710,73 @@ mod tests {
         let expect = (opening - 13 * COIN) as f64 / (3 * COIN) as f64;
         assert!((days - expect).abs() < 1e-9, "{days} vs {expect}");
         assert!(cap > 0);
+    }
+
+    /// Utilisation is measured against the cap in force at the row's own
+    /// height: a 100 MDW burn filled a block before the raise and is a tenth of
+    /// one after it, and the series carries each bucket's cap so the chart's
+    /// reference can step there instead of drawing one flat line.
+    #[test]
+    fn cap_utilisation_follows_the_cap_at_each_rows_height() {
+        let before = max_turnstile_burn_per_block(H_BURN_CAP_RAISE - 1);
+        let after = max_turnstile_burn_per_block(H_BURN_CAP_RAISE);
+        assert_eq!(before, 100 * COIN);
+        assert_eq!(after, 1_000 * COIN);
+
+        let rows = vec![
+            row(H_BURN_CAP_RAISE - 1, 1_000, before, 10),
+            row(H_BURN_CAP_RAISE, 1_060, before, 10),
+            row(H_BURN_CAP_RAISE + 1, 1_120, after, 10),
+        ];
+        let anchor = Anchor {
+            height: H_BURN_CAP_RAISE + 2,
+            timestamp: 1_200,
+            supply: Turnstile::default().pool_at_activation(),
+            legacy_pool_remaining: Turnstile::default().pool_at_activation()
+                - before
+                - before
+                - after,
+        };
+        let j = build_report(&rows, H_BURN_CAP_RAISE - 1, &anchor, &pq(), 0, 1_300);
+        let recent = j["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0]["height"], H_BURN_CAP_RAISE + 1, "newest first");
+        assert_eq!(recent[0]["cap_pct"], 100.0);
+        assert_eq!(
+            recent[1]["cap_pct"], 10.0,
+            "the same 100 MDW burn is a tenth of the raised cap"
+        );
+        assert_eq!(
+            recent[2]["cap_pct"], 100.0,
+            "a 100 MDW block was full before the raise"
+        );
+
+        // The series states each bucket's cap, so the reference steps.
+        let series = j["series"].as_array().unwrap();
+        assert_eq!(series.len(), 3, "one block per bucket");
+        assert_eq!(series[0]["burn_cap"], before);
+        assert_eq!(series[1]["burn_cap"], after);
+        assert_eq!(series[2]["burn_cap"], after);
+
+        // And the report publishes the timetable beside the active figure.
+        assert_eq!(j["h_pq"], H_PQ);
+        assert_eq!(j["h_burn_cap_raise"], H_BURN_CAP_RAISE);
+        assert_eq!(j["burn_cap_active"], after);
+        assert_eq!(j["burn_cap_after"], after);
+        assert_eq!(j["burn_cap_per_block"], after);
+        assert_eq!(j["burn_cap_raised"], true);
+
+        // Below the raise the active figure is still the old cap.
+        let low = Anchor {
+            height: H_BURN_CAP_RAISE - 1,
+            timestamp: 1_000,
+            supply: anchor.supply,
+            legacy_pool_remaining: anchor.legacy_pool_remaining,
+        };
+        let j = build_report(&rows[..1], H_BURN_CAP_RAISE - 1, &low, &pq(), 0, 1_100);
+        assert_eq!(j["burn_cap_active"], before);
+        assert_eq!(j["burn_cap_per_block"], before);
+        assert_eq!(j["burn_cap_raised"], false);
+        assert_eq!(j["burn_cap_after"], after, "the timetable is still published");
     }
 }

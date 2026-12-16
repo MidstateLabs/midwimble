@@ -21,7 +21,10 @@ use crate::core::lact::tx::{LactKind, LactTx};
 use crate::core::mw::transaction::{Kernel, Output};
 use crate::core::orphan::full_weight;
 use crate::core::state::calculate_work;
-use crate::core::turnstile::{H_PQ, H_SUNSET, MAX_TURNSTILE_BURN_PER_BLOCK};
+use crate::core::turnstile::{
+    max_turnstile_burn_per_block, H_BURN_CAP_RAISE, H_PQ, H_SUNSET,
+    MAX_TURNSTILE_BURN_PER_BLOCK, MAX_TURNSTILE_BURN_PER_BLOCK_V2,
+};
 use crate::core::types::{block_reward, Batch, LactBatch, State, COINBASE_MATURITY};
 use crate::node::NodeHandle;
 use crate::sync::MAX_REORG_DEPTH;
@@ -1202,7 +1205,12 @@ pub async fn network(AxState(node): AxState<NodeHandle>) -> Json<Value> {
         "legacy_pool_burned": legacy_burned,
         "legacy_pool_cap_opening": opening_cap,
         "supply": state.supply,
+        // The velocity cap: the era-1 constant, what the next block may
+        // actually burn (`burn_cap`), and what it becomes at `h_burn_cap_raise`.
         "max_burn_per_block": MAX_TURNSTILE_BURN_PER_BLOCK,
+        "burn_cap": max_turnstile_burn_per_block(state.height),
+        "burn_cap_next": MAX_TURNSTILE_BURN_PER_BLOCK_V2,
+        "h_burn_cap_raise": H_BURN_CAP_RAISE,
         // The PQ set as this node holds it: what a reader needs to tell an
         // activated chain with no PQ traffic from one that has some.
         "pq": {

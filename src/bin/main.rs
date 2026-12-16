@@ -1118,9 +1118,11 @@ fn print_params() {
     out!("midstate anchor      height {MIDSTATE_BLOCK_HEIGHT}");
     out!("                     {MIDSTATE_BLOCK_HASH}");
     // The post-quantum schedule: when the legacy pool becomes exit-only, when it
-    // is sealed, and how much one block may move out of it.
+    // is sealed, and how much one block may move out of it — including the
+    // height the per-block cap steps up at.
     use midwimble::core::turnstile::{
-        H_PQ, H_SUNSET, MAX_TURNSTILE_BURN_PER_BLOCK, PQ_SUNSET_BLOCKS,
+        max_turnstile_burn_per_block, H_BURN_CAP_RAISE, H_PQ, H_SUNSET,
+        MAX_TURNSTILE_BURN_PER_BLOCK_V2, PQ_SUNSET_BLOCKS,
     };
     out!("");
     out!("post-quantum (LACT+)");
@@ -1133,9 +1135,15 @@ fn print_params() {
         utc(GENESIS_TIMESTAMP + H_SUNSET * TARGET_BLOCK_TIME)
     );
     out!(
-        "  turnstile cap      {} per block ({})",
-        format_amount(MAX_TURNSTILE_BURN_PER_BLOCK),
-        MAX_TURNSTILE_BURN_PER_BLOCK
+        "  turnstile cap      {} per block before height {H_BURN_CAP_RAISE} ({})",
+        format_amount(max_turnstile_burn_per_block(H_PQ)),
+        max_turnstile_burn_per_block(H_PQ)
+    );
+    out!(
+        "  turnstile cap      {} per block from height {H_BURN_CAP_RAISE} ({}, {})",
+        format_amount(MAX_TURNSTILE_BURN_PER_BLOCK_V2),
+        utc(GENESIS_TIMESTAMP + H_BURN_CAP_RAISE * TARGET_BLOCK_TIME),
+        MAX_TURNSTILE_BURN_PER_BLOCK_V2
     );
     out!("");
     out!(
@@ -2033,13 +2041,15 @@ fn run(cli: Cli) -> Result<()> {
                     if coins.is_empty() {
                         bail!("no spendable legacy MDW to migrate");
                     }
-                    // One block may burn at most the turnstile cap, and a
-                    // migration burns whole UTXOs with no change, so the coins
-                    // are packed into bundles the chain will accept. A single
-                    // coin over the cap cannot be split once the pool is
-                    // exit-only, and `migration_chunks` says so up front.
-                    let cap = midwimble::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK;
-                    let chunks = midwimble::wallet::pq::migration_chunks(&coins, cap)?;
+                    // One block may burn at most the turnstile cap in force at
+                    // the node's next block, and a migration burns whole UTXOs
+                    // with no change, so the coins are packed into bundles the
+                    // chain will accept. A single coin over that cap cannot be
+                    // split once the pool is exit-only, and `migration_chunks`
+                    // says up front whether it waits for the cap's step-up at
+                    // `H_BURN_CAP_RAISE` or is stranded.
+                    let cap = midwimble::core::turnstile::max_turnstile_burn_per_block(r.tip);
+                    let chunks = midwimble::wallet::pq::migration_chunks(&coins, cap, r.tip)?;
                     let total: u64 = coins.iter().map(|c| c.value).sum();
                     out!("");
                     out!("ONE WAY. This burns legacy MDW and mints PQ MDW:");

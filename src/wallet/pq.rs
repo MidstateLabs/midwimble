@@ -454,29 +454,64 @@ pub fn transfer(
 
 /// Packs `spend` into whole-UTXO bundles of at most `cap` each.
 ///
-/// A migration burns whole UTXOs and keeps no legacy change, and one block may
-/// burn at most [`crate::core::turnstile::MAX_TURNSTILE_BURN_PER_BLOCK`], so a
-/// wallet holding more than that has to move in several blocks. Coins are
+/// A migration burns whole UTXOs and keeps no legacy change, so `cap` is the
+/// per-block burn cap in force at the chain's next block
+/// ([`max_turnstile_burn_per_block`](crate::core::turnstile::max_turnstile_burn_per_block)):
+/// a wallet holding more than that has to move in several blocks. Coins are
 /// packed greedily in the order given; each bundle's sum is at most `cap`.
+///
+/// `height` is only used to explain a refusal: what an owner can do about an
+/// output over the cap depends on where the chain is (a legacy send-to-self
+/// exists only before `H_PQ`, and the cap rises at `H_BURN_CAP_RAISE`).
 ///
 /// # Postconditions
 /// - `Ok(bundles)` with `bundles.iter().flatten().count() == spend.len()` and
 ///   every bundle's total `<= cap`, or
-/// - `Err` naming the first coin larger than `cap`: a single legacy output is
-///   spent whole, so one over the cap can never be burned, before or after
-///   activation.
-pub fn migration_chunks(spend: &[Spendable], cap: u64) -> Result<Vec<Vec<Spendable>>> {
+/// - `Err` naming the first coin larger than `cap`, with the way out that
+///   actually exists at `height`: split it before activation, wait for the
+///   raise, or — over the raised cap too — that it is stranded.
+pub fn migration_chunks(
+    spend: &[Spendable],
+    cap: u64,
+    height: u64,
+) -> Result<Vec<Vec<Spendable>>> {
     if let Some(coin) = spend.iter().find(|s| s.value > cap) {
+        use crate::core::turnstile::{
+            H_BURN_CAP_RAISE, H_PQ, H_SUNSET, MAX_TURNSTILE_BURN_PER_BLOCK_V2,
+        };
+        use crate::core::types::format_amount;
+
+        let way_out = if height >= H_SUNSET {
+            format!(
+                "the legacy pool is sealed at block {H_SUNSET}, so no legacy spend of any kind — \
+                 burn included — can move it"
+            )
+        } else if height < H_PQ {
+            format!(
+                "a legacy output is burned whole and keeps no change, so it cannot be split once \
+                 the pool is exit-only at block {H_PQ}. Split it with a legacy send-to-self into \
+                 outputs of at most {} before then, then migrate again",
+                format_amount(cap)
+            )
+        } else if coin.value <= MAX_TURNSTILE_BURN_PER_BLOCK_V2 {
+            format!(
+                "it cannot be split in the meantime, because every legacy output after block \
+                 {H_PQ} must itself be a burn and keeps no change. It unlocks at block \
+                 {H_BURN_CAP_RAISE}, when the cap rises to {}",
+                format_amount(MAX_TURNSTILE_BURN_PER_BLOCK_V2)
+            )
+        } else {
+            format!(
+                "it is over the {} the cap reaches at block {H_BURN_CAP_RAISE}, and a legacy \
+                 output is burned whole and keeps no change, so it cannot be split once the pool \
+                 is exit-only at block {H_PQ}: that value is stranded",
+                format_amount(MAX_TURNSTILE_BURN_PER_BLOCK_V2)
+            )
+        };
         bail!(
-            "one spendable coin is {}, over the {} a block may burn: a legacy \
-             output is burned whole and keeps no change, so it cannot be split \
-             once the turnstile closes at block {}. Split it with a legacy \
-             send-to-self into outputs of at most {} before activation, then \
-             migrate again",
-            crate::core::types::format_amount(coin.value),
-            crate::core::types::format_amount(cap),
-            crate::core::turnstile::H_PQ,
-            crate::core::types::format_amount(cap)
+            "one spendable coin is {}, over the {} a block may burn: {way_out}",
+            format_amount(coin.value),
+            format_amount(cap)
         );
     }
     let mut bundles: Vec<Vec<Spendable>> = Vec::new();
@@ -826,7 +861,7 @@ mod tests {
             spendable(40 * crate::core::types::COIN),
             spendable(10 * crate::core::types::COIN),
         ];
-        let chunks = migration_chunks(&spend, cap).expect("chunks");
+        let chunks = migration_chunks(&spend, cap, crate::core::turnstile::H_PQ - 1).expect("chunks");
         assert_eq!(chunks.len(), 2, "60 alone, then 50+40+10");
         let totals: Vec<u64> = chunks
             .iter()
@@ -842,13 +877,59 @@ mod tests {
     #[test]
     fn a_single_coin_over_the_cap_is_refused_with_the_way_out() {
         let cap = 100 * crate::core::types::COIN;
-        let err = match migration_chunks(&[spendable(cap + 1)], cap) {
+        // Before the pool is exit-only, a legacy send-to-self can still split it.
+        let err = match migration_chunks(
+            &[spendable(cap + 1)],
+            cap,
+            crate::core::turnstile::H_PQ - 1,
+        ) {
             Ok(_) => panic!("a coin over the cap must be refused"),
             Err(e) => e,
         };
         let text = format!("{err}");
         assert!(text.contains("cannot be split"), "{text}");
         assert!(text.contains("send-to-self"), "{text}");
+    }
+
+    /// Between activation and the raise there is no way to split an output that
+    /// fits the raised cap: the wallet has to say it unlocks at the raise, not
+    /// offer a send-to-self that no longer exists.
+    #[test]
+    fn a_coin_over_the_cap_waits_for_the_raise_and_says_so() {
+        use crate::core::turnstile::{
+            max_turnstile_burn_per_block, H_BURN_CAP_RAISE, H_PQ,
+        };
+        use crate::core::types::COIN;
+
+        // 105.999975 MDW: the case that motivated the raise.
+        let coin = spendable(105 * COIN + 99_997_500);
+        assert_eq!(coin.value, 10_599_997_500, "105.999975 MDW");
+
+        let cap = max_turnstile_burn_per_block(H_PQ);
+        assert_eq!(cap, 100 * COIN);
+        let err = match migration_chunks(std::slice::from_ref(&coin), cap, H_PQ) {
+            Ok(_) => panic!("it does not fit the 100 MDW cap"),
+            Err(e) => e,
+        };
+        let text = format!("{err}");
+        assert!(text.contains("unlocks at block 105000"), "{text}");
+        assert!(!text.contains("send-to-self"), "there is none after H_PQ: {text}");
+
+        // At the raise the same coin packs whole, and a coin over the raised
+        // cap is named as stranded rather than left for the node to refuse.
+        let raised = max_turnstile_burn_per_block(H_BURN_CAP_RAISE);
+        assert_eq!(raised, 1_000 * COIN);
+        let chunks = migration_chunks(std::slice::from_ref(&coin), raised, H_BURN_CAP_RAISE)
+            .expect("one bundle at the raised cap");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), 1);
+
+        let err = match migration_chunks(&[spendable(raised + 1)], raised, H_BURN_CAP_RAISE) {
+            Ok(_) => panic!("1,000 MDW + 1 is over every cap"),
+            Err(e) => e,
+        };
+        let text = format!("{err}");
+        assert!(text.contains("stranded"), "{text}");
     }
 
     /// The derivation is the same one `walletd` uses: BLAKE3 over the BIP39 seed,
