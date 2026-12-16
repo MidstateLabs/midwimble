@@ -16,16 +16,24 @@ old chain has a dormant hash-based recovery claim under it either way.
 **Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
 31 October 2026. Not audited.
 
-The current release is **v2.1.3**, a sync and relay fix: a chunk applies only
-the PQ payload its verified header commits to, so a node left with stale
-post-reorg payload rows repairs itself as it syncs; a 64-block chunk paces its
-payload requests below the serving peer's rate-limit window and counts arriving
-payloads as progress, so it no longer times out mid-stream; and a node no longer
-bans a peer for relaying the bare legacy half of a valid PQ block — every
-v2.1.2 node, including a `midstate v7.1.5` wallet, broadcast it first.
-`--connect-only` keeps a node to its `--peer`s. The per-bond escalator at block
-**95,000** is unchanged (scheduled for 21 December 2026, 03:01 UTC, if blocks
-arrive on time).
+The current release is **v2.1.4**: three non-consensus fixes and a new
+explorer tab. A PQ wallet scan stops at the node's last block:
+`/lact/state`'s height is the height of the *next* block, so reading it as a
+tip asked for a block that does not exist (`no block at height 87778`) and
+threw away the coins the pass had already found. A PQ block template is
+trimmed to the serialized envelope its own node accepts — a relayed midstate
+header costs 4 units of weight and 144 bytes, so a full relay run beside a full
+PQ payload used to serialize past the 440,000-byte submit cap and be rejected
+by the node that built it. And the wallet's entropy is drawn through `OsRng`
+instead of opening `/dev/urandom` on every call, so a node at its descriptor
+limit no longer panics in its miner; the swarm's connection caps are sized to
+that descriptor budget too, and a node serving WebRTC wallets wants
+`LimitNOFILE=4096`. The explorer gains a `Turnstile` tab (`/#/turnstile`) that
+tracks the legacy pool draining into the PQ set, reporting the coins still in
+legacy outputs (`supply - burned`) apart from the consensus burn cap, and the
+`Network` page shows that honest figure with the cap beside it. The per-bond
+escalator at block **95,000** is unchanged (scheduled for 21 December 2026,
+03:01 UTC, if blocks arrive on time).
 **Every node, follower, pool and bond operator must run v2.1.1 or later before
 that block: it supersedes v2.1.0, whose `N` also counts idle bonds — so it
 charges premium this release does not and refuses blocks this release accepts,
@@ -35,8 +43,9 @@ hard per-bond block cap is gone.
 The escalator's `N` counts the bonds that are *in use* — those that signed the
 trailing 1,440-block window — so an idle registered bond set cannot move the
 schedule, and the built-in miner grinds the escalated target rather than the
-one the header claims. Notes: `docs/releases/v2.1.3.md` (v2.1.2's storage
-repair: `docs/releases/v2.1.2.md`; the escalator is v2.1.1's:
+one the header claims. Notes: `docs/releases/v2.1.4.md` (v2.1.3's sync and
+relay fixes: `docs/releases/v2.1.3.md`; v2.1.2's storage repair:
+`docs/releases/v2.1.2.md`; the escalator is v2.1.1's:
 `docs/releases/v2.1.1.md`).
 
 A v2.0.0 database needs care as well, for the earlier switch at block 87,000:
@@ -345,7 +354,14 @@ Midstate anchors serve as the horizon instead.
 - **Discovery and reachability:** Kademlia on a private protocol id, identify,
   relay, DCUtR hole punching, AutoNAT, peer exchange, and the IPFS-DHT
   rendezvous.
-- **Limits:** connection caps per /24 subnet and on inbound peers.
+- **Limits:** connection caps per /24 subnet, on inbound peers, and on the
+  swarm overall (`MAX_PENDING_INCOMING`, `MAX_INBOUND_ESTABLISHED`,
+  `MAX_OUTBOUND_ESTABLISHED`, `MAX_CONNECTIONS_PER_PEER`), sized against the
+  process's descriptor budget: every connection holds a socket and a WebRTC one
+  holds a second for webrtc-ice's mDNS listener. A node that accepts browser
+  wallets wants `LimitNOFILE=4096`, not the 1,024 default — at 1,024 a
+  connection flood can exhaust descriptors before the swarm's own limits
+  refuse anything.
 - **Address book:** an address is saved only once this node has dialled it
   and the peer there has identified itself as a midwimble node. Midstate's nodes share our transports
   and often our machines; one is dropped as soon as it identifies, forgotten,
@@ -394,8 +410,8 @@ Midstate anchors serve as the horizon instead.
 ```sh
 cargo build --release                                  # node, wallet, pool, merged miner, anchoring
 cargo build --release --features gpu                   # + midstate's GPU miners (wgpu, CUDA for the walk)
-cargo test --lib                                       # 517 passed, 1 ignored (production constants)
-cargo test --features fast-mining --lib                # 584 passed, 1 ignored (fast-mining constants)
+cargo test --lib                                       # 550 passed, 1 ignored (production constants)
+cargo test --features fast-mining --lib                # 631 passed, 1 ignored (fast-mining constants)
 cargo test --features fast-mining                      # those, plus the integration tests below (38; two more need `gpu`)
 ```
 
@@ -466,7 +482,7 @@ Each hash is exactly its nonce's walk (`core/walk.rs`, midstate's, whole).
 ## Usage
 
 ```sh
-midwimble --version                               # 2.1.3
+midwimble --version                               # 2.1.4
 midwimble params                                  # launch parameters, emission, activation height, turnstile cap
 export MIDWIMBLE_PASSWORD=...
 midwimble wallet --wallet w.mww create            # prints a v1 address + 24 words (recovery key: ~seconds to a minute)
@@ -566,7 +582,13 @@ over-cap taper has withheld since the mainnet switch, in total, per day and
 per bond, checked against the chain's supply. From height 50,000 the taper
 no longer runs, so that total stops growing. It marks over-cap blocks, and
 gives each block's, kernel's and output's *full-weight confirmations*: the
-confirmations that would take bonds to undo. The RPC answers only requests
+confirmations that would take bonds to undo. The turnstile tab (`/#/turnstile`,
+`GET /explorer/turnstile`) tracks the migration window from the other side: one
+row per block from `H_PQ`, the 24-hour burn rate with a drain estimate and a
+series to `H_SUNSET`, and the two numbers that share the word "legacy" kept
+apart — the coins still in legacy outputs (`supply - burned`) and the
+consensus burn cap `issued_before(H_PQ)`, which runs a few thousand MDW above
+what the per-bond taper ever minted. The RPC answers only requests
 addressed to an IP address, `localhost`, or a name given with
 `--rpc-allow-host` (a proxy's or container network's name for the node), so a
 web page cannot reach it by pointing a domain of its own at 127.0.0.1. To
