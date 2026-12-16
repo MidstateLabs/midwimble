@@ -290,13 +290,24 @@ impl PqState {
 ///
 /// # Postconditions
 /// - Coins found are added once, by outpoint; coins the node no longer reports as
-///   UTXOs are dropped; the watermark advances to the node's tip.
+///   UTXOs are dropped; the watermark advances to the node's next block.
 /// - `pending` counts the node's PQ pool size, since the wallet cannot tell its
 ///   own transactions from anyone else's without tracking ids, which the CLI does
 ///   not keep across runs.
+/// - `report.from .. report.to` is the half-open range of heights this pass
+///   covered, and `state.scanned_height == report.to`.
+/// - No request is made for a height the node has no block at: `/lact/state`'s
+///   `height` is the height of the *next* block, so the last stored block is
+///   one below it.
 pub fn sync(client: &RpcClient, identity: &PqIdentity, state: &mut PqState) -> Result<SyncReport> {
     let status = client.get("/lact/state")?;
-    let tip = status["height"].as_u64().unwrap_or(0);
+    // `/lact/state` reports the height of the *next* block, not the tip: the
+    // last block the node stores sits one below it. Reading it as a tip asked
+    // for a block that does not exist (`no block at height 87778` on a node
+    // whose last block is 87777), so a scan with work to do always ended in
+    // that error and the CLI threw the pass away; a wallet already ahead of the
+    // node had its watermark pulled down to `height + 1` instead.
+    let next = status["height"].as_u64().unwrap_or(0);
     let pending = status["mempool_count"].as_u64().unwrap_or(0) as usize;
     // A wallet that has never scanned starts at activation, not at genesis: no
     // block below `H_PQ` can carry a PQ payload, and walking 80,000 of them to
@@ -308,12 +319,16 @@ pub fn sync(client: &RpcClient, identity: &PqIdentity, state: &mut PqState) -> R
     };
     let mut report = SyncReport {
         from,
-        to: tip,
+        to: from,
         pending,
         ..SyncReport::default()
     };
+    // The last height the node stores. `next == 0` (a node that has applied no
+    // block yet) leaves nothing to scan, and so does a chain that has not
+    // reached activation; both fall out of `last < from` below.
+    let last = next.saturating_sub(1);
     let mut height = from;
-    while height <= tip {
+    while height <= last {
         let block = client.get(&format!("/lact/block/{height}"))?;
         if let Some(hexed) = block["block_hex"].as_str() {
             let bytes = hex::decode(hexed).map_err(|_| anyhow!("block {height} is not hex"))?;
@@ -332,7 +347,14 @@ pub fn sync(client: &RpcClient, identity: &PqIdentity, state: &mut PqState) -> R
         }
     }
     report.pruned += prune(client, state);
-    state.scanned_height = tip.saturating_add(1);
+    // The watermark is the first height not scanned yet — the node's next block
+    // — and never below activation, so a wallet that has scanned nothing yet
+    // does not walk pre-fork blocks when the chain reaches them. A node whose
+    // chain is *shorter* than the wallet's watermark (a reorg past it, or a
+    // chain relaunched under the wallet) pulls the watermark back to its own
+    // height: the next pass then re-reads the blocks the wallet had passed,
+    // which is the only way a coin on the surviving chain becomes visible.
+    state.scanned_height = next.max(crate::core::turnstile::H_PQ);
     report.to = state.scanned_height;
     Ok(report)
 }
@@ -552,6 +574,215 @@ pub fn is_unspent(set: &LactUtxoSet, outpoint: &[u8; 32]) -> bool {
 mod tests {
     use super::*;
     use crate::core::lact::tx::PayRef;
+
+    /// A stand-in for a node's PQ endpoints: it serves the height it is told,
+    /// a decodable block at every height below it, and — as the real node does
+    /// — a 400 saying "no block at height …" for its own `height`. Every path
+    /// asked for is recorded, so a test can assert which heights a scan
+    /// requested.
+    struct FakeNode {
+        addr: String,
+        height: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl FakeNode {
+        fn start(height: u64) -> FakeNode {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a port");
+            let addr = listener.local_addr().expect("local addr").to_string();
+            let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(height));
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (h, a) = (height.clone(), asked.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    // The client writes its request in several fragments (one
+                    // per `write!` piece), so read to the end of the headers
+                    // rather than trusting a single read to hold the line.
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        }
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.len() > 16_384 {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&raw).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    a.lock().expect("asked").push(path.clone());
+                    let now = h.load(std::sync::atomic::Ordering::SeqCst);
+                    let (status, body) = if path == "/lact/state" {
+                        (
+                            "200 OK",
+                            serde_json::json!({ "height": now, "mempool_count": 0, "utxos": 0 })
+                                .to_string(),
+                        )
+                    } else if let Some(rest) = path.strip_prefix("/lact/block/") {
+                        match rest.parse::<u64>() {
+                            Ok(at) if at < now => (
+                                "200 OK",
+                                serde_json::json!({
+                                    "height": at,
+                                    "block_hex": hex::encode(empty_block()),
+                                })
+                                .to_string(),
+                            ),
+                            Ok(at) => (
+                                "400 Bad Request",
+                                serde_json::json!({ "error": format!("no block at height {at}") })
+                                    .to_string(),
+                            ),
+                            Err(_) => (
+                                "400 Bad Request",
+                                serde_json::json!({ "error": "bad height" }).to_string(),
+                            ),
+                        }
+                    } else {
+                        (
+                            "404 Not Found",
+                            serde_json::json!({ "error": "no such path" }).to_string(),
+                        )
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            FakeNode { addr, height, asked }
+        }
+
+        fn client(&self) -> RpcClient {
+            RpcClient::new(self.addr.clone())
+        }
+
+        /// The node mines the block at its current `height`.
+        fn mine(&self) {
+            self.height.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// The node's chain is replaced by one this tall (a reorg, or a relaunch
+        /// onto a fresh chain).
+        fn set_height(&self, height: u64) {
+            self.height.store(height, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Every block height asked for, in order.
+        fn blocks_asked(&self) -> Vec<u64> {
+            self.asked
+                .lock()
+                .expect("asked")
+                .iter()
+                .filter_map(|p| p.strip_prefix("/lact/block/")?.parse().ok())
+                .collect()
+        }
+
+        fn requests_asked(&self) -> usize {
+            self.asked.lock().expect("asked").len()
+        }
+    }
+
+    /// A block a scan can decode and find nothing in: the genesis batch with no
+    /// PQ payload.
+    fn empty_block() -> Vec<u8> {
+        LactBatch {
+            batch: crate::core::types::Batch::genesis().clone(),
+            txs: Vec::new(),
+        }
+        .to_bytes()
+        .expect("an empty block encodes")
+    }
+
+    /// `/lact/state`'s `height` is the height of the next block, so a scan must
+    /// stop one below it: asking for `height` itself is the `no block at height
+    /// 87778` a v2.1.3 wallet hit, and the `height + 1` watermark it saved
+    /// moved a wallet that was ahead of the node backwards with it.
+    #[test]
+    fn a_pq_scan_stops_at_the_nodes_last_block() {
+        use crate::core::turnstile::H_PQ;
+        // Three blocks exist: H_PQ, H_PQ + 1, H_PQ + 2.
+        let node = FakeNode::start(H_PQ + 3);
+        let me = PqIdentity::from_phrase(PHRASE).expect("identity");
+        let mut state = PqState {
+            coins: Vec::new(),
+            scanned_height: 0,
+        };
+
+        let report = sync(&node.client(), &me, &mut state).expect("the scan succeeds");
+        assert_eq!(
+            node.blocks_asked(),
+            vec![H_PQ, H_PQ + 1, H_PQ + 2],
+            "every stored block, and never the node's next height"
+        );
+        assert_eq!(state.scanned_height, H_PQ + 3, "the watermark is the next block");
+        assert_eq!(report.from, H_PQ);
+        assert_eq!(report.to, H_PQ + 3);
+
+        // An up-to-date wallet asks for no block at all.
+        let before = node.requests_asked();
+        sync(&node.client(), &me, &mut state).expect("a second scan");
+        assert_eq!(node.requests_asked(), before + 1, "only /lact/state, no block");
+
+        // The block whose height was the node's `height` a moment ago is mined,
+        // and the next scan asks for exactly it: the watermark did not skip it.
+        node.mine();
+        let report = sync(&node.client(), &me, &mut state).expect("a third scan");
+        assert_eq!(
+            &node.blocks_asked()[3..],
+            &[H_PQ + 3],
+            "the block that arrived is scanned, and only it"
+        );
+        assert_eq!(state.scanned_height, H_PQ + 4);
+        assert_eq!(report.from, H_PQ + 3);
+
+        // A node whose chain is shorter than the wallet's watermark — a reorg
+        // past it, or a relaunch — pulls the watermark back to its own height,
+        // so the next pass re-reads the blocks the wallet had already passed.
+        // It asks for no block this pass: none exists above the node's last.
+        node.set_height(H_PQ + 1);
+        let report = sync(&node.client(), &me, &mut state).expect("a scan of a shorter chain");
+        assert_eq!(state.scanned_height, H_PQ + 1);
+        assert_eq!(report.to, H_PQ + 1);
+        assert_eq!(&node.blocks_asked()[4..], &[] as &[u64]);
+
+        // And when the chain is back, those blocks are read again.
+        node.set_height(H_PQ + 3);
+        sync(&node.client(), &me, &mut state).expect("a scan of the restored chain");
+        assert_eq!(&node.blocks_asked()[4..], &[H_PQ + 1, H_PQ + 2]);
+        assert_eq!(state.scanned_height, H_PQ + 3);
+    }
+
+    /// A chain that has not reached activation, and a node with no block at
+    /// all, ask for nothing and leave the watermark at the activation height.
+    #[test]
+    fn a_chain_below_activation_asks_for_no_block() {
+        use crate::core::turnstile::H_PQ;
+        let me = PqIdentity::from_phrase(PHRASE).expect("identity");
+
+        // Last stored block is H_PQ - 1: the first PQ block does not exist yet.
+        let node = FakeNode::start(H_PQ);
+        let mut state = PqState {
+            coins: Vec::new(),
+            scanned_height: 0,
+        };
+        let report = sync(&node.client(), &me, &mut state).expect("a pre-activation scan");
+        assert!(node.blocks_asked().is_empty(), "{:?}", node.blocks_asked());
+        assert_eq!(state.scanned_height, H_PQ);
+        assert_eq!(report.to, H_PQ);
+
+        // A node that has applied no block at all is the same case.
+        let empty = FakeNode::start(0);
+        let report = sync(&empty.client(), &me, &mut state).expect("a scan of an empty node");
+        assert!(empty.blocks_asked().is_empty(), "{:?}", empty.blocks_asked());
+        assert_eq!(state.scanned_height, H_PQ);
+        assert_eq!(report.to, H_PQ);
+    }
 
     struct TestRng {
         state: u64,
