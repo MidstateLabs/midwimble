@@ -376,9 +376,13 @@ or not at all.
 
 **The caps.**
 
-- **100 MDW per block** (`MAX_TURNSTILE_BURN_PER_BLOCK`), and never more than
-  `legacy_pool_remaining` (what the emission schedule issued before `H_PQ`,
-  minus everything burned since), which a curve break cannot exceed.
+- **A per-block velocity cap** — `MAX_TURNSTILE_BURN_PER_BLOCK` (100 MDW) below
+  `H_BURN_CAP_RAISE`, `MAX_TURNSTILE_BURN_PER_BLOCK_V2` (1,000 MDW) from it until
+  the seal, and 0 at `H_SUNSET`. `max_turnstile_burn_per_block(height)` is the one
+  place that decides it, so every block is judged by the cap of its own height
+  and no block already mined moves — and never more than `legacy_pool_remaining`
+  (what the emission schedule issued before `H_PQ`, minus everything burned
+  since), which a curve break cannot exceed.
 - **One migration per block** (`MAX_MIGRATIONS_PER_BLOCK`). Every burn output
   shares the turnstile's single owner key, and a body may not hold two outputs
   with the same owner key (`Transaction::check_structure`), so two burns in a
@@ -396,10 +400,13 @@ and `/merge/job` take the burns and the payload's mints from one call
 the mints name; a block that carried a bundle drops it from the pool.
 
 **The wallet.** `wallet migrate` packs the spendable coins into bundles of at
-most 100 MDW, submits one pair per bundle, and refuses a single legacy output
-over the cap up front: a burn spends whole coins and keeps no legacy change, so
-such an output has to be split with a legacy send-to-self before `H_PQ` (and
-the split must confirm — an unconfirmed coin cannot be spent).
+most the cap in force at the node's next block, submits one pair per bundle, and
+refuses a single legacy output over that cap up front, naming the way out that
+exists there: a burn spends whole coins and keeps no legacy change, so before
+`H_PQ` such an output has to be split with a legacy send-to-self (and the split
+must confirm — an unconfirmed coin cannot be spent); between `H_PQ` and
+`H_BURN_CAP_RAISE` it waits for the raise if it fits the raised cap; above the
+raised cap it is stranded.
 
 **The parameter seed is checked.** `Storage::load_lact_utxos` compares the
 seed stored with a PQ snapshot against `LactContext::network()` and refuses a

@@ -612,15 +612,19 @@ midwimble wallet pq-send mwpq1… 0.25 --wallet ~/.midwimble/wallet.mww
 midwimble wallet migrate --yes --wallet ~/.midwimble/wallet.mww
 ```
 
-`migrate` packs the wallet's spendable coins into bundles of at most **100 MDW**
-(the per-block turnstile cap) and submits one `MigrationBundle` per bundle. A
-block carries at most one migration, so a wallet moving more than 100 MDW needs
-one block per bundle. A single legacy output worth more than 100 MDW cannot be
-burned at all — a migration spends whole coins and keeps no legacy change — so
-`migrate` refuses it up front and says what to do: split it with a legacy
-send-to-self into outputs of at most 100 MDW **before block `87,000`**, and wait
-for that split to confirm, because a coin still unconfirmed cannot be spent (by
-the split's outputs, by a migration, or by anything else).
+`migrate` packs the wallet's spendable coins into bundles of at most that
+block's **per-block turnstile cap** — 100 MDW below block `105,000`, 1,000 MDW
+from it until the seal — and submits one `MigrationBundle` per bundle. A block
+carries at most one migration, so a wallet moving more than one cap's worth
+needs one block per bundle. A single legacy output worth more than the cap in
+force cannot be burned at all — a migration spends whole coins and keeps no
+legacy change — so `migrate` refuses it up front and names the one way out that
+exists at the chain's height: before block `87,000`, split it with a legacy
+send-to-self into outputs at or under the cap and let that split confirm (a coin
+still unconfirmed cannot be spent, by the split's outputs, by a migration, or by
+anything else); from `87,000` to `105,000` there is no split, because nothing
+legacy may be created but a burn, so an output above 100 MDW and at most 1,000
+MDW waits for the raise at block `105,000`; above 1,000 MDW it is stranded.
 
 `midwimble params` prints the schedule these commands operate under: activation
 and sunset heights and dates, the migration window, and the per-block turnstile

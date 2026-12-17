@@ -473,29 +473,32 @@ pub fn transfer(
     Ok(tx)
 }
 
-/// Packs `spend` into whole-UTXO bundles of at most `cap` each.
+/// Packs `spend` into whole-UTXO bundles of at most the height's cap each.
 ///
-/// A migration burns whole UTXOs and keeps no legacy change, so `cap` is the
-/// per-block burn cap in force at the chain's next block
+/// A migration burns whole UTXOs and keeps no legacy change, so the cap is the
+/// per-block burn cap in force at `height`
 /// ([`max_turnstile_burn_per_block`](crate::core::turnstile::max_turnstile_burn_per_block)):
 /// a wallet holding more than that has to move in several blocks. Coins are
-/// packed greedily in the order given; each bundle's sum is at most `cap`.
+/// packed greedily in the order given; each bundle's sum is at most that cap.
 ///
-/// `height` is only used to explain a refusal: what an owner can do about an
-/// output over the cap depends on where the chain is (a legacy send-to-self
-/// exists only before `H_PQ`, and the cap rises at `H_BURN_CAP_RAISE`).
+/// `height` decides the cap *and* explains a refusal, and it is the only input
+/// that does either: what an owner can do about an output over the cap depends
+/// on where the chain is (a legacy send-to-self exists only before `H_PQ`, and
+/// the cap rises at `H_BURN_CAP_RAISE`). A caller-supplied cap was refused here
+/// once — a stale cap beside a fresh height bundles against one rule and
+/// explains the refusal with another.
 ///
 /// # Postconditions
 /// - `Ok(bundles)` with `bundles.iter().flatten().count() == spend.len()` and
-///   every bundle's total `<= cap`, or
-/// - `Err` naming the first coin larger than `cap`, with the way out that
+///   every bundle's total `<= max_turnstile_burn_per_block(height)`, or
+/// - `Err` naming the first coin larger than that cap, with the way out that
 ///   actually exists at `height`: split it before activation, wait for the
 ///   raise, or — over the raised cap too — that it is stranded.
 pub fn migration_chunks(
     spend: &[Spendable],
-    cap: u64,
     height: u64,
 ) -> Result<Vec<Vec<Spendable>>> {
+    let cap = crate::core::turnstile::max_turnstile_burn_per_block(height);
     if let Some(coin) = spend.iter().find(|s| s.value > cap) {
         use crate::core::turnstile::{
             H_BURN_CAP_RAISE, H_PQ, H_SUNSET, MAX_TURNSTILE_BURN_PER_BLOCK_V2,
@@ -913,6 +916,7 @@ mod tests {
     /// coin lands in exactly one of them.
     #[test]
     fn a_balance_over_the_cap_is_packed_into_whole_bundles() {
+        use crate::core::turnstile::H_PQ;
         let cap = 100 * crate::core::types::COIN;
         let spend = [
             spendable(60 * crate::core::types::COIN),
@@ -920,7 +924,7 @@ mod tests {
             spendable(40 * crate::core::types::COIN),
             spendable(10 * crate::core::types::COIN),
         ];
-        let chunks = migration_chunks(&spend, cap, crate::core::turnstile::H_PQ - 1).expect("chunks");
+        let chunks = migration_chunks(&spend, H_PQ - 1).expect("chunks");
         assert_eq!(chunks.len(), 2, "60 alone, then 50+40+10");
         let totals: Vec<u64> = chunks
             .iter()
@@ -935,13 +939,10 @@ mod tests {
     /// node refuse the bundle after syncing.
     #[test]
     fn a_single_coin_over_the_cap_is_refused_with_the_way_out() {
+        use crate::core::turnstile::H_PQ;
         let cap = 100 * crate::core::types::COIN;
         // Before the pool is exit-only, a legacy send-to-self can still split it.
-        let err = match migration_chunks(
-            &[spendable(cap + 1)],
-            cap,
-            crate::core::turnstile::H_PQ - 1,
-        ) {
+        let err = match migration_chunks(&[spendable(cap + 1)], H_PQ - 1) {
             Ok(_) => panic!("a coin over the cap must be refused"),
             Err(e) => e,
         };
@@ -966,7 +967,7 @@ mod tests {
 
         let cap = max_turnstile_burn_per_block(H_PQ);
         assert_eq!(cap, 100 * COIN);
-        let err = match migration_chunks(std::slice::from_ref(&coin), cap, H_PQ) {
+        let err = match migration_chunks(std::slice::from_ref(&coin), H_PQ) {
             Ok(_) => panic!("it does not fit the 100 MDW cap"),
             Err(e) => e,
         };
@@ -978,12 +979,12 @@ mod tests {
         // cap is named as stranded rather than left for the node to refuse.
         let raised = max_turnstile_burn_per_block(H_BURN_CAP_RAISE);
         assert_eq!(raised, 1_000 * COIN);
-        let chunks = migration_chunks(std::slice::from_ref(&coin), raised, H_BURN_CAP_RAISE)
+        let chunks = migration_chunks(std::slice::from_ref(&coin), H_BURN_CAP_RAISE)
             .expect("one bundle at the raised cap");
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].len(), 1);
 
-        let err = match migration_chunks(&[spendable(raised + 1)], raised, H_BURN_CAP_RAISE) {
+        let err = match migration_chunks(&[spendable(raised + 1)], H_BURN_CAP_RAISE) {
             Ok(_) => panic!("1,000 MDW + 1 is over every cap"),
             Err(e) => e,
         };

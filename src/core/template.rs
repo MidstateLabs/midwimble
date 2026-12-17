@@ -139,14 +139,18 @@ impl BlockTemplate {
         // block's height). A template over it is a block no node accepts, so it
         // is refused here rather than handed to a miner to grind.
         let burned = crate::core::lact::burn::total_burned(&burns)?;
-        let cap = crate::core::turnstile::max_turnstile_burn_per_block(self.height);
+        // Ask the same policy the validator asks (`Turnstile::check_burn_limits`
+        // reads `burn_budget`), so a template and the apply path cannot read two
+        // different caps: one schedule, one answer, and no second formula here.
+        let turns = crate::core::turnstile::Turnstile::default();
+        let cap = turns.burn_budget(self.height);
         if burned > cap {
             bail!(
                 "this template burns {burned}, over the {cap} a block at {} may burn",
                 self.height
             );
         }
-        validate_lact_contents_with_burns(&txs, self.height, &burns, &crate::core::turnstile::Turnstile::default())?;
+        validate_lact_contents_with_burns(&txs, self.height, &burns, &turns)?;
         let root = lact_root(&txs)?.expect("a non-empty payload has a root");
         let mut header = self.batch.header();
         header.height = self.height;

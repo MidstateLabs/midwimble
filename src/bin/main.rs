@@ -2048,8 +2048,10 @@ fn run(cli: Cli) -> Result<()> {
                     // split once the pool is exit-only, and `migration_chunks`
                     // says up front whether it waits for the cap's step-up at
                     // `H_BURN_CAP_RAISE` or is stranded.
+                    // The same height decides the bundles and the figure printed
+                    // beside them, so the two cannot disagree.
                     let cap = midwimble::core::turnstile::max_turnstile_burn_per_block(r.tip);
-                    let chunks = midwimble::wallet::pq::migration_chunks(&coins, cap, r.tip)?;
+                    let chunks = midwimble::wallet::pq::migration_chunks(&coins, r.tip)?;
                     let total: u64 = coins.iter().map(|c| c.value).sum();
                     out!("");
                     out!("ONE WAY. This burns legacy MDW and mints PQ MDW:");
