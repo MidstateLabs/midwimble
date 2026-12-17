@@ -16,24 +16,21 @@ old chain has a dormant hash-based recovery claim under it either way.
 **Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
 31 October 2026. Not audited.
 
-The current release is **v2.1.4**: three non-consensus fixes and a new
-explorer tab. A PQ wallet scan stops at the node's last block:
-`/lact/state`'s height is the height of the *next* block, so reading it as a
-tip asked for a block that does not exist (`no block at height 87778`) and
-threw away the coins the pass had already found. A PQ block template is
-trimmed to the serialized envelope its own node accepts — a relayed midstate
-header costs 4 units of weight and 144 bytes, so a full relay run beside a full
-PQ payload used to serialize past the 440,000-byte submit cap and be rejected
-by the node that built it. And the wallet's entropy is drawn through `OsRng`
-instead of opening `/dev/urandom` on every call, so a node at its descriptor
-limit no longer panics in its miner; the swarm's connection caps are sized to
-that descriptor budget too, and a node serving WebRTC wallets wants
-`LimitNOFILE=4096`. The explorer gains a `Turnstile` tab (`/#/turnstile`) that
-tracks the legacy pool draining into the PQ set, reporting the coins still in
-legacy outputs (`supply - burned`) apart from the consensus burn cap, and the
-`Network` page shows that honest figure with the cap beside it. The per-bond
-escalator at block **95,000** is unchanged (scheduled for 21 December 2026,
-03:01 UTC, if blocks arrive on time).
+The current release is **v2.2.0**: the per-block burn cap steps up to 1,000 MDW
+at block **105,000**, and two wallet bugs that hid PQ coins are fixed. A legacy
+output is burned whole — no change, no fee, and the pool is exit-only — so an
+output worth more than 100 MDW could never be migrated at all; from 105,000 the
+cap is 1,000 MDW and it can. The `prune` after every scan read `/lact/utxo`'s
+`value`, which is published only for a *public* coin, so every confidential coin
+— each payment, each mined reward, each migration mint — was read as spent and
+dropped (`found: 13, pruned: 13` and a balance of zero); it reads `found` now.
+And `midwimble wallet rescan` rewinds the PQ scan with the legacy chain, so a
+rescan followed by `pq-balance` re-reads the coins the old rule had discarded.
+**Every node, miner, pool and bond operator must run v2.2.0 before block
+105,000** (scheduled for 28 December 2026, 01:41 UTC, if blocks arrive on time):
+a node still judging burns at 100 MDW refuses the first block that burns more
+and leaves the chain. The per-bond escalator at block **95,000** is unchanged
+(scheduled for 21 December 2026, 03:01 UTC).
 **Every node, follower, pool and bond operator must run v2.1.1 or later before
 that block: it supersedes v2.1.0, whose `N` also counts idle bonds — so it
 charges premium this release does not and refuses blocks this release accepts,
@@ -43,10 +40,10 @@ hard per-bond block cap is gone.
 The escalator's `N` counts the bonds that are *in use* — those that signed the
 trailing 1,440-block window — so an idle registered bond set cannot move the
 schedule, and the built-in miner grinds the escalated target rather than the
-one the header claims. Notes: `docs/releases/v2.1.4.md` (v2.1.3's sync and
-relay fixes: `docs/releases/v2.1.3.md`; v2.1.2's storage repair:
-`docs/releases/v2.1.2.md`; the escalator is v2.1.1's:
-`docs/releases/v2.1.1.md`).
+one the header claims. Notes: `docs/releases/v2.2.0.md` (v2.1.4's scan and
+template fixes: `docs/releases/v2.1.4.md`; v2.1.3's sync and relay fixes:
+`docs/releases/v2.1.3.md`; v2.1.2's storage repair: `docs/releases/v2.1.2.md`;
+the escalator is v2.1.1's: `docs/releases/v2.1.1.md`).
 
 A v2.0.0 database needs care as well, for the earlier switch at block 87,000:
 v2.0.0 derived its PQ ledger from the laboratory seed (`LAB_SEED`), while
@@ -410,8 +407,8 @@ Midstate anchors serve as the horizon instead.
 ```sh
 cargo build --release                                  # node, wallet, pool, merged miner, anchoring
 cargo build --release --features gpu                   # + midstate's GPU miners (wgpu, CUDA for the walk)
-cargo test --lib                                       # 550 passed, 1 ignored (production constants)
-cargo test --features fast-mining --lib                # 631 passed, 1 ignored (fast-mining constants)
+cargo test --lib                                       # 564 passed, 1 ignored (production constants)
+cargo test --features fast-mining --lib                # 646 passed, 1 ignored (fast-mining constants)
 cargo test --features fast-mining                      # those, plus the integration tests below (38; two more need `gpu`)
 ```
 
@@ -482,7 +479,7 @@ Each hash is exactly its nonce's walk (`core/walk.rs`, midstate's, whole).
 ## Usage
 
 ```sh
-midwimble --version                               # 2.1.4
+midwimble --version                               # 2.2.0
 midwimble params                                  # launch parameters, emission, activation height, turnstile cap
 export MIDWIMBLE_PASSWORD=...
 midwimble wallet --wallet w.mww create            # prints a v1 address + 24 words (recovery key: ~seconds to a minute)
@@ -723,9 +720,9 @@ Upcoming:
   than 100 MDW — which cannot be split once the pool is exit-only — can
   migrate. Every block below 105,000 keeps the 100 MDW rule, and nothing else
   moves: legacy change is still refused, a legacy fee is still refused, and
-  the hard pool cap is unchanged. **Every node must upgrade before this
-  height:** a node still judging burns at 100 MDW refuses the first block that
-  burns more and leaves the chain.
+  the hard pool cap is unchanged. **Every node must run v2.2.0 before this
+  height** (`docs/releases/v2.2.0.md`): a node still judging burns at 100 MDW
+  refuses the first block that burns more and leaves the chain.
 - **Block 130,200 (`H_SUNSET`, 14 January 2027, 13:41 UTC):** the legacy pool is
   sealed for good. Any legacy value not migrated by then is unspendable.
 
