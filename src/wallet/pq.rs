@@ -360,16 +360,37 @@ pub fn sync(client: &RpcClient, identity: &PqIdentity, state: &mut PqState) -> R
 }
 
 /// Drops coins the node no longer reports as UTXOs.
+///
+/// The test is `/lact/utxo`'s `found`, never its `value`: `LactUtxo::value` is
+/// `Some` only for a *public* coin, so a confidential one — every payment, every
+/// mined reward, every migration mint — answers `found: true` with
+/// `value: null`. Reading that null as "gone" deleted exactly the coins this
+/// wallet can spend and kept exactly the ones it cannot, on every pass.
 fn prune(client: &RpcClient, state: &mut PqState) -> usize {
     let before = state.coins.len();
     state.coins.retain(|c| {
         match client.get(&format!("/lact/utxo/{}", hex::encode(c.outpoint))) {
-            Ok(v) => v.get("value").map(|x| !x.is_null()).unwrap_or(true),
+            Ok(v) => !utxo_is_gone(&v),
             // A node that cannot answer is not evidence the coin is gone.
             Err(_) => true,
         }
     });
     before - state.coins.len()
+}
+
+/// Whether a `/lact/utxo` answer says the outpoint is no longer a UTXO.
+///
+/// Exists as its own function because the answer carries two fields that look
+/// like they answer it. `found` says whether the record is there; `value` is the
+/// coin's amount *when it is public*, and `null` for a confidential one. A rule
+/// written on `value` therefore deletes every confidential coin and keeps every
+/// spent one — the inversion this pins. An answer that omits `found` is not
+/// evidence either way, and is treated as still held.
+fn utxo_is_gone(record: &serde_json::Value) -> bool {
+    !record
+        .get("found")
+        .and_then(|f| f.as_bool())
+        .unwrap_or(true)
 }
 
 /// What a migration would sweep.
@@ -619,6 +640,9 @@ mod tests {
         addr: String,
         height: std::sync::Arc<std::sync::atomic::AtomicU64>,
         asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        /// Outpoints this node reports as unspent, so a prune can be driven
+        /// against the real `/lact/utxo` shape without a chain.
+        held: std::sync::Arc<std::sync::Mutex<Vec<[u8; 32]>>>,
     }
 
     impl FakeNode {
@@ -628,7 +652,9 @@ mod tests {
             let addr = listener.local_addr().expect("local addr").to_string();
             let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(height));
             let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let (h, a) = (height.clone(), asked.clone());
+            let held: std::sync::Arc<std::sync::Mutex<Vec<[u8; 32]>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (h, a, u) = (height.clone(), asked.clone(), held.clone());
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
@@ -676,6 +702,29 @@ mod tests {
                                 serde_json::json!({ "error": "bad height" }).to_string(),
                             ),
                         }
+                    } else if let Some(rest) = path.strip_prefix("/lact/utxo/") {
+                        // A held outpoint answers as the real node does for a
+                        // confidential coin: present, with no published value.
+                        let present = u
+                            .lock()
+                            .expect("held")
+                            .iter()
+                            .any(|o| hex::encode(o) == rest);
+                        (
+                            "200 OK",
+                            if present {
+                                serde_json::json!({
+                                    "outpoint": rest,
+                                    "found": true,
+                                    "value": null,
+                                    "height": 0,
+                                    "commitment_rows": 1,
+                                })
+                                .to_string()
+                            } else {
+                                serde_json::json!({ "outpoint": rest, "found": false }).to_string()
+                            },
+                        )
                     } else {
                         (
                             "404 Not Found",
@@ -690,7 +739,17 @@ mod tests {
                     );
                 }
             });
-            FakeNode { addr, height, asked }
+            FakeNode {
+                addr,
+                height,
+                asked,
+                held,
+            }
+        }
+
+        /// Reports `outpoint` as unspent, as a node holding it does.
+        fn hold(&self, outpoint: [u8; 32]) {
+            self.held.lock().expect("held").push(outpoint);
         }
 
         fn client(&self) -> RpcClient {
@@ -930,6 +989,77 @@ mod tests {
         };
         let text = format!("{err}");
         assert!(text.contains("stranded"), "{text}");
+    }
+
+    /// A confidential coin is not "gone". `/lact/utxo` answers it with
+    /// `found: true` and a null `value`, because `LactUtxo::value` is populated
+    /// only for a public coin — so a rule written on `value` emptied the wallet
+    /// of every payment, mined reward and migration mint it had just found.
+    #[test]
+    fn a_confidential_utxo_is_held_and_a_missing_one_is_gone() {
+        // What the node says about a coin this wallet just opened: present, and
+        // its amount not published.
+        let confidential = serde_json::json!({
+            "outpoint": "00".repeat(32),
+            "found": true,
+            "value": null,
+            "height": 88_000,
+            "commitment_rows": 1,
+        });
+        assert!(
+            !utxo_is_gone(&confidential),
+            "found: true with a null value is a held coin, not a spent one"
+        );
+
+        // A public coin — a fee coin or a coinbase's change — does carry a value.
+        let public = serde_json::json!({ "found": true, "value": 1_000 });
+        assert!(!utxo_is_gone(&public));
+
+        // The node says it is not there: the one case that drops a coin.
+        let spent = serde_json::json!({ "outpoint": "00".repeat(32), "found": false });
+        assert!(utxo_is_gone(&spent));
+
+        // An answer that omits `found` is not evidence either way.
+        let odd = serde_json::json!({ "outpoint": "00".repeat(32) });
+        assert!(!utxo_is_gone(&odd), "absence of a field is not absence of a coin");
+    }
+
+    /// A coin the wallet holds, with an opening it could spend.
+    fn held_coin(outpoint: [u8; 32]) -> PqCoin {
+        PqCoin {
+            outpoint,
+            value: 1,
+            commitment: vec![[0i64; N]],
+            opening: Opening {
+                value: 1,
+                mask: [[0u8; MASK_ROW_BYTES]; M - D],
+            },
+            height: crate::core::turnstile::H_PQ,
+        }
+    }
+
+    /// The call site, not just the rule. `prune` must keep a coin the node still
+    /// holds — including a confidential one, whose `value` is null — and drop
+    /// the one it says is gone. Restore the old `value` test and the first
+    /// assertion fails, which is what makes this a regression test rather than a
+    /// restatement of the helper.
+    #[test]
+    fn prune_keeps_a_held_coin_and_drops_a_missing_one() {
+        use crate::core::turnstile::H_PQ;
+        let node = FakeNode::start(H_PQ);
+        let held = [1u8; 32];
+        node.hold(held);
+        let mut state = PqState {
+            coins: vec![held_coin(held), held_coin([2u8; 32])],
+            scanned_height: H_PQ,
+        };
+        assert_eq!(
+            prune(&node.client(), &mut state),
+            1,
+            "only the coin the node says is gone may be dropped"
+        );
+        assert_eq!(state.coins.len(), 1);
+        assert_eq!(state.coins[0].outpoint, held, "the held coin survives");
     }
 
     /// The derivation is the same one `walletd` uses: BLAKE3 over the BIP39 seed,
