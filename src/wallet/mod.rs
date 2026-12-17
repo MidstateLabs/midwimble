@@ -564,6 +564,9 @@ impl Wallet {
         }
         self.rollback_to(height);
         self.data.birth_height = self.data.birth_height.min(height);
+        // The PQ scan is a second watermark: rewinding only the legacy one
+        // leaves the coins above `height` permanently unscanned.
+        self.forget_pq_scan(false);
         Ok(())
     }
 
@@ -575,6 +578,7 @@ impl Wallet {
         self.data.sent.clear();
         self.data.recent.clear();
         self.data.scanned_height = self.data.birth_height;
+        self.forget_pq_scan(true);
         self.data.genesis = None;
         self.incoming.clear();
     }
@@ -692,6 +696,25 @@ impl Wallet {
     pub fn set_pq_state(&mut self, state: &pq::PqState) {
         self.data.pq_coins = state.records();
         self.data.pq_scanned_height = state.scanned_height;
+    }
+
+    /// Forgets the PQ scan, so the next `pq-balance` re-reads every PQ block
+    /// from activation.
+    ///
+    /// The legacy chain and the PQ scan keep two watermarks, and a rescan that
+    /// rewinds only the legacy one leaves `pq_scanned_height` at the tip: the
+    /// coins above it are never looked at again. That is how a wallet `prune`
+    /// had emptied stayed empty after `midwimble wallet rescan`. `0` is the
+    /// file's own spelling of "never scanned", which `pq::sync` reads as "start
+    /// at `H_PQ`" — no block below activation can carry a PQ payload.
+    ///
+    /// `clear` also drops the recorded coins: for a chain that is not the one
+    /// they were found on they mean nothing.
+    fn forget_pq_scan(&mut self, clear: bool) {
+        if clear {
+            self.data.pq_coins.clear();
+        }
+        self.data.pq_scanned_height = 0;
     }
 
     /// The recovery phrase, for deriving the PQ identity from the same words.
@@ -1590,6 +1613,43 @@ mod tests {
 
     fn cli_wallet(dir: &tempfile::TempDir, name: &str) -> Wallet {
         Wallet::create(&dir.path().join(name), "pw", 1).unwrap().0
+    }
+
+    /// A rescan rewinds the legacy chain and the PQ scan together. Leaving
+    /// `pq_scanned_height` at the tip is how a wallet that `prune` had emptied
+    /// stayed empty after `midwimble wallet rescan`: `pq-balance` then scanned
+    /// from the tip and found nothing.
+    #[test]
+    fn a_rescan_forgets_the_pq_scan_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet.mww");
+        let (mut w, _phrase) =
+            Wallet::create(&path, "pw", crate::core::recovery::DEFAULT_RECOVERY_HEIGHT)
+                .expect("create");
+
+        w.data.pq_scanned_height = 90_000;
+        w.data.scanned_height = 200_000;
+        w.rescan_from(100_000).expect("rescan from a height already passed");
+        assert_eq!(
+            w.data.pq_scanned_height, 0,
+            "the PQ scan restarts at activation, so the coins come back"
+        );
+
+        // A chain switch forgets the coins as well: they belong to the old one.
+        w.data.pq_scanned_height = 90_000;
+        w.data.pq_coins.push(pq::PqCoinRecord {
+            outpoint: [3u8; 32],
+            value: 1,
+            mask: Vec::new(),
+            commitment: Vec::new(),
+            height: 90_000,
+        });
+        w.start_over();
+        assert_eq!(w.data.pq_scanned_height, 0);
+        assert!(
+            w.data.pq_coins.is_empty(),
+            "another chain's PQ coins are forgotten"
+        );
     }
 
     /// A payment confirmed in a block that a reorganisation then takes away
