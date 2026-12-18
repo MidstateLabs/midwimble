@@ -702,6 +702,81 @@ fn a_pq_block_on_a_fork_is_rewound_to_the_fork_point() {
     );
 }
 
+/// A `LACT_BATCHES` row that is not the block the chain holds at that height is
+/// refused by every reader: the rewind, the branch replay, and the RPC.
+///
+/// The row is keyed by height, and a height is a position, not an identity. A
+/// payload for a branch that lost the fork choice used to sit in the row the
+/// committed block owned, and the next rewind folded its transactions into the
+/// set — coins the chain never had, and coins it did have gone.
+#[cfg(feature = "node")]
+#[test]
+fn a_payload_row_that_is_not_the_chains_block_is_refused() {
+    use crate::storage::Storage;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Storage::open(dir.path()).expect("storage");
+    let mut rng = TestRng { state: 7_707 };
+    let ctx = LactContext::lab();
+    let mut lact = LactUtxoSet::new(ctx.clone());
+    let (mut state, mut ts) = chain();
+    storage
+        .commit_chain(
+            0,
+            std::slice::from_ref(&Batch::genesis().clone()),
+            std::slice::from_ref(&state.effects),
+            &state,
+        )
+        .expect("genesis commits");
+
+    // One legacy block at height 1, committed: a real header at that height.
+    let fork = state.height;
+    let fork_state = state.clone();
+    let fork_ts = ts.clone();
+    let b1 = next_block(&state, &ts);
+    apply(&mut state, &mut lact, &b1, &mut ts).expect("b1");
+    storage
+        .commit_chain_lact(
+            fork,
+            std::slice::from_ref(&b1),
+            &[state.effects.clone()],
+            &state,
+        )
+        .expect("commit b1");
+
+    // A payload at that height which is not that block: another branch's.
+    let (tx, _, _) = pq_coinbase(&ctx, 1_000_000, &wallet(4).0, &mut rng);
+    let foreign = pq_block(&fork_state, &fork_ts, vec![tx]);
+    storage
+        .save_lact_batch(fork, &foreign)
+        .expect("row written");
+
+    let e = crate::node::committed_lact_payload(&storage, fork)
+        .expect_err("a row that is not the chain's block is refused");
+    assert!(
+        format!("{e:#}").contains("not the block the chain holds"),
+        "{e:#}"
+    );
+
+    // The rewind refuses it rather than replaying it into the set.
+    let before = set_bytes(&lact);
+    let rewound = crate::node::rewind_lact_to(&storage, &lact, fork, fork, fork + 1);
+    let e = match rewound {
+        Ok(_) => panic!("the rewind refuses another branch's payload"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{e:#}").contains("not the block the chain holds"),
+        "{e:#}"
+    );
+    assert_eq!(set_bytes(&lact), before, "the set is untouched");
+
+    // And the RPC answers 409 instead of serving it.
+    let err = crate::rpc::lact_block_json(&storage, fork)
+        .expect_err("the RPC refuses another branch's payload");
+    assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
+}
+
 /// A block at `state.height` carrying `txs` as its PQ payload.
 fn pq_block(state: &State, ts: &[u64], txs: Vec<LactTx>) -> LactBatch {
     let mut block = next_block(state, ts);

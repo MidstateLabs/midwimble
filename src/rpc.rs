@@ -53,6 +53,7 @@ use crate::core::types::{
     LactBatch, MAX_LACT_BLOCK_BYTES, MAX_LACT_SUBMIT_BYTES, MAX_LACT_TXS_PER_BLOCK, MAX_LACT_TX_BYTES,
 };
 use crate::network::protocol::BATCH_RESPONSE_SOFT_LIMIT;
+use crate::storage::Storage;
 use crate::node::{LactTxSummary, LactView, NodeHandle};
 use anyhow::{anyhow, bail, Result};
 use axum::extract::{Path, Query, State as AxState};
@@ -1098,17 +1099,50 @@ async fn lact_utxo(AxState(node): AxState<NodeHandle>, Path(outpoint): Path<Stri
 }
 
 async fn lact_block(AxState(node): AxState<NodeHandle>, Path(height): Path<u64>) -> ApiResult {
-    match node.storage().load_lact_batch(height).map_err(bad)? {
-        Some(block) => {
+    lact_block_json(node.storage(), height).map(Json)
+}
+
+/// The `/lact/block/{height}` answer.
+///
+/// The row is keyed by height, and a height is a position, not an identity: a
+/// payload another branch left here would be served as this chain's block to
+/// every wallet and explorer that asks, and a wallet would credit coins it can
+/// never spend. The row is held against the header the chain stores at this
+/// height, and a row that is not that block is refused with `409 Conflict`
+/// rather than answered.
+pub(crate) fn lact_block_json(
+    storage: &Storage,
+    height: u64,
+) -> std::result::Result<Value, (StatusCode, Json<Value>)> {
+    match crate::node::committed_lact_payload(storage, height) {
+        Ok(Some(block)) => {
             let root = block.pq_root().map_err(bad)?;
-            Ok(Json(json!({
+            Ok(json!({
                 "height": height,
                 "block_hex": hex::encode(block.to_bytes().map_err(bad)?),
                 "lact_txs": block.txs.len(),
                 "lact_root": root.map(hex::encode),
-            })))
+            }))
         }
-        None => Err(bad(format!("no block at height {height}"))),
+        // No payload at this height: a legacy block, served as before.
+        Ok(None) => match storage.load_lact_batch(height).map_err(bad)? {
+            Some(block) => {
+                let root = block.pq_root().map_err(bad)?;
+                Ok(json!({
+                    "height": height,
+                    "block_hex": hex::encode(block.to_bytes().map_err(bad)?),
+                    "lact_txs": block.txs.len(),
+                    "lact_root": root.map(hex::encode),
+                }))
+            }
+            None => Err(bad(format!("no block at height {height}"))),
+        },
+        Err(e) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("{e:#}; it belongs to another branch and is not served")
+            })),
+        )),
     }
 }
 
@@ -2142,6 +2176,86 @@ mod template_reward_tests {
             body["reward"].as_u64().expect("reward"),
             block_reward(height) + 9 * COIN,
             "the PQ reward was not reported"
+        );
+    }
+
+    /// SplitMix64, for reproducible PQ proofs.
+    struct TestRng {
+        state: u64,
+    }
+
+    impl crate::core::lact::RngCore for TestRng {
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            for chunk in dst.chunks_mut(8) {
+                self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let b = z.to_le_bytes();
+                chunk.copy_from_slice(&b[..chunk.len()]);
+            }
+        }
+    }
+
+    /// A payload row that is not the block the chain holds at that height is
+    /// refused, not served. A wallet scanning it would credit coins from a
+    /// branch no node here follows, and they would never be spendable.
+    #[test]
+    fn a_payload_from_another_branch_is_not_served() {
+        use crate::core::lact::coin::Coin;
+        use crate::core::lact::stealth::MasterSeed;
+        use crate::core::lact::tx::PayRef;
+        use crate::core::lact::LactContext;
+        use crate::core::types::{Batch, LactBatch};
+        use crate::storage::Storage;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path()).expect("storage");
+
+        // A block with a PQ payload in the row at a height with no header: what
+        // a rejected sync used to leave behind, and what a row above the tip
+        // still is.
+        let ctx = LactContext::network();
+        let mut rng = TestRng { state: 0x0F0F };
+        let to = MasterSeed::from_bytes([3u8; 32]).address();
+        let (coin, opening) = Coin::create(&ctx, 1_000_000, &mut rng).expect("coin");
+        let tx = LactTx::coinbase(
+            &ctx,
+            1_000_000,
+            &PayRef {
+                coin: &coin,
+                opening: &opening,
+                to: &to,
+            },
+            &mut rng,
+        )
+        .expect("coinbase");
+        let block = LactBatch {
+            batch: Batch::genesis().clone(),
+            txs: vec![tx],
+        };
+        storage.save_lact_batch(1, &block).expect("row written");
+
+        let err = lact_block_json(&storage, 1).expect_err("a row the chain does not hold");
+        assert_eq!(
+            err.0,
+            StatusCode::CONFLICT,
+            "the refusal is a conflict, not a bad request"
+        );
+        assert!(
+            err.1 .0["error"]
+                .as_str()
+                .expect("error text")
+                .contains("belongs to a branch this chain does not have"),
+            "the error says what is wrong: {}",
+            err.1 .0["error"]
+        );
+
+        // A height with no row and no block is still a bad request.
+        assert_eq!(
+            lact_block_json(&storage, 2).expect_err("no block").0,
+            StatusCode::BAD_REQUEST
         );
     }
 }

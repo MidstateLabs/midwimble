@@ -298,6 +298,15 @@ pub struct BlockSync {
     /// spend — the set has already spent it — and reports it as a proof
     /// failure.
     pub base_lact: Option<crate::core::lact::ledger::LactUtxoSet>,
+    /// PQ payloads this session received for heights it has not committed yet.
+    ///
+    /// Held here, not written to `LACT_BATCHES`, because the row at a height
+    /// belongs to the block the *chain* holds there. A payload for a competing
+    /// branch that loses the fork choice must not overwrite it — that is how a
+    /// rejected sync left another branch's block in the table, where the next
+    /// rewind and every `/lact/block` reader would take it for this chain's.
+    /// Dropped with the session; only a commit moves a payload to disk.
+    pub received_payloads: BTreeMap<u64, crate::core::types::LactBatch>,
     /// Whether our chain has been replaced (always true for fast-forwards).
     pub committed: bool,
     pub buffer: BTreeMap<u64, Chunk>,
@@ -325,6 +334,7 @@ impl BlockSync {
             staged_undos: Vec::new(),
             staged_lact: None,
             base_lact: None,
+            received_payloads: BTreeMap::new(),
             committed,
             buffer: BTreeMap::new(),
             buffered_bytes: 0,

@@ -329,7 +329,13 @@ pub fn sync(client: &RpcClient, identity: &PqIdentity, state: &mut PqState) -> R
     let last = next.saturating_sub(1);
     let mut height = from;
     while height <= last {
-        let block = client.get(&format!("/lact/block/{height}"))?;
+        let block = client.get(&format!("/lact/block/{height}")).map_err(|e| {
+            anyhow!(
+                "block {height}: {e}. A node refuses a payload that is not the block its \
+                 chain holds at that height, so a 409 here means the node's payload table \
+                 holds another branch's block: resync the node, then rescan"
+            )
+        })?;
         if let Some(hexed) = block["block_hex"].as_str() {
             let bytes = hex::decode(hexed).map_err(|_| anyhow!("block {height} is not hex"))?;
             let batch = LactBatch::from_bytes(&bytes).map_err(|e| anyhow!("block {height}: {e}"))?;

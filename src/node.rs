@@ -937,6 +937,36 @@ pub(crate) fn stored_lact_payload(storage: &Storage, header: &BatchHeader) -> Op
     }
 }
 
+/// The PQ payload the chain holds at `height`, if it holds one.
+///
+/// `LACT_BATCHES` is keyed by height, and a height is a position, not an
+/// identity: a row another branch left here is not this chain's block, and
+/// replaying or serving it would put coins no block on this chain created into
+/// a set or a wallet. Held against the committed header, it is.
+///
+/// # Postconditions
+/// - `Ok(Some(block))` when the row is the block `HEADERS[height]` commits to.
+/// - `Ok(None)` when the height carries no PQ payload at all.
+/// - `Err` when a row exists but is not that block, or when there is a row and
+///   no header at all (a row above the tip belongs to another branch).
+pub(crate) fn committed_lact_payload(
+    storage: &Storage,
+    height: u64,
+) -> Result<Option<LactBatch>> {
+    let Some(block) = storage.lact_payload_at(height)? else {
+        return Ok(None);
+    };
+    let Some(header) = storage.load_header(height)? else {
+        bail!(
+            "PQ payload at {height} has no header: it belongs to a branch this chain does not have"
+        );
+    };
+    if !lact_payload_matches(&header, &block) {
+        bail!("PQ payload at {height} is not the block the chain holds: refusing another branch's block");
+    }
+    Ok(Some(block))
+}
+
 /// Checks a PQ block on the state and PQ set at `parent`, and returns what
 /// taking it would leave.
 ///
@@ -963,6 +993,38 @@ fn check_lact_fork(
     Ok((state, timestamps, before, set))
 }
 
+/// Rewinds `current` to the fork point and replays the branch's payloads up to
+/// `new_height`, each held against the header the chain stores at its height.
+///
+/// # Postconditions
+/// - `Ok(set)` = `lact_at(current, old_tip, fork)` plus every payload in
+///   `fork..new_height` that is the block the chain holds there.
+/// - `Err` if the fork point cannot be derived, or if a row is not that block:
+///   replaying another branch's payload would fold coins the chain never had
+///   into the set, which is worse than refusing to rewind.
+pub(crate) fn rewind_lact_to(
+    storage: &Storage,
+    current: &LactUtxoSet,
+    fork: u64,
+    old_tip: u64,
+    new_height: u64,
+) -> Result<LactUtxoSet> {
+    let mut set = storage.lact_at(current, old_tip, fork)?;
+    for h in fork..new_height {
+        // `None` is a legacy block with nothing to replay; `Err` is a row that
+        // belongs to another branch, which is exactly what must not be folded
+        // in.
+        let Some(block) = committed_lact_payload(storage, h)? else {
+            continue;
+        };
+        for tx in &block.txs {
+            set.validate_and_apply(tx)
+                .map_err(|e| anyhow!("PQ transaction at height {h} no longer applies: {e}"))?;
+        }
+    }
+    Ok(set)
+}
+
 /// The PQ set a branch leaves: `base` (the set at the fork point) with every
 /// payload in `fork..new_height` applied in order.
 ///
@@ -975,7 +1037,8 @@ fn check_lact_fork(
 /// # Postconditions
 /// - `Ok(set)` with every block in `fork..new_height` that carried a payload
 ///   applied in order.
-/// - `Err` if a payload no longer applies.
+/// - `Err` if a payload no longer applies, or if a row is not the block the
+///   chain holds at its height.
 pub(crate) fn lact_replay_branch(
     storage: &Storage,
     base: LactUtxoSet,
@@ -984,8 +1047,8 @@ pub(crate) fn lact_replay_branch(
 ) -> Result<LactUtxoSet> {
     let mut set = base;
     for h in fork..new_height {
-        let Some(block) = storage.load_lact_batch(h)? else {
-            break;
+        let Some(block) = committed_lact_payload(storage, h)? else {
+            continue;
         };
         for tx in &block.txs {
             set.validate_and_apply(tx)
@@ -3272,6 +3335,26 @@ impl Node {
         }
     }
 
+    /// Stages a payload a sync session asked for on that session, never on
+    /// disk: the row at a height belongs to the block the chain holds there.
+    ///
+    /// `false` when there is no session to stage it on — the request it answers
+    /// is then stale, and the next chunk asks again.
+    fn stage_sync_payload(&mut self, height: u64, block: LactBatch) -> bool {
+        let Some(s) = self.sync.as_mut() else {
+            return false;
+        };
+        let Some(b) = s.blocks.as_mut() else {
+            return false;
+        };
+        b.received_payloads.insert(height, block);
+        // A payload is the peer working for this session: refresh the idle
+        // clock, or a chunk whose payloads stream in for longer than the
+        // session timeout aborts as if the peer had gone quiet while serving.
+        s.last_progress = Instant::now();
+        true
+    }
+
     /// Whether `block` is the payload of the verified header at `height`.
     ///
     /// The header is the one header sync verified and stored for this session
@@ -3351,21 +3434,15 @@ impl Node {
                     Some((height, _sent)) => {
                         if self.payload_matches_verified(height, &block) {
                             self.lact_refusals.remove(&height);
-                            match self.storage.save_lact_batch(height, &block) {
-                                Ok(()) => {
-                                    // A payload is the peer working for this
-                                    // session: refresh the idle clock, or a
-                                    // chunk whose payloads stream in for longer
-                                    // than the session timeout aborts as if the
-                                    // peer had gone quiet while it was serving.
-                                    if let Some(s) = self.sync.as_mut() {
-                                        s.last_progress = Instant::now();
-                                    }
-                                    self.try_apply_next()
-                                }
-                                Err(e) => {
-                                    tracing::warn!("PQ payload for {} did not persist: {e:#}", height)
-                                }
+                            if self.stage_sync_payload(height, block) {
+                                self.try_apply_next();
+                            } else {
+                                // No session to stage it on: the request it
+                                // answers is stale, and the next chunk asks
+                                // again. Nothing is written.
+                                tracing::debug!(
+                                    "PQ payload for {height} arrived with no sync session; dropped"
+                                );
                             }
                         } else {
                             self.refuse_lact_payload(peer, height);
@@ -3452,17 +3529,7 @@ impl Node {
     /// created, so a rewind is exact; the surviving blocks' payloads then
     /// re-apply forward from storage.
     fn rewind_lact(&mut self, fork: u64, old_tip: u64, new_height: u64) -> Result<()> {
-        let mut set = self.storage.lact_at(&self.lact, old_tip, fork)?;
-        for h in fork..new_height {
-            let Some(block) = self.storage.load_lact_batch(h)? else {
-                break;
-            };
-            for tx in &block.txs {
-                set.validate_and_apply(tx).map_err(|e| {
-                    anyhow!("PQ transaction at height {h} no longer applies: {e}")
-                })?;
-            }
-        }
+        let set = rewind_lact_to(&self.storage, &self.lact, fork, old_tip, new_height)?;
         self.lact = Arc::new(set);
         Ok(())
     }
@@ -4711,7 +4778,16 @@ impl Node {
         let mut missing: Vec<u64> = Vec::new();
         for (batch, header) in chunk.batches.iter().zip(chunk.headers.iter()) {
             if lact_payload_needed(batch, header) {
-                match stored_lact_payload(&self.storage, header) {
+                // This session's own received payload first: it is the block
+                // the chunk's header commits to and it is not on disk. A row
+                // already at this height is only used when it is this header's
+                // block — a row another branch left there is not.
+                let received = b
+                    .received_payloads
+                    .get(&header.height)
+                    .filter(|block| lact_payload_matches(header, block))
+                    .cloned();
+                match received.or_else(|| stored_lact_payload(&self.storage, header)) {
                     Some(block) => payloads.push(Some(block)),
                     None => {
                         payloads.push(None);
@@ -4902,6 +4978,9 @@ impl Node {
                         {
                             fatal = Some((false, e));
                         } else {
+                            // Committed heights are the chain's now: their
+                            // payloads are on disk and the staged copies go.
+                            b.received_payloads.retain(|h, _| *h >= new_state.height);
                             self.adopt_chain_lact(
                                 new_state.clone(),
                                 new_ts.clone(),
@@ -4949,6 +5028,11 @@ impl Node {
                                 ) {
                                     Err(e) => fatal = Some((false, e)),
                                     Ok(()) => {
+                                        // Committed heights are the chain's
+                                        // now: their payloads are on disk and
+                                        // the staged copies go.
+                                        b.received_payloads
+                                            .retain(|h, _| *h >= new_state.height);
                                         tracing::warn!(
                                             "REORG: replaced {} block(s) from height {}; new height {}",
                                             self.state.height - b.fork,
@@ -7288,4 +7372,145 @@ mod liveness_tests {
             "the peer that served the heavier branch is not banned"
         );
     }
+
+    /// A sync payload is staged on the session, never written to disk: the row
+    /// at a height belongs to the block the chain holds there.
+    ///
+    /// A competing chunk that is then rejected used to leave its block in
+    /// `LACT_BATCHES`, where the next rewind and every `/lact/block` reader
+    /// took it for this chain's block. That is the corruption that made a live
+    /// node reject 90451 with the fork-point fix already in place.
+    #[tokio::test]
+    async fn a_sync_payload_is_staged_on_the_session_not_written_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spend, output) = coin(1_000_000);
+        let fork = H_PQ + 1;
+        let (mut node, _handle) = node_at(dir.path(), fork, &output).await;
+        node.state.target = [0xffu8; 32];
+        let peer = PeerId::random();
+        let mut rng = TestRng { state: 0x5A1D };
+        let ctx = LactContext::network();
+
+        let mut fork_set = (*node.lact).clone();
+        let seed = MasterSeed::from_bytes([9u8; 32]);
+        let owner = seed.spend_key();
+        let (x, xo) = Coin::create(&ctx, 500_000, &mut rng).expect("coin");
+        let mut x_out = [0u8; 32];
+        rng.fill_bytes(&mut x_out);
+        fork_set
+            .credit(x_out, &x, seed.address().spend_pk().to_vec())
+            .expect("credit");
+        let fork_state = node.state.clone();
+        let fork_ts = node.timestamps.clone();
+        let ts: Vec<u64> = fork_ts.iter().copied().collect();
+
+        // Our block at the fork, committed: its payload is the row on disk.
+        let ours = pq_payload_block(
+            &fork_state,
+            &ts,
+            vec![pq_spend(x_out, &x, &xo, &owner, &pq_address(2), &mut rng)],
+            &mut rng,
+        );
+        node.storage.save_lact_batch(fork, &ours).expect("our payload");
+        let ours_bytes = ours.to_bytes().expect("bytes");
+
+        // The peer's block at the same height, spending the same coin.
+        let theirs = pq_payload_block(
+            &fork_state,
+            &ts,
+            vec![pq_spend(x_out, &x, &xo, &owner, &pq_address(3), &mut rng)],
+            &mut rng,
+        );
+        let mut their_header = theirs.header().expect("header");
+        their_header.height = fork;
+
+        // A session with the fork point's state and set, and nothing buffered.
+        let mut blocks = BlockSync::new(fork, fork_ts.clone(), false);
+        blocks.candidate = Some(fork_state.clone());
+        blocks.base_lact = Some(fork_set.clone());
+        node.sync = Some(SyncSession {
+            id: 11,
+            peer,
+            peer_height: fork + 1,
+            peer_weight: u128::MAX,
+            step_back: 0,
+            last_progress: Instant::now(),
+            headers: HeaderSync {
+                start: fork,
+                fork: Some(fork),
+                tip: None,
+                window: VecDeque::new(),
+                verified_to: fork + 1,
+                verified_weight: u128::MAX,
+                work_floor: im::Vector::new(),
+                queue: VecDeque::new(),
+                verifying: false,
+                next_fetch: fork + 1,
+                fetch_in_flight: false,
+                fetch_deferred: false,
+                done: false,
+                expect_overlap: None,
+                resumed: false,
+                request: None,
+            },
+            blocks: Some(blocks),
+            backed: true,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+
+        // The payload arrives on the PQ lane.
+        assert!(
+            node.stage_sync_payload(fork, theirs.clone()),
+            "a payload with a session is staged on it"
+        );
+        assert_eq!(
+            node.storage
+                .lact_payload_at(fork)
+                .expect("row")
+                .expect("a row")
+                .to_bytes()
+                .expect("bytes"),
+            ours_bytes,
+            "receiving another branch's payload does not touch the row"
+        );
+
+        // The chunk applies from the staged copy, then the commit is refused
+        // (this fixture's storage has no parent block) and the session ends.
+        let blocks = node.sync.as_mut().expect("session").blocks.as_mut().expect("blocks");
+        blocks.buffer.insert(
+            fork,
+            Chunk {
+                source: peer,
+                batches: vec![theirs.batch.clone()],
+                headers: vec![their_header],
+                bytes: 0,
+            },
+        );
+        node.try_apply_next();
+        let msg = tokio::time::timeout(Duration::from_secs(60), node.internal_rx.recv())
+            .await
+            .expect("the worker answers")
+            .expect("a message");
+        let error = match &msg {
+            Internal::BatchesApplied { error, .. } => error.clone(),
+            _ => panic!("the worker answered with something else"),
+        };
+        assert!(
+            error.is_none(),
+            "the staged payload is the block the header commits to: {error:?}"
+        );
+        node.handle_internal(msg);
+        assert!(node.sync.is_none(), "the refused commit ended the session");
+        assert_eq!(
+            node.storage
+                .lact_payload_at(fork)
+                .expect("row")
+                .expect("a row")
+                .to_bytes()
+                .expect("bytes"),
+            ours_bytes,
+            "an aborted chunk leaves the committed block's payload in place"
+        );
+    }
+
 }
