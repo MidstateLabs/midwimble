@@ -350,14 +350,19 @@ impl LactUtxoSet {
     /// - `Ok(())` for a coinbase whose single input is the mint account, or for
     ///   a transfer whose every input is distinct, present, and bound to the
     ///   stored commitment and key.
-    /// - `Err(InvalidProof)` otherwise. Nothing is mutated.
+    /// - `Err(UnknownInput)` for an input the set does not hold — a spent coin,
+    ///   a branch this node is not on, or a set that was not rewound to the
+    ///   fork point.
+    /// - `Err(InputMismatch)` for a repeated outpoint, a minted transaction
+    ///   whose input is not the mint account, or a commitment/key that is not
+    ///   the one on record. Nothing is mutated.
     pub fn check_unspent_and_bound(&self, tx: &LactTx) -> Result<(), LactError> {
         let mut seen = BTreeSet::new();
         for input in &tx.inputs {
             if !seen.insert(input.outpoint) {
                 // Two references to one outpoint is a double spend dressed as
                 // one transaction; the proof layer cannot see it.
-                return Err(LactError::InvalidProof);
+                return Err(LactError::InputMismatch);
             }
         }
 
@@ -370,7 +375,7 @@ impl LactUtxoSet {
             {
                 Ok(())
             } else {
-                Err(LactError::InvalidProof)
+                Err(LactError::InputMismatch)
             };
         }
 
@@ -378,12 +383,12 @@ impl LactUtxoSet {
             let record = self
                 .utxos
                 .get(&input.outpoint)
-                .ok_or(LactError::InvalidProof)?;
+                .ok_or(LactError::UnknownInput)?;
             if record.commitment != input.u {
-                return Err(LactError::InvalidProof);
+                return Err(LactError::InputMismatch);
             }
             if record.spend_pk != input.spend_pk {
-                return Err(LactError::InvalidProof);
+                return Err(LactError::InputMismatch);
             }
         }
         Ok(())
@@ -552,7 +557,7 @@ mod tests {
         tx.inputs[0].outpoint = [7u8; 32];
         assert_eq!(
             set.validate_and_apply(&tx).err(),
-            Some(LactError::InvalidProof)
+            Some(LactError::InputMismatch)
         );
         assert!(set.is_empty());
     }
@@ -585,10 +590,10 @@ mod tests {
         tx.inputs.push(duplicate);
         assert_eq!(
             set.check_unspent_and_bound(&tx).err(),
-            Some(LactError::InvalidProof),
+            Some(LactError::InputMismatch),
             "two inputs on one outpoint must not reach the proof layer"
         );
-        assert_eq!(set.validate_and_apply(&tx).err(), Some(LactError::InvalidProof));
+        assert_eq!(set.validate_and_apply(&tx).err(), Some(LactError::InputMismatch));
         assert!(set.contains(&outpoint), "the coin is still unspent");
     }
 
@@ -627,9 +632,9 @@ mod tests {
         tx.verify(&ctx).expect("envelope alone accepts the substitution");
         assert_eq!(
             set.check_unspent_and_bound(&tx).err(),
-            Some(LactError::InvalidProof)
+            Some(LactError::InputMismatch)
         );
-        assert_eq!(set.validate_and_apply(&tx).err(), Some(LactError::InvalidProof));
+        assert_eq!(set.validate_and_apply(&tx).err(), Some(LactError::InputMismatch));
     }
 
     /// A commitment that is not the one on record is refused.
@@ -662,9 +667,9 @@ mod tests {
 
         assert_eq!(
             set.check_unspent_and_bound(&tx).err(),
-            Some(LactError::InvalidProof)
+            Some(LactError::InputMismatch)
         );
-        assert_eq!(set.validate_and_apply(&tx).err(), Some(LactError::InvalidProof));
+        assert_eq!(set.validate_and_apply(&tx).err(), Some(LactError::InputMismatch));
     }
 
     /// An unknown outpoint is refused.
@@ -691,7 +696,7 @@ mod tests {
         )
         .expect("transfer");
         tx.sign(&alice_key).expect("sign");
-        assert_eq!(set.validate_and_apply(&tx).err(), Some(LactError::InvalidProof));
+        assert_eq!(set.validate_and_apply(&tx).err(), Some(LactError::UnknownInput));
     }
 
     /// A coin can be spent once and only once.
@@ -721,7 +726,7 @@ mod tests {
         let second = pay_from(&set, outpoint, &c, &o, &alice_key, &carol, 400_000, &mut rng);
         assert_eq!(
             set.validate_and_apply(&second).err(),
-            Some(LactError::InvalidProof),
+            Some(LactError::UnknownInput),
             "the outpoint is gone"
         );
     }

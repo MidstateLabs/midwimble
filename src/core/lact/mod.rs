@@ -152,6 +152,19 @@ pub enum LactError {
     RejectionExhausted,
     /// The cryptographic proof did not verify.
     InvalidProof,
+    /// An input names an outpoint the ledger does not hold.
+    ///
+    /// Distinct from [`LactError::InvalidProof`] on purpose: a missing record
+    /// is a statement about *this node's set*, not about the transaction's
+    /// mathematics, and a log line that calls it a proof failure sends the
+    /// reader after the wrong bug (a reorg that did not rewind the set reads
+    /// exactly like this).
+    UnknownInput,
+    /// An input's commitment or spend key is not the one the ledger recorded.
+    ///
+    /// Also a set-dependent fact, not a proof failure: the transaction is
+    /// internally consistent but names a coin this node holds differently.
+    InputMismatch,
     /// The operation exists in the interface but not yet in this engine.
     Unsupported,
 }
@@ -164,6 +177,8 @@ impl core::fmt::Display for LactError {
             LactError::Count => "too many inputs or outputs",
             LactError::RejectionExhausted => "rejection sampling exhausted",
             LactError::InvalidProof => "proof does not verify",
+            LactError::UnknownInput => "input is not in the PQ UTXO set",
+            LactError::InputMismatch => "input does not match the coin on record",
             LactError::Unsupported => "not implemented in this pass",
         };
         f.write_str(s)

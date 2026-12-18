@@ -289,6 +289,15 @@ pub struct BlockSync {
     /// The PQ set after the last staged chunk: what the next chunk starts
     /// from, and what a commit adopts.
     pub staged_lact: Option<crate::core::lact::ledger::LactUtxoSet>,
+    /// The PQ set at the fork point, derived with `candidate`.
+    ///
+    /// `staged_lact` only exists once a chunk has applied; this is what the
+    /// *first* chunk starts from. A fast-forward seeds it with the tip's own
+    /// set; a reorg seeds it with `lact_at(tip, fork)`. Validating a competing
+    /// block against the tip's set instead rejects every PQ coin both branches
+    /// spend — the set has already spent it — and reports it as a proof
+    /// failure.
+    pub base_lact: Option<crate::core::lact::ledger::LactUtxoSet>,
     /// Whether our chain has been replaced (always true for fast-forwards).
     pub committed: bool,
     pub buffer: BTreeMap<u64, Chunk>,
@@ -315,6 +324,7 @@ impl BlockSync {
             staged_payloads: Vec::new(),
             staged_undos: Vec::new(),
             staged_lact: None,
+            base_lact: None,
             committed,
             buffer: BTreeMap::new(),
             buffered_bytes: 0,

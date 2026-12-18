@@ -702,6 +702,316 @@ fn a_pq_block_on_a_fork_is_rewound_to_the_fork_point() {
     );
 }
 
+/// A block at `state.height` carrying `txs` as its PQ payload.
+fn pq_block(state: &State, ts: &[u64], txs: Vec<LactTx>) -> LactBatch {
+    let mut block = next_block(state, ts);
+    block.txs = txs;
+    block
+}
+
+/// A set in the form two sets are compared in: `(outpoint, record bytes)`,
+/// sorted by outpoint.
+fn set_bytes(set: &LactUtxoSet) -> Vec<([u8; 32], Vec<u8>)> {
+    let mut v: Vec<([u8; 32], Vec<u8>)> = set.iter().map(|(o, r)| (*o, r.to_bytes())).collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// A reorg checks a competing block against the PQ set at the fork point, not
+/// against the tip's.
+///
+/// This is the bug the sync path shipped with: `try_apply_next` seeded its
+/// running set from the tip's, while only the *state* was rewound to the fork.
+/// When both branches spend the same PQ coin — the ordinary case for a relayed
+/// transaction both producers include — the tip set has already spent it, so
+/// the competing block named an outpoint it did not hold and was refused. The
+/// refusal came out as "proof does not verify", which is a statement about
+/// cryptography rather than about the set, and the honest peer was banned with
+/// it.
+#[cfg(feature = "node")]
+#[test]
+fn a_reorg_validates_against_the_fork_point_pq_set() {
+    use crate::storage::{LactUndo, Storage};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Storage::open(dir.path()).expect("storage");
+    let mut rng = TestRng { state: 6_201 };
+    let ctx = LactContext::lab();
+    let mut lact = LactUtxoSet::new(ctx.clone());
+    let (mut state, mut ts) = chain();
+    storage
+        .commit_chain(
+            0,
+            std::slice::from_ref(&Batch::genesis().clone()),
+            std::slice::from_ref(&state.effects),
+            &state,
+        )
+        .expect("genesis commits");
+
+    let (alice, alice_key) = wallet(1);
+    let (bob, _) = wallet(2);
+    let (carol, _) = wallet(3);
+
+    // Height 1: a legacy block, so the fork has a committed parent.
+    let first = state.height;
+    let b1 = next_block(&state, &ts);
+    apply(&mut state, &mut lact, &b1, &mut ts).expect("b1");
+    storage
+        .commit_chain_lact(
+            first,
+            std::slice::from_ref(&b1),
+            &[state.effects.clone()],
+            &state,
+        )
+        .expect("commit b1");
+
+    // The fork point, with one PQ coin (X) in the set.
+    let fork = state.height;
+    let (x, xo, x_out) = fund_pq(&ctx, &mut lact, 500_000, &alice, &mut rng);
+    let fork_state = state.clone();
+    let fork_set = lact.clone();
+    let fork_ts = ts.clone();
+
+    // Our block at the fork spends X, and is committed the way the node does.
+    let ours = pq_block(
+        &fork_state,
+        &fork_ts,
+        vec![pq_transfer(
+            &ctx, x_out, &x, &xo, &alice_key, &bob, xo.value, &mut rng,
+        )],
+    );
+    let undo = LactUndo::record(&fork_set, &ours.txs).expect("undo");
+    apply(&mut state, &mut lact, &ours, &mut ts).expect("ours applies");
+    storage
+        .commit_chain_lact(
+            fork,
+            std::slice::from_ref(&ours),
+            &[state.effects.clone()],
+            &state,
+        )
+        .expect("commit ours");
+    storage.save_lact_batch(fork, &ours).expect("payload");
+    storage.attach_lact_undo(fork, undo).expect("undo");
+    let tip_set = lact.clone();
+    assert!(tip_set.get(&x_out).is_none(), "our branch spent X");
+
+    // The competing block at the same height spends the same coin. Both are
+    // valid on the branch they were built on.
+    let theirs = pq_block(
+        &fork_state,
+        &fork_ts,
+        vec![pq_transfer(
+            &ctx, x_out, &x, &xo, &alice_key, &carol, xo.value, &mut rng,
+        )],
+    );
+
+    // The tip's set is the base the sync path used to start from, and it cannot
+    // check this block: the coin is gone.
+    // Exactly the shipped bug: the state rewound to the fork, the set left at
+    // the tip.
+    let mut wrong_state = fork_state.clone();
+    let mut wrong_set = tip_set.clone();
+    let mut wrong_ts = fork_ts.clone();
+    let e = apply(&mut wrong_state, &mut wrong_set, &theirs, &mut wrong_ts)
+        .expect_err("the tip set cannot validate the competing block");
+    assert!(
+        format!("{e:#}").contains("not in the PQ UTXO set"),
+        "a missing record must not read as a proof failure: {e:#}"
+    );
+
+    // The fork point's set is the base the fix derives, and it accepts the
+    // block.
+    let base = storage
+        .lact_at(&tip_set, state.height, fork)
+        .expect("the fork-point set");
+    let mut their_state = fork_state.clone();
+    let mut their_set = base.clone();
+    let mut their_ts = fork_ts.clone();
+    apply(&mut their_state, &mut their_set, &theirs, &mut their_ts)
+        .expect("the competing block applies on the fork set");
+
+    // Adopting it writes exactly the winning branch's set.
+    let their_undo = LactUndo::record(&base, &theirs.txs).expect("their undo");
+    storage
+        .commit_chain_lact(
+            fork,
+            std::slice::from_ref(&theirs),
+            &[their_state.effects.clone()],
+            &their_state,
+        )
+        .expect("the better branch commits");
+    storage
+        .save_lact_batch(fork, &theirs)
+        .expect("their payload");
+    storage
+        .attach_lact_undo(fork, their_undo)
+        .expect("their undo");
+    let adopted =
+        crate::node::lact_replay_branch(&storage, base.clone(), fork, their_state.height)
+            .expect("replay");
+    assert_eq!(
+        set_bytes(&adopted),
+        set_bytes(&their_set),
+        "the adopted set is the winning branch's, coin for coin"
+    );
+}
+
+/// A reorg whose branches do not collide still has to rewind and re-apply
+/// exactly: the orphaned branch's coins go, its spend comes back, the winning
+/// branch's spend is gone, and the set the node keeps matches a forward sync
+/// from the fork point and rewinds to it again.
+#[cfg(feature = "node")]
+#[test]
+fn a_pq_reorg_leaves_the_winning_branchs_set_and_rewinds_cleanly() {
+    use crate::storage::{LactUndo, Storage};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Storage::open(dir.path()).expect("storage");
+    let mut rng = TestRng { state: 6_301 };
+    let ctx = LactContext::lab();
+    let mut lact = LactUtxoSet::new(ctx.clone());
+    let (mut state, mut ts) = chain();
+    storage
+        .commit_chain(
+            0,
+            std::slice::from_ref(&Batch::genesis().clone()),
+            std::slice::from_ref(&state.effects),
+            &state,
+        )
+        .expect("genesis commits");
+
+    let (alice, alice_key) = wallet(11);
+    let (bob, _) = wallet(12);
+    let (carol, _) = wallet(13);
+
+    let first = state.height;
+    let b1 = next_block(&state, &ts);
+    apply(&mut state, &mut lact, &b1, &mut ts).expect("b1");
+    storage
+        .commit_chain_lact(
+            first,
+            std::slice::from_ref(&b1),
+            &[state.effects.clone()],
+            &state,
+        )
+        .expect("commit b1");
+
+    // Two coins at the fork point: our branch spends X, the competing one Y.
+    let fork = state.height;
+    let (x, xo, x_out) = fund_pq(&ctx, &mut lact, 500_000, &alice, &mut rng);
+    let (y, yo, y_out) = fund_pq(&ctx, &mut lact, 300_000, &alice, &mut rng);
+    let fork_state = state.clone();
+    let fork_set = lact.clone();
+    let fork_ts = ts.clone();
+
+    let ours = pq_block(
+        &fork_state,
+        &fork_ts,
+        vec![pq_transfer(
+            &ctx, x_out, &x, &xo, &alice_key, &bob, xo.value, &mut rng,
+        )],
+    );
+    let undo = LactUndo::record(&fork_set, &ours.txs).expect("undo");
+    apply(&mut state, &mut lact, &ours, &mut ts).expect("ours applies");
+    storage
+        .commit_chain_lact(
+            fork,
+            std::slice::from_ref(&ours),
+            &[state.effects.clone()],
+            &state,
+        )
+        .expect("commit ours");
+    storage.save_lact_batch(fork, &ours).expect("payload");
+    storage.attach_lact_undo(fork, undo).expect("undo");
+    let tip_set = lact.clone();
+    // What our block created, for the "orphan's outputs are gone" check.
+    let ours_created: Vec<[u8; 32]> = tip_set
+        .iter()
+        .map(|(o, _)| *o)
+        .filter(|o| fork_set.get(o).is_none())
+        .collect();
+    assert!(!ours_created.is_empty(), "our block created an output");
+
+    let theirs = pq_block(
+        &fork_state,
+        &fork_ts,
+        vec![pq_transfer(
+            &ctx, y_out, &y, &yo, &alice_key, &carol, yo.value, &mut rng,
+        )],
+    );
+
+    // The correct base: the fork point's set, with both coins still unspent.
+    let base = storage
+        .lact_at(&tip_set, state.height, fork)
+        .expect("the fork-point set");
+    assert!(base.get(&x_out).is_some() && base.get(&y_out).is_some());
+
+    // A fresh forward sync from the fork point is what the node must end with.
+    let mut their_state = fork_state.clone();
+    let mut forward = base.clone();
+    let mut their_ts = fork_ts.clone();
+    apply(&mut their_state, &mut forward, &theirs, &mut their_ts)
+        .expect("the competing block applies on the fork set");
+
+    // The tip's set is the base the bug used: the block still applies, so the
+    // failure was silent, and the set it leaves carries the orphan's coin.
+    let mut wrong = tip_set.clone();
+    let mut wrong_state = fork_state.clone();
+    let mut wrong_ts = fork_ts.clone();
+    apply(&mut wrong_state, &mut wrong, &theirs, &mut wrong_ts)
+        .expect("it applies against the wrong base, which is why the bug was quiet");
+    assert_ne!(
+        set_bytes(&wrong),
+        set_bytes(&forward),
+        "the tip base leaves the replaced branch's coins behind"
+    );
+
+    // Adopt the better branch.
+    let their_undo = LactUndo::record(&base, &theirs.txs).expect("their undo");
+    storage
+        .commit_chain_lact(
+            fork,
+            std::slice::from_ref(&theirs),
+            &[their_state.effects.clone()],
+            &their_state,
+        )
+        .expect("the better branch commits");
+    storage
+        .save_lact_batch(fork, &theirs)
+        .expect("their payload");
+    storage
+        .attach_lact_undo(fork, their_undo)
+        .expect("their undo");
+    let adopted =
+        crate::node::lact_replay_branch(&storage, base.clone(), fork, their_state.height)
+            .expect("replay");
+
+    assert_eq!(
+        set_bytes(&adopted),
+        set_bytes(&forward),
+        "the adopted set matches a forward sync from the fork point"
+    );
+    assert!(adopted.get(&x_out).is_some(), "our branch's spend is undone");
+    assert!(adopted.get(&y_out).is_none(), "the winning branch's spend holds");
+    for outpoint in &ours_created {
+        assert!(
+            adopted.get(outpoint).is_none(),
+            "the replaced branch's output is gone"
+        );
+    }
+
+    // And the branch the node keeps still rewinds to the fork point, so a later
+    // reorg starts from the same set this one did.
+    let rewound = storage
+        .lact_at(&adopted, their_state.height, fork)
+        .expect("the adopted branch rewinds");
+    assert_eq!(
+        set_bytes(&rewound),
+        set_bytes(&base),
+        "the undo records put the fork point back, coin for coin"
+    );
+}
+
 /// A reorg that ends below the branch it replaces must not leave the dropped
 /// branch's payload rows above the new tip.
 ///

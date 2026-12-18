@@ -820,7 +820,9 @@ enum Internal {
     },
     ForkState {
         session: u64,
-        result: Result<State>,
+        /// The state and the PQ set at the fork point, derived together: a
+        /// state without its set is what a reorg must never validate against.
+        result: Result<(State, crate::core::lact::ledger::LactUtxoSet)>,
     },
     SnapshotReady {
         checkpoint_id: [u8; 32],
@@ -4412,25 +4414,45 @@ impl Node {
             .unwrap_or_default()
             .into();
         let mut blocks = BlockSync::new(fork, timestamps, fork == our_len);
+        // The PQ set the first chunk applies to. A fast-forward starts from the
+        // tip's own set; a reorg starts from the set at the fork point, which
+        // has to be derived exactly as the state is. Validating a competing
+        // block against the tip's set rejects every coin both branches spend —
+        // the tip set has already spent it — and reports it as a proof failure.
+        let mut failure: Option<String> = None;
         if fork == our_len {
             blocks.candidate = Some(self.state.clone());
+            blocks.base_lact = Some((*self.lact).clone());
         } else if let Some((cached, _)) = self.state_cache.get(&fork) {
             blocks.candidate = Some(cached.clone());
+            match self.storage.lact_at(&self.lact, our_len, fork) {
+                Ok(set) => blocks.base_lact = Some(set),
+                Err(e) => {
+                    failure = Some(format!("PQ set at fork height {fork} is unavailable: {e:#}"))
+                }
+            }
         } else {
-            // Pipelined: derive the fork state while blocks download.
+            // Pipelined: derive the fork state and its PQ set while blocks
+            // download. Both or neither — the state alone is what the reorg
+            // path used to run on.
             tracing::info!(
                 "Deriving the state at fork height {} from undo records",
                 fork
             );
             blocks.rebuilding = true;
-            let (storage, current, id, tx) = (
+            let (storage, current, tip_set, id, tx) = (
                 self.storage.clone(),
                 self.state.clone(),
+                self.lact.clone(),
                 s.id,
                 self.internal_tx.clone(),
             );
             tokio::task::spawn_blocking(move || {
-                let result = storage.state_at(&current, fork);
+                let result = storage.state_at(&current, fork).and_then(|state| {
+                    storage
+                        .lact_at(&tip_set, current.height, fork)
+                        .map(|set| (state, set))
+                });
                 let _ = tx.send(Internal::ForkState {
                     session: id,
                     result,
@@ -4438,23 +4460,30 @@ impl Node {
             });
         }
         s.blocks = Some(blocks);
+        if let Some(e) = failure {
+            // Fail closed: no session validates a PQ block against a set that
+            // is not its parent's.
+            self.abort_sync(&e, Blame::Pause);
+            return;
+        }
         // From here the chain is about to change: blocks and templates built
         // on it are stale.
         self.miner.stop();
         self.publish_info();
     }
 
-    fn on_fork_state(&mut self, id: u64, result: Result<State>) {
+    fn on_fork_state(&mut self, id: u64, result: Result<(State, LactUtxoSet)>) {
         let Some(s) = self.sync.as_mut() else { return };
         if s.id != id {
             return;
         }
         match result {
-            Ok(state) => {
+            Ok((state, lact)) => {
                 s.last_progress = Instant::now();
                 if let Some(b) = s.blocks.as_mut() {
                     b.rebuilding = false;
                     b.candidate = Some(state);
+                    b.base_lact = Some(lact);
                 }
                 self.try_apply_next();
             }
@@ -4620,6 +4649,29 @@ impl Node {
     }
 
     fn try_apply_next(&mut self) {
+        // The PQ set the chunk applies to, chosen before the mutable borrow: a
+        // session with neither a staged set nor a fork-point set must not fall
+        // back to the tip's. That fallback is what made a reorg validate a
+        // competing block against a set that had already spent its inputs.
+        let base = {
+            let Some(s) = self.sync.as_ref() else { return };
+            let Some(b) = s.blocks.as_ref() else { return };
+            if b.applying || b.candidate.is_none() {
+                return;
+            }
+            match (&b.staged_lact, &b.base_lact) {
+                (Some(staged), _) => Some(staged.clone()),
+                (None, Some(base)) => Some(base.clone()),
+                (None, None) => None,
+            }
+        };
+        let Some(mut lact) = base else {
+            self.abort_sync(
+                "the PQ set at the sync's fork point is unavailable",
+                Blame::Pause,
+            );
+            return;
+        };
         let Some(s) = self.sync.as_mut() else { return };
         let (id, cancel) = (s.id, s.cancel.clone());
         let Some(b) = s.blocks.as_mut() else { return };
@@ -4718,12 +4770,6 @@ impl Node {
 
         let mut state = b.candidate.take().expect("checked above");
         let mut ts = b.timestamps.clone();
-        // The PQ set these blocks apply to: the tip's, or the one the staged
-        // blocks already left.
-        let mut lact = b
-            .staged_lact
-            .clone()
-            .unwrap_or_else(|| (*self.lact).clone());
         b.applying = true;
         let tx = self.internal_tx.clone();
         tokio::task::spawn_blocking(move || {
@@ -4881,45 +4927,55 @@ impl Node {
                     let staged_effects = std::mem::take(&mut b.staged_effects);
                     let staged_payloads = std::mem::take(&mut b.staged_payloads);
                     let staged_undos = std::mem::take(&mut b.staged_undos);
-                    let staged_lact = b
-                        .staged_lact
-                        .take()
-                        .unwrap_or_else(|| (*self.lact).clone());
-                    let with_pq = Self::lact_blocks(&blocks, &staged_payloads);
-                    match self.storage.commit_chain_lact(
-                        b.fork,
-                        &with_pq,
-                        &staged_effects,
-                        &new_state,
-                    ) {
-                        Ok(()) => {
-                            match self.persist_lact_run(
-                                b.fork,
-                                &with_pq,
-                                &staged_undos,
-                                &staged_lact,
-                            ) {
-                                Err(e) => fatal = Some((false, e)),
-                                Ok(()) => {
-                                    tracing::warn!(
-                                        "REORG: replaced {} block(s) from height {}; new height {}",
-                                        self.state.height - b.fork,
-                                        b.fork,
-                                        new_state.height
-                                    );
-                                    self.adopt_chain_lact(
-                                        new_state.clone(),
-                                        new_ts.clone(),
-                                        b.fork,
-                                        &blocks,
-                                        true,
-                                        Some(staged_lact),
-                                    );
-                                    b.committed = true;
+                    // The set this branch leaves: staged with the chunk that
+                    // applied, or the fork-point set it started from. The tip's
+                    // set is not a fallback — validating and adopting against it
+                    // is the reorg bug this path exists to avoid.
+                    let staged_lact = b.staged_lact.take().or_else(|| b.base_lact.clone());
+                    if let Some(staged_lact) = staged_lact {
+                        let with_pq = Self::lact_blocks(&blocks, &staged_payloads);
+                        match self.storage.commit_chain_lact(
+                            b.fork,
+                            &with_pq,
+                            &staged_effects,
+                            &new_state,
+                        ) {
+                            Ok(()) => {
+                                match self.persist_lact_run(
+                                    b.fork,
+                                    &with_pq,
+                                    &staged_undos,
+                                    &staged_lact,
+                                ) {
+                                    Err(e) => fatal = Some((false, e)),
+                                    Ok(()) => {
+                                        tracing::warn!(
+                                            "REORG: replaced {} block(s) from height {}; new height {}",
+                                            self.state.height - b.fork,
+                                            b.fork,
+                                            new_state.height
+                                        );
+                                        self.adopt_chain_lact(
+                                            new_state.clone(),
+                                            new_ts.clone(),
+                                            b.fork,
+                                            &blocks,
+                                            true,
+                                            Some(staged_lact),
+                                        );
+                                        b.committed = true;
+                                    }
                                 }
                             }
+                            Err(e) => {
+                                fatal = Some((false, format!("persisting reorg failed: {e:#}")))
+                            }
                         }
-                        Err(e) => fatal = Some((false, format!("persisting reorg failed: {e:#}"))),
+                    } else {
+                        fatal = Some((
+                            false,
+                            "the PQ set this branch leaves is unavailable".into(),
+                        ));
                     }
                 }
             }
@@ -6483,6 +6539,7 @@ mod liveness_tests {
         let tip = height + chunk.batches.len() as u64;
         let mut blocks = BlockSync::new(height, VecDeque::from([node.state.timestamp]), true);
         blocks.candidate = Some(node.state.clone());
+        blocks.base_lact = Some((*node.lact).clone());
         blocks.buffer.insert(height, chunk);
         node.sync = Some(SyncSession {
             id: 1,
@@ -6718,6 +6775,7 @@ mod liveness_tests {
         let peer = PeerId::random();
         let mut blocks = BlockSync::new(height, VecDeque::from([node.state.timestamp]), true);
         blocks.candidate = Some(node.state.clone());
+        blocks.base_lact = Some((*node.lact).clone());
         blocks.buffer.insert(
             height,
             Chunk {
@@ -6830,6 +6888,7 @@ mod liveness_tests {
         let peer = PeerId::random();
         let mut blocks = BlockSync::new(height, VecDeque::from([node.state.timestamp]), true);
         blocks.candidate = Some(node.state.clone());
+        blocks.base_lact = Some((*node.lact).clone());
         blocks.buffer.insert(
             height,
             Chunk {
@@ -7020,6 +7079,213 @@ mod liveness_tests {
                 .count(),
             1,
             "the PQ coinbase still rides"
+        );
+    }
+
+    /// A PQ block at `state.height` carrying `extra` beside the reward coinbase.
+    fn pq_payload_block(
+        state: &State,
+        ts: &[u64],
+        extra: Vec<LactTx>,
+        rng: &mut TestRng,
+    ) -> LactBatch {
+        let ctx = LactContext::network();
+        let to = pq_address(1);
+        let total = crate::core::types::block_reward(state.height);
+        let (coin, opening) = Coin::create(&ctx, total, rng).expect("coin");
+        let coinbase = LactTx::coinbase(
+            &ctx,
+            total,
+            &PayRef {
+                coin: &coin,
+                opening: &opening,
+                to: &to,
+            },
+            rng,
+        )
+        .expect("coinbase");
+        let mut txs = vec![coinbase];
+        txs.extend(extra);
+        let (template, _) = crate::core::template::build_template_relayed_with_lact(
+            state,
+            ts,
+            &[],
+            &[],
+            [0u8; 32],
+            None,
+            None,
+            None,
+            txs,
+        )
+        .expect("template");
+        template.mine_blocking_lact()
+    }
+
+    /// A one-input, one-output PQ transfer signed by `owner`.
+    fn pq_spend(
+        outpoint: [u8; 32],
+        coin: &Coin,
+        opening: &crate::core::lact::coin::Opening,
+        owner: &crate::core::lact::stealth::SpendKey,
+        to: &PqAddress,
+        rng: &mut TestRng,
+    ) -> LactTx {
+        let ctx = LactContext::network();
+        let (pay, pay_opening) = Coin::create(&ctx, opening.value, rng).expect("coin");
+        let mut tx = LactTx::transfer(
+            &ctx,
+            &[crate::core::lact::tx::SpendRef {
+                outpoint,
+                u: &coin.u,
+                value: opening.value,
+                mask: &opening.mask,
+                spend_pk: &owner.verifying_key(),
+            }],
+            &[PayRef {
+                coin: &pay,
+                opening: &pay_opening,
+                to,
+            }],
+            0,
+            rng,
+        )
+        .expect("transfer");
+        tx.sign(owner).expect("sign");
+        tx
+    }
+
+    /// A sync that has found a fork starts its block chunk on the PQ set at the
+    /// fork point, not on the tip's.
+    ///
+    /// Both branches spend the same PQ coin — what a relayed transaction looks
+    /// like when two producers include it. The tip's set has already spent it,
+    /// so a competing block checked against that set names an outpoint it does
+    /// not hold: the block was refused, the refusal rendered as "proof does not
+    /// verify", and the peer that served it was banned.
+    #[tokio::test]
+    async fn a_reorg_that_spends_the_same_pq_coin_is_not_a_proof_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spend, output) = coin(1_000_000);
+        let fork = H_PQ + 1;
+        let (mut node, _handle) = node_at(dir.path(), fork, &output).await;
+        node.state.target = [0xffu8; 32];
+        let peer = PeerId::random();
+        let mut rng = TestRng { state: 0x9E11 };
+        let ctx = LactContext::network();
+
+        // The fork point: the node's state, with one PQ coin (X) in the set.
+        let mut fork_set = (*node.lact).clone();
+        let seed = MasterSeed::from_bytes([7u8; 32]);
+        let owner = seed.spend_key();
+        let (x, xo) = Coin::create(&ctx, 500_000, &mut rng).expect("coin");
+        let mut x_out = [0u8; 32];
+        rng.fill_bytes(&mut x_out);
+        fork_set
+            .credit(x_out, &x, seed.address().spend_pk().to_vec())
+            .expect("credit");
+        let fork_state = node.state.clone();
+        let fork_ts = node.timestamps.clone();
+        let ts: Vec<u64> = fork_ts.iter().copied().collect();
+
+        // Our block at the fork spends X; the node then stands on it.
+        let ours = pq_payload_block(
+            &fork_state,
+            &ts,
+            vec![pq_spend(x_out, &x, &xo, &owner, &pq_address(2), &mut rng)],
+            &mut rng,
+        );
+        let mut our_state = fork_state.clone();
+        let mut our_set = fork_set.clone();
+        let mut our_ts = fork_ts.clone();
+        let hash = compute_header_hash(&ours.header().expect("header"));
+        apply_lact_batch_skip_pow(
+            &mut our_state,
+            &mut our_set,
+            &ours,
+            our_ts.make_contiguous(),
+            hash,
+        )
+        .expect("our block applies");
+        node.state = our_state;
+        node.lact = Arc::new(our_set);
+        node.timestamps.push_back(ours.batch.timestamp);
+        node.storage.save_lact_batch(fork, &ours).expect("payload");
+
+        // The competing block at the same height spends the same coin.
+        let theirs = pq_payload_block(
+            &fork_state,
+            &ts,
+            vec![pq_spend(x_out, &x, &xo, &owner, &pq_address(3), &mut rng)],
+            &mut rng,
+        );
+        let mut their_header = theirs.header().expect("header");
+        their_header.height = fork;
+        node.storage
+            .save_lact_batch(fork, &theirs)
+            .expect("their payload");
+
+        // The chunk a reorg session runs: the fork point's state and set, with
+        // the competing block buffered at the cursor. `base_lact` is the field
+        // `maybe_start_blocks` fills from `lact_at`.
+        let mut blocks = BlockSync::new(fork, fork_ts.clone(), false);
+        blocks.candidate = Some(fork_state.clone());
+        blocks.base_lact = Some(fork_set.clone());
+        blocks.buffer.insert(
+            fork,
+            Chunk {
+                source: peer,
+                batches: vec![theirs.batch.clone()],
+                headers: vec![their_header],
+                bytes: 0,
+            },
+        );
+        node.sync = Some(SyncSession {
+            id: 7,
+            peer,
+            peer_height: fork + 1,
+            peer_weight: u128::MAX,
+            step_back: 0,
+            last_progress: Instant::now(),
+            headers: HeaderSync {
+                start: fork,
+                fork: Some(fork),
+                tip: None,
+                window: VecDeque::new(),
+                verified_to: fork + 1,
+                verified_weight: u128::MAX,
+                work_floor: im::Vector::new(),
+                queue: VecDeque::new(),
+                verifying: false,
+                next_fetch: fork + 1,
+                fetch_in_flight: false,
+                fetch_deferred: false,
+                done: false,
+                expect_overlap: None,
+                resumed: false,
+                request: None,
+            },
+            blocks: Some(blocks),
+            backed: true,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        node.try_apply_next();
+        let msg = tokio::time::timeout(Duration::from_secs(60), node.internal_rx.recv())
+            .await
+            .expect("the worker answers")
+            .expect("a message");
+        let error = match &msg {
+            Internal::BatchesApplied { error, .. } => error.clone(),
+            _ => panic!("the worker answered with something else"),
+        };
+        node.handle_internal(msg);
+
+        assert!(
+            error.is_none(),
+            "the competing block applies against the fork point's set: {error:?}"
+        );
+        assert!(
+            !node.network.is_banned(&peer),
+            "the peer that served the heavier branch is not banned"
         );
     }
 }

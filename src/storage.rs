@@ -351,14 +351,22 @@ impl LactUndo {
     /// # Postconditions
     /// - One [`LactSpent`] per input that names a stored record (the coinbase's
     ///   mint account is not one), in transaction order, and one outpoint per
-    ///   output created.
+    ///   output the block *leaves* — an output it also spends in the same block
+    ///   is not listed, because a rollback would look for a coin the block
+    ///   itself removed.
     /// - `Err` only if a transaction cannot be encoded, i.e. if it could never
     ///   have been applied either.
     pub fn record(before: &LactUtxoSet, txs: &[LactTx]) -> Result<LactUndo> {
         let mut spent = Vec::new();
         let mut created = Vec::new();
+        // Every outpoint the block spends, whether or not the pre-block set
+        // held it. The ones it does not hold were created by an earlier
+        // transaction in the same block, and those must not be listed as
+        // created.
+        let mut spent_here = std::collections::HashSet::new();
         for tx in txs {
             for input in &tx.inputs {
+                spent_here.insert(input.outpoint);
                 if input.outpoint == COINBASE_ACCOUNT_OUTPOINT {
                     continue;
                 }
@@ -371,6 +379,7 @@ impl LactUndo {
             }
             created.extend(outpoints_of(tx)?);
         }
+        created.retain(|outpoint| !spent_here.contains(outpoint));
         Ok(LactUndo { spent, created })
     }
 
@@ -382,15 +391,21 @@ impl LactUndo {
     /// Takes the block back off the PQ set: its outputs out, its spends back.
     ///
     /// # Postconditions
-    /// - Every outpoint in [`LactUndo::created`] is gone (a missing one is not
-    ///   an error: a set rewound twice is cheaper than a panic on a reorg
-    ///   path), and every spent record is present again under its outpoint.
-    /// - `Err` if a stored record does not decode; the set is then partly
-    ///   rewound, which the caller must treat as a corrupt database rather than
-    ///   a validation failure.
+    /// - Every outpoint in [`LactUndo::created`] is gone, and every spent
+    ///   record is present again under its outpoint.
+    /// - `Err` if a created outpoint is missing from the set, or a stored
+    ///   record does not decode. A missing created outpoint means the set this
+    ///   record is being applied to is not the one it was taken from — a
+    ///   rewound-twice set or another branch's — and continuing would leave a
+    ///   coin behind for good, so this refuses rather than guessing.
     pub fn rollback(&self, set: &mut LactUtxoSet) -> Result<()> {
         for outpoint in &self.created {
-            set.remove(outpoint);
+            if set.remove(outpoint).is_none() {
+                bail!(
+                    "PQ undo names output {} the set does not hold: this record was not taken from this set",
+                    hex::encode(outpoint)
+                );
+            }
         }
         for spent in &self.spent {
             let record = LactUtxo::from_bytes(&spent.record)
@@ -1043,10 +1058,13 @@ impl Storage {
     /// legacy undo cannot express: a reorg has to rewind both or neither.
     ///
     /// # Postconditions
-    /// - `height <= tip`; a block whose record has no PQ undo contributes
-    ///   nothing (it carried no PQ transactions).
-    /// - `Err` for a height above the tip or a record outside the retained
-    ///   window.
+    /// - `Ok(set)` with every PQ payload in `height..tip` rolled back, newest
+    ///   first, so `set` is the set the block at `height` applies to.
+    /// - `Err` for a height above the tip, a record outside the retained
+    ///   window, a record that does not decode, or a block that carried PQ
+    ///   transactions but has no PQ undo. The last is what keeps a caller from
+    ///   receiving a set that is quietly *not* the fork point's and validating
+    ///   a competing block against it.
     pub fn lact_at(&self, current: &LactUtxoSet, tip: u64, height: u64) -> Result<LactUtxoSet> {
         if height > tip {
             bail!("cannot derive a future PQ set");
@@ -1054,12 +1072,26 @@ impl Storage {
         let mut set = current.clone();
         let txn = self.db.begin_read()?;
         let table = txn.open_table(UNDO)?;
+        let payloads = txn.open_table(LACT_BATCHES)?;
         for h in (height..tip).rev() {
             let Some(raw) = table.get(h)? else {
                 bail!("no undo record for block {h} (outside the retained window)");
             };
-            if let Some(undo) = decode_block_undo(raw.value())?.lact {
-                undo.rollback(&mut set)?;
+            match decode_block_undo(raw.value())?.lact {
+                Some(undo) => undo.rollback(&mut set)?,
+                None => {
+                    // No PQ undo is right for a block that carried no payload,
+                    // and wrong for one that did: its coins would stay in the
+                    // set and the "fork point" would be a set no block ever
+                    // saw. Refuse rather than hand that back.
+                    let carried = match payloads.get(h)? {
+                        Some(v) => !LactBatch::from_bytes(v.value())?.txs.is_empty(),
+                        None => false,
+                    };
+                    if carried {
+                        bail!("block {h} carried PQ transactions but has no PQ undo record");
+                    }
+                }
             }
         }
         Ok(set)
