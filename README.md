@@ -16,7 +16,22 @@ old chain has a dormant hash-based recovery claim under it either way.
 **Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
 31 October 2026. Not audited.
 
-The current release is **v2.2.0**: the per-block burn cap steps up to 1,000 MDW
+The current release is **v2.2.1**: a sync that follows a reorg now validates a
+competing block against the PQ set at the fork point, not at the tip. The two
+sets differ by exactly the coins the branch being replaced spent, so a competing
+block that spends one of them — a relayed transaction both producers included —
+was refused as "proof does not verify" and the honest peer that served it
+banned. No consensus rule changes: the block was always valid. Two more faults
+behind it are fixed: a fetched payload was written into the table the chain reads
+from as it arrived, so a rejected branch left its blocks in rows the next rewind
+replayed, and `/lact/block/{height}` served them to wallets; payloads are now
+held on the sync session until a chunk commits, and a row that is not the block
+the chain holds is refused (the RPC answers `409 Conflict`). A node that adopted
+a competing branch without a collision under v2.2.0 has a PQ set that is quietly
+wrong and needs a resync from a checkpoint, or a database written before that
+reorg; a node that only rejected the block is fixed by the binary alone.
+
+**v2.2.0** changed one rule: the per-block burn cap steps up to 1,000 MDW
 at block **105,000**, and two wallet bugs that hid PQ coins are fixed. A legacy
 output is burned whole — no change, no fee, and the pool is exit-only — so an
 output worth more than 100 MDW could never be migrated at all; from 105,000 the
@@ -40,7 +55,8 @@ hard per-bond block cap is gone.
 The escalator's `N` counts the bonds that are *in use* — those that signed the
 trailing 1,440-block window — so an idle registered bond set cannot move the
 schedule, and the built-in miner grinds the escalated target rather than the
-one the header claims. Notes: `docs/releases/v2.2.0.md` (v2.1.4's scan and
+one the header claims. Notes: `docs/releases/v2.2.1.md` (v2.2.0's burn cap and wallet fixes:
+`docs/releases/v2.2.0.md`; v2.1.4's scan and
 template fixes: `docs/releases/v2.1.4.md`; v2.1.3's sync and relay fixes:
 `docs/releases/v2.1.3.md`; v2.1.2's storage repair: `docs/releases/v2.1.2.md`;
 the escalator is v2.1.1's: `docs/releases/v2.1.1.md`).
@@ -479,7 +495,7 @@ Each hash is exactly its nonce's walk (`core/walk.rs`, midstate's, whole).
 ## Usage
 
 ```sh
-midwimble --version                               # 2.2.0
+midwimble --version                               # 2.2.1
 midwimble params                                  # launch parameters, emission, activation height, turnstile cap
 export MIDWIMBLE_PASSWORD=...
 midwimble wallet --wallet w.mww create            # prints a v1 address + 24 words (recovery key: ~seconds to a minute)
