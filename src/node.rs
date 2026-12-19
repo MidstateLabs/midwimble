@@ -112,13 +112,15 @@ const LACT_PAYLOAD_RETRY_SECS: u64 = 15;
 /// Refused PQ payload answers (no block, or not the one the verified header
 /// commits to) after which a sync session gives up instead of asking forever.
 const LACT_PAYLOAD_REFUSALS_MAX: u32 = 4;
-/// PQ payload requests this node sends a peer per `LACT_WINDOW`. A 64-block
-/// chunk needs one `GetBlock` per block, and the peer charges inbound requests
-/// against [`LACT_MSGS_PER_WINDOW`] (60): asking for all of them at once
-/// overruns it, the excess is answered `Pong`, and those payloads never
-/// arrive. Staying below leaves room for retries.
-const LACT_PAYLOAD_REQUESTS_PER_WINDOW: u32 =
-    crate::network::lact::LACT_MSGS_PER_WINDOW - 12;
+/// PQ payload requests this node sends a peer per `LACT_WINDOW`.
+///
+/// A chunk needs one `GetBlock` per block, and the peer charges *everything*
+/// this node sends it against [`LACT_MSGS_PER_WINDOW`] (60) — including the PQ
+/// blocks this node relays, at [`LACT_BLOCK_COST`] (10) each. Asking for the
+/// whole window's worth left nothing for that gossip, so a peer that was
+/// relaying to us answered the excess `Pong` and the chunk never completed.
+/// Half the window leaves room for a handful of blocks and the retries.
+const LACT_PAYLOAD_REQUESTS_PER_WINDOW: u32 = crate::network::lact::LACT_MSGS_PER_WINDOW / 2;
 const MAX_ORPHAN_CHECKS: usize = 4;
 const MAX_TX_VALIDATIONS: usize = 64;
 /// Anchor-evidence verifications at once (each can keep every core busy for
@@ -1646,6 +1648,13 @@ impl Node {
         info.finality = self.storage.finality().unwrap_or_default();
         info.anchors_known = self.finality.len();
         info.banned = self.network.banned_peers();
+        // The PQ peer count is read from the published view, and a peer that
+        // connects or identifies does not touch the PQ set — so without this
+        // the explorer's "PQ peers" tile showed whatever the count was the last
+        // time a PQ event fired, which on an idle node is zero.
+        if let Ok(mut view) = self.lact_view.write() {
+            view.peers = self.network.lact_peer_count();
+        }
     }
 
     fn cache_state(&mut self) {
@@ -3504,13 +3513,17 @@ impl Node {
                 }
             }
             LactMessage::Pong => {
-                // An answer to a `GetBlock`: the peer does not hold the
-                // payload. Counting it keeps the chunk from asking a peer
-                // that cannot answer forever.
+                // An answer to a `GetBlock`. It means one of two things and
+                // the wire does not say which: the peer does not hold the
+                // payload, or it was over its PQ budget and answered with the
+                // cheapest message it has. Ending the session on it turned a
+                // busy peer into a failed sync — a chunk needs one payload per
+                // block, and the budget is shared with the gossip this node
+                // sends the same peer — so a `Pong` is treated as backpressure:
+                // the height stays missing and the retry window asks again.
                 if let Some((height, _sent)) = request.and_then(|id| self.lact_requests.remove(&id))
                 {
-                    tracing::debug!("PQ payload for {} is not held by {}", height, peer);
-                    self.refuse_lact_payload(peer, height);
+                    tracing::debug!("PQ payload for {} was not served by {}", height, peer);
                 }
             }
             LactMessage::StateInfo { .. } | LactMessage::Blocks { .. } => {}
@@ -4555,7 +4568,15 @@ impl Node {
                 self.try_apply_next();
             }
             Err(e) => {
+                // The undo records and the set this node holds disagree: it
+                // cannot rewind to any fork point, so every reorg will fail the
+                // same way. Say so on `/lact/state` rather than retrying peer
+                // after peer in silence — the repair is a resync.
                 tracing::error!("Could not derive the fork state: {:#}", e);
+                self.lact_error = Some(format!(
+                    "the PQ set does not match the chain's undo records ({e:#}); this node cannot follow a reorg until it is resynced"
+                ));
+                self.publish_lact();
                 self.abort_sync("fork state unavailable", Blame::Pause);
             }
         }
