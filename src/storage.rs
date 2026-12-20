@@ -79,6 +79,14 @@ const LACT_BATCHES: TableDefinition<u64, &[u8]> = TableDefinition::new("lact_bat
 const LACT_UTXOS: TableDefinition<&str, &[u8]> = TableDefinition::new("lact_utxos");
 /// The snapshot's only key, so a second one cannot appear by accident.
 const LACT_SNAPSHOT_KEY: &str = "tip";
+
+/// `META` key for the hash of the tip block the stored PQ set belongs to.
+///
+/// Written with the set, in one transaction. A set without it, or with another
+/// block's, was written by a build that did not keep it (v2.2.1 and earlier,
+/// whose syncs could store a set missing coins) or was left behind by a crash
+/// between the chain's commit and the set's; either way the node rebuilds it.
+const LACT_SET_TIP_KEY: &str = "lact_set_tip";
 /// The bond set: every registered bond that can still sign. Blocks change
 /// it by the diffs in their undo records, so it is never copied whole.
 const BONDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("bonds");
@@ -945,6 +953,10 @@ impl Storage {
     /// The context's seed travels with it: the set is only meaningful under the
     /// matrix the network derives from that seed, so a snapshot read back under
     /// any other context is refused rather than silently reinterpreted.
+    ///
+    /// # Preconditions
+    /// - The blocks `set` follows from are committed: the set is recorded as the
+    ///   one the stored tip leaves ([`Storage::lact_set_tip`]).
     pub fn save_lact_utxos(&self, set: &LactUtxoSet) -> Result<()> {
         let snapshot = LactSnapshot {
             seed: set.context().seed.to_vec(),
@@ -961,9 +973,44 @@ impl Storage {
         {
             let mut table = txn.open_table(LACT_UTXOS)?;
             table.insert(LACT_SNAPSHOT_KEY, bytes.as_slice())?;
+            let mut meta = txn.open_table(META)?;
+            let tip = match meta.get("state_meta")? {
+                Some(v) => Some(decode_state_meta(v.value())?.header_hash),
+                None => None,
+            };
+            match tip {
+                Some(hash) => meta.insert(LACT_SET_TIP_KEY, enc(&hash)?.as_slice())?,
+                None => meta.remove(LACT_SET_TIP_KEY)?,
+            };
         }
         txn.commit()?;
         Ok(())
+    }
+
+    /// The hash of the tip block the stored PQ set was written for, if the
+    /// build that wrote it recorded one.
+    pub fn lact_set_tip(&self) -> Result<Option<[u8; 32]>> {
+        self.meta(LACT_SET_TIP_KEY)
+    }
+
+    /// Makes the stored PQ set look like one a build before v2.2.2 wrote.
+    #[cfg(test)]
+    pub(crate) fn forget_lact_set_tip_for_test(&self) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        txn.open_table(META)?.remove(LACT_SET_TIP_KEY)?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// The heights below `end` that hold a PQ payload row, lowest first.
+    pub fn lact_payload_heights(&self, end: u64) -> Result<Vec<u64>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(LACT_BATCHES)?;
+        let mut heights = Vec::new();
+        for entry in table.range(..end)? {
+            heights.push(entry?.0.value());
+        }
+        Ok(heights)
     }
 
     /// The PQ UTXO set last written, or `None` if none was.

@@ -896,6 +896,15 @@ impl Network {
         }
     }
 
+    /// The connected peers that speak the PQ protocol.
+    pub fn lact_peers(&self) -> Vec<PeerId> {
+        self.lact_peers
+            .iter()
+            .filter(|p| self.connected.contains_key(p))
+            .copied()
+            .collect()
+    }
+
     /// How many connected peers speak the PQ protocol.
     pub fn lact_peer_count(&self) -> usize {
         self.lact_peers

@@ -405,7 +405,27 @@ impl LactUtxoSet {
     pub fn validate_and_apply(&mut self, tx: &LactTx) -> Result<[u8; 32], LactError> {
         self.check_unspent_and_bound(tx)?;
         tx.verify(&self.ctx)?;
+        self.apply_checked(tx)
+    }
 
+    /// Applies a transaction out of a block this chain has already accepted,
+    /// without verifying its proofs and signatures again.
+    ///
+    /// Exists for rebuilding the set from stored blocks: each was fully
+    /// validated before it was committed, and the caller holds each against the
+    /// committed header, so only the ledger's own rules are left to check. They
+    /// are what notices a replay that has lost a block.
+    ///
+    /// # Postconditions
+    /// - As [`LactUtxoSet::validate_and_apply`], except that the proof and
+    ///   signature layer is not run. Never use it on a block from a peer.
+    pub fn apply_committed(&mut self, tx: &LactTx) -> Result<[u8; 32], LactError> {
+        self.check_unspent_and_bound(tx)?;
+        self.apply_checked(tx)
+    }
+
+    /// The mutation behind both, for a transaction that has passed every check.
+    fn apply_checked(&mut self, tx: &LactTx) -> Result<[u8; 32], LactError> {
         // Past this point every check has passed, so the mutation cannot fail
         // and there is no partial state to roll back.
         let txid = tx.id()?;

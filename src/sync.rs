@@ -286,13 +286,13 @@ pub struct BlockSync {
     pub staged_payloads: Vec<Option<crate::core::types::LactBatch>>,
     /// The PQ undo each staged payload needs, captured before its block.
     pub staged_undos: Vec<Option<crate::storage::LactUndo>>,
-    /// The PQ set after the last staged chunk: what the next chunk starts
-    /// from, and what a commit adopts.
+    /// The PQ set after the last chunk that applied, committed or not: what the
+    /// next chunk starts from, and what a commit adopts.
     pub staged_lact: Option<crate::core::lact::ledger::LactUtxoSet>,
     /// The PQ set at the fork point, derived with `candidate`.
     ///
     /// `staged_lact` only exists once a chunk has applied; this is what the
-    /// *first* chunk starts from. A fast-forward seeds it with the tip's own
+    /// *first* chunk starts from, and only that one. A fast-forward seeds it with the tip's own
     /// set; a reorg seeds it with `lact_at(tip, fork)`. Validating a competing
     /// block against the tip's set instead rejects every PQ coin both branches
     /// spend — the set has already spent it — and reports it as a proof
@@ -307,6 +307,9 @@ pub struct BlockSync {
     /// rewind and every `/lact/block` reader would take it for this chain's.
     /// Dropped with the session; only a commit moves a payload to disk.
     pub received_payloads: BTreeMap<u64, crate::core::types::LactBatch>,
+    /// How often each height's PQ payload has been asked for, which decides who
+    /// is asked next.
+    pub payload_asks: HashMap<u64, usize>,
     /// Whether our chain has been replaced (always true for fast-forwards).
     pub committed: bool,
     pub buffer: BTreeMap<u64, Chunk>,
@@ -335,6 +338,7 @@ impl BlockSync {
             staged_lact: None,
             base_lact: None,
             received_payloads: BTreeMap::new(),
+            payload_asks: HashMap::new(),
             committed,
             buffer: BTreeMap::new(),
             buffered_bytes: 0,

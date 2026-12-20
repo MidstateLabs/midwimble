@@ -41,4 +41,4 @@ mod chain_tests;
 #[cfg(test)]
 mod golden;
 #[cfg(test)]
-mod lact_tests;
+pub(crate) mod lact_tests;

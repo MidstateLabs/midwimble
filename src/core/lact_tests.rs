@@ -2912,3 +2912,196 @@ fn a_stored_pq_header_links_and_an_old_one_is_repaired_on_open() {
     // Idempotent: a second pass changes nothing.
     assert_eq!(repaired_storage.repair_pq_headers().expect("second pass"), 0);
 }
+
+// ── The PQ set rebuilt from stored blocks ────────────────────────────────
+
+/// Three PQ blocks on `state`, each spending a coin of its own, and the set
+/// they start from and leave. What a sync downloads, without activation: the
+/// coins are credited directly, since a block below it may not mint one.
+#[cfg(feature = "node")]
+pub(crate) fn three_pq_spends(state: &State, ts: &[u64]) -> (LactUtxoSet, Vec<LactBatch>, LactUtxoSet) {
+    let ctx = LactContext::network();
+    let mut rng = TestRng { state: 22_200 };
+    let (alice, alice_key) = wallet(50);
+    let (bob, _) = wallet(51);
+    let mut before = LactUtxoSet::new(ctx.clone());
+    let coins: Vec<_> = (0..3)
+        .map(|_| fund_pq(&ctx, &mut before, 400_000, &alice, &mut rng))
+        .collect();
+    let (mut state, mut ts, mut set) = (state.clone(), ts.to_vec(), before.clone());
+    let mut blocks = Vec::new();
+    for (coin, opening, outpoint) in &coins {
+        let mut block = next_block(&state, &ts);
+        block.txs = vec![pq_transfer(
+            &ctx, *outpoint, coin, opening, &alice_key, &bob, opening.value, &mut rng,
+        )];
+        seal_for_test(&mut block, state.height);
+        apply(&mut state, &mut set, &block, &mut ts).expect("the block applies");
+        blocks.push(block);
+    }
+    (before, blocks, set)
+}
+
+/// The coins of a set as a spend is checked against them, by outpoint.
+///
+/// Not the stored record whole: its `value` is a note kept on a public coin by
+/// the node that built it, which no encoding carries, so a set replayed from
+/// stored or downloaded blocks has `None` there.
+#[cfg(feature = "node")]
+pub(crate) fn coins_of(set: &LactUtxoSet) -> Vec<([u8; 32], Vec<super::lact::ntt::Poly>, Vec<u8>)> {
+    set.iter()
+        .map(|(outpoint, r)| (*outpoint, r.commitment.clone(), r.spend_pk.clone()))
+        .collect()
+}
+
+/// Gives an unmined block a hash of its own, so that blocks link and the tip
+/// can be told from its parent.
+#[cfg(feature = "node")]
+fn seal_for_test(block: &mut LactBatch, height: u64) {
+    let mut header = block.header().expect("header");
+    header.height = height;
+    block.batch.extension.final_hash = compute_header_hash(&header);
+}
+
+/// The height from which [`minted_chain`]'s blocks pay their reward in PQ.
+#[cfg(feature = "node")]
+pub(crate) const MINTED_FROM: u64 = 1;
+
+/// Commits genesis and four PQ blocks (heights 1 to 4) to `storage`, all of
+/// whose coins come from the blocks themselves, the way the node does. Returns
+/// the blocks and the PQ set after each height (`sets[h]` is the set the block
+/// at `h` applies to).
+#[cfg(feature = "node")]
+pub(crate) fn minted_chain(storage: &crate::storage::Storage) -> (Vec<LactBatch>, Vec<LactUtxoSet>) {
+    let turns = crate::core::turnstile::Turnstile { h_pq: MINTED_FROM, h_sunset: 1_000, ..gates() };
+    let ctx = LactContext::network();
+    let mut rng = TestRng { state: 22_201 };
+    let (alice, alice_key) = wallet(52);
+    let (bob, _) = wallet(53);
+    let (mut state, mut ts) = chain();
+    storage
+        .commit_chain(
+            0,
+            std::slice::from_ref(Batch::genesis()),
+            std::slice::from_ref(&state.effects),
+            &state,
+        )
+        .expect("genesis commits");
+    let mut set = LactUtxoSet::new(ctx.clone());
+    let mut sets = vec![set.clone(), set.clone()];
+    let mut blocks = Vec::new();
+    let mut held: Option<([u8; 32], Coin, Opening)> = None;
+    for _ in 0..4 {
+        let height = state.height;
+        let total = block_reward(height);
+        let (coinbase, coin, opening) = pq_coinbase(&ctx, total, &alice, &mut rng);
+        let minted = output_outpoint(&coinbase.id().expect("id"), 0);
+        let mut txs = vec![coinbase];
+        // Every block after the first spends the reward of the one before it.
+        if let Some((outpoint, coin, opening)) = held.replace((minted, coin, opening)) {
+            txs.push(pq_transfer(
+                &ctx, outpoint, &coin, &opening, &alice_key, &bob, opening.value, &mut rng,
+            ));
+        }
+        let mut block = next_block(&state, &ts);
+        block.batch.coinbase = None;
+        block.batch.state_root = crate::core::state::apply_body(&state, &block.batch.body, None, 0)
+            .expect("the body applies")
+            .state_root();
+        block.txs = txs;
+        seal_for_test(&mut block, height);
+        let undo = crate::storage::LactUndo::record(&set, &block.txs).expect("undo");
+        apply_gated(&mut state, &mut set, &block, &ts, &turns).expect("the block applies");
+        ts.push(block.batch.timestamp);
+        storage
+            .commit_chain_lact(
+                height,
+                std::slice::from_ref(&block),
+                std::slice::from_ref(&state.effects),
+                &state,
+            )
+            .expect("the block commits");
+        storage.save_lact_batch(height, &block).expect("payload");
+        storage.save_lact_utxos(&set).expect("set");
+        storage.attach_lact_undo(height, undo).expect("undo");
+        sets.push(set.clone());
+        blocks.push(block);
+    }
+    (blocks, sets)
+}
+
+/// The set is rebuilt, coin for coin, from the blocks the chain committed to.
+#[cfg(feature = "node")]
+#[test]
+fn the_pq_set_is_rebuilt_from_the_chains_blocks() {
+    use crate::node::rebuild_lact_set;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = crate::storage::Storage::open(dir.path()).expect("storage");
+    let (_, sets) = minted_chain(&storage);
+    for height in 1..=5u64 {
+        let rebuilt = rebuild_lact_set(&storage, LactContext::network(), height, MINTED_FROM)
+            .expect("the chain's blocks give the set");
+        assert!(coins_of(&rebuilt) == coins_of(&sets[height as usize]),
+            "after {height} blocks");
+    }
+    let meta = storage.load_meta().expect("meta").expect("a tip");
+    assert_eq!(
+        storage.lact_set_tip().expect("tag"),
+        Some(meta.header_hash),
+        "a stored set names the tip it belongs to"
+    );
+}
+
+/// A lost payload, or another branch's in its place, is named rather than
+/// replayed around; and a fork point below it does not need it.
+#[cfg(feature = "node")]
+#[test]
+fn a_rebuild_names_every_payload_it_lacks() {
+    use crate::node::{rebuild_lact_set, LactRebuildError};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = crate::storage::Storage::open(dir.path()).expect("storage");
+    let (blocks, sets) = minted_chain(&storage);
+    // Height 2 holds another block; height 4 holds nothing.
+    storage.save_lact_batch(2, &blocks[2]).expect("a foreign row");
+    storage
+        .save_lact_batch(4, &LactBatch::legacy(blocks[3].batch.clone()))
+        .expect("no row");
+
+    let e = match rebuild_lact_set(&storage, LactContext::network(), 5, MINTED_FROM) {
+        Ok(_) => panic!("a set with two blocks missing is not the chain's"),
+        Err(e) => e,
+    };
+    match e.downcast_ref::<LactRebuildError>() {
+        Some(LactRebuildError::Missing(heights)) => assert_eq!(heights, &[2, 4]),
+        other => panic!("expected the missing heights, got {other:?}"),
+    }
+    let below = rebuild_lact_set(&storage, LactContext::network(), 2, MINTED_FROM)
+        .expect("nothing is missing below height 2");
+    assert!(coins_of(&below) == coins_of(&sets[2]));
+}
+
+/// A set that has lost coins cannot be rolled back, which is where a live node
+/// stopped ("PQ undo names output ... the set does not hold"). The fork point's
+/// set then comes from the blocks.
+#[cfg(feature = "node")]
+#[test]
+fn a_fork_point_is_rebuilt_when_the_stored_set_does_not_roll_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = crate::storage::Storage::open(dir.path()).expect("storage");
+    let (blocks, sets) = minted_chain(&storage);
+    let (tip, fork) = (5, 3);
+
+    let (set, rebuilt) =
+        crate::node::lact_set_at(&storage, &sets[5], true, tip, fork).expect("a good set");
+    assert!(!rebuilt, "a set that rolls back is used as it is");
+    assert!(coins_of(&set) == coins_of(&sets[3]));
+
+    let mut damaged = sets[5].clone();
+    let lost = output_outpoint(&blocks[3].txs[0].id().expect("id"), 0);
+    damaged.remove(&lost).expect("the tip holds its own reward");
+    assert!(storage.lact_at(&damaged, tip, fork).is_err(), "the reported failure");
+    let (set, rebuilt) =
+        crate::node::lact_set_at(&storage, &damaged, true, tip, fork).expect("rebuilt");
+    assert!(rebuilt);
+    assert!(coins_of(&set) == coins_of(&sets[3]), "coin for coin");
+}

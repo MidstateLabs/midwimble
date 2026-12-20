@@ -91,7 +91,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use libp2p::identity::Keypair;
 use libp2p::request_response::{OutboundRequestId, ResponseChannel};
 use libp2p::{Multiaddr, PeerId};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -109,8 +109,9 @@ const MAX_PENDING_BLOCKS: usize = 16;
 /// How long a PQ payload request may stay unanswered before its height is
 /// asked for again.
 const LACT_PAYLOAD_RETRY_SECS: u64 = 15;
-/// Refused PQ payload answers (no block, or not the one the verified header
-/// commits to) after which a sync session gives up instead of asking forever.
+/// Refused PQ payload answers (not the block the verified header commits to)
+/// after which a sync session gives up instead of asking forever, once every PQ
+/// peer has been asked.
 const LACT_PAYLOAD_REFUSALS_MAX: u32 = 4;
 /// PQ payload requests this node sends a peer per `LACT_WINDOW`.
 ///
@@ -121,6 +122,11 @@ const LACT_PAYLOAD_REFUSALS_MAX: u32 = 4;
 /// relaying to us answered the excess `Pong` and the chunk never completed.
 /// Half the window leaves room for a handful of blocks and the retries.
 const LACT_PAYLOAD_REQUESTS_PER_WINDOW: u32 = crate::network::lact::LACT_MSGS_PER_WINDOW / 2;
+/// How long before a PQ payload this node lost is asked for again, from
+/// another peer.
+const LACT_REPAIR_RETRY_SECS: u64 = 20;
+/// Lost PQ payloads asked for on one tick.
+const LACT_REPAIR_REQUESTS_PER_TICK: usize = 4;
 const MAX_ORPHAN_CHECKS: usize = 4;
 const MAX_TX_VALIDATIONS: usize = 64;
 /// Anchor-evidence verifications at once (each can keep every core busy for
@@ -824,7 +830,8 @@ enum Internal {
         session: u64,
         /// The state and the PQ set at the fork point, derived together: a
         /// state without its set is what a reorg must never validate against.
-        result: Result<(State, crate::core::lact::ledger::LactUtxoSet)>,
+        /// The flag says the set was rebuilt because the tip's is wrong.
+        result: Result<(State, LactUtxoSet, bool)>,
     },
     SnapshotReady {
         checkpoint_id: [u8; 32],
@@ -886,7 +893,12 @@ enum Internal {
         parent: u64,
         block: Box<LactBatch>,
         from: Option<PeerId>,
-        result: std::result::Result<(State, Vec<u64>, LactUtxoSet, LactUtxoSet), String>,
+        result: std::result::Result<(State, Vec<u64>, LactUtxoSet, LactUtxoSet), ForkCheckError>,
+    },
+    /// The PQ set rebuilt from stored blocks, for the tip it was started on.
+    LactRebuilt {
+        tip: [u8; 32],
+        result: Result<LactUtxoSet>,
     },
 }
 
@@ -969,6 +981,172 @@ pub(crate) fn committed_lact_payload(
     Ok(Some(block))
 }
 
+/// Who to ask for a sync chunk's PQ payload the `asks`-th time: the peer that
+/// served the chunk first, then each of the `others` in turn.
+///
+/// A peer can hold the chain's blocks and still have lost a payload (before
+/// v2.2.1 a rejected branch overwrote it), so asking only the chunk's source
+/// made one bad row on one peer the end of every sync from it.
+fn payload_peer(source: PeerId, others: &[PeerId], asks: usize) -> PeerId {
+    match asks % (others.len() + 1) {
+        0 => source,
+        n => others[n - 1],
+    }
+}
+
+/// Why the PQ set could not be rebuilt from stored blocks.
+#[derive(Debug)]
+pub(crate) enum LactRebuildError {
+    /// These heights have no payload row, or hold another branch's: the set can
+    /// be rebuilt once a peer has served the blocks the chain holds there.
+    Missing(Vec<u64>),
+    /// The stored chain cannot produce the set at all.
+    Impossible(String),
+}
+
+impl std::fmt::Display for LactRebuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(heights) => write!(
+                f,
+                "the PQ payloads of {} block(s) have to be fetched again (first at height {})",
+                heights.len(),
+                heights.first().copied().unwrap_or_default()
+            ),
+            Self::Impossible(why) => write!(f, "the PQ set cannot be rebuilt: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for LactRebuildError {}
+
+/// The PQ set after `height` blocks, replayed forward from the payloads the
+/// chain committed to rather than rolled back from a set this node kept.
+///
+/// Exists because a rollback is only as good as the set it starts from, and
+/// v2.2.1 stored sets that had lost coins (every sync longer than one chunk).
+/// The blocks are still right: each row is held against its committed header,
+/// so this is the set every other node has, whatever this one stored.
+///
+/// `h_pq` is the height from which every block must carry a payload.
+///
+/// # Postconditions
+/// - `Ok(set)` with every payload below `height` applied in order.
+/// - `LactRebuildError::Missing` names *every* height whose row is absent or is
+///   not the chain's block, so they can be fetched in one go.
+/// - `LactRebuildError::Impossible` on a database that starts above `h_pq`
+///   (nothing below the snapshot to replay) or whose blocks do not apply.
+pub(crate) fn rebuild_lact_set(
+    storage: &Storage,
+    ctx: LactContext,
+    height: u64,
+    h_pq: u64,
+) -> Result<LactUtxoSet> {
+    use rayon::prelude::*;
+    if let Some(base) = storage.base()? {
+        if base.height > h_pq && height > h_pq {
+            return Err(LactRebuildError::Impossible(format!(
+                "the database starts at height {}, after PQ activation",
+                base.height
+            ))
+            .into());
+        }
+    }
+    let mut heights = storage.lact_payload_heights(height.min(h_pq))?;
+    heights.extend(h_pq..height);
+
+    let mut set = LactUtxoSet::new(ctx);
+    let mut missing: Vec<u64> = Vec::new();
+    // Decoding dominates, so it runs in parallel; a bounded run at a time keeps
+    // a long chain's payloads from all being in memory at once.
+    for run in heights.chunks(128) {
+        let blocks: Vec<(u64, Option<LactBatch>)> = run
+            .par_iter()
+            .map(|&h| match committed_lact_payload(storage, h) {
+                Ok(Some(block)) => Ok((h, Some(block))),
+                Ok(None) => {
+                    // No row is right only for a block that never had a payload.
+                    let legacy = match (storage.load_batch(h)?, storage.load_header(h)?) {
+                        (Some(batch), Some(header)) if !lact_payload_needed(&batch, &header) => {
+                            Some(LactBatch::legacy(batch))
+                        }
+                        _ => None,
+                    };
+                    Ok((h, legacy))
+                }
+                Err(_) => Ok((h, None)),
+            })
+            .collect::<Result<_>>()?;
+        for (h, block) in blocks {
+            let Some(block) = block else {
+                missing.push(h);
+                continue;
+            };
+            if !missing.is_empty() {
+                continue; // only the list of missing heights is wanted now
+            }
+            for tx in &block.txs {
+                set.apply_committed(tx).map_err(|e| {
+                    LactRebuildError::Impossible(format!(
+                        "a PQ transaction at height {h} does not apply: {e}"
+                    ))
+                })?;
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(LactRebuildError::Missing(missing).into());
+    }
+    Ok(set)
+}
+
+/// The PQ set after `height` blocks: rolled back from the tip's set when that
+/// is `trusted` and the undo records agree with it, else rebuilt.
+///
+/// # Postconditions
+/// - `Ok((set, rebuilt))`; `rebuilt` says the tip's set was not used, i.e. that
+///   it is not to be relied on.
+pub(crate) fn lact_set_at(
+    storage: &Storage,
+    tip_set: &LactUtxoSet,
+    trusted: bool,
+    tip: u64,
+    height: u64,
+) -> Result<(LactUtxoSet, bool)> {
+    if trusted {
+        match storage.lact_at(tip_set, tip, height) {
+            Ok(set) => return Ok((set, false)),
+            Err(e) => tracing::warn!(
+                "The stored PQ set does not roll back to height {height} ({e:#}); rebuilding it from the chain's blocks"
+            ),
+        }
+    }
+    let ctx = tip_set.context().clone();
+    rebuild_lact_set(storage, ctx, height, crate::core::turnstile::H_PQ).map(|set| (set, true))
+}
+
+/// Whether two PQ sets hold the same coins.
+fn same_lact_set(a: &LactUtxoSet, b: &LactUtxoSet) -> bool {
+    a.len() == b.len() && a.iter().all(|(outpoint, _)| b.contains(outpoint))
+}
+
+/// A PQ set that is known to disagree with the chain, and what is being done
+/// about it.
+#[derive(Default)]
+struct LactRepair {
+    /// Heights whose payload has to come from a peer first.
+    missing: BTreeSet<u64>,
+    /// When each missing height was last asked for.
+    asked_at: HashMap<u64, Instant>,
+    /// Requests in flight, and the height each is for.
+    requests: HashMap<OutboundRequestId, u64>,
+    /// A rebuild is running off the event loop.
+    running: bool,
+    /// The stored chain cannot produce the set: nothing more to try until a
+    /// sync replaces it.
+    stuck: bool,
+}
+
 /// Checks a PQ block on the state and PQ set at `parent`, and returns what
 /// taking it would leave.
 ///
@@ -979,19 +1157,24 @@ pub(crate) fn committed_lact_payload(
 /// # Postconditions
 /// - `Ok((state, timestamps, before, after))` for a block that applies on its
 ///   parent; `after` is the PQ set the block leaves.
-/// - `Err` if the parent's state or PQ set cannot be derived, or the block does
-///   not apply (work first, then proofs).
+/// - `Err(Unavailable)` if the parent's state or PQ set cannot be derived,
+///   which says nothing about the block; `Err(Invalid)` if the block does not
+///   apply (work first, then proofs).
 fn check_lact_fork(
     storage: &Storage,
     tip: &State,
     tip_set: &LactUtxoSet,
     parent: u64,
     block: &LactBatch,
-) -> Result<(State, Vec<u64>, LactUtxoSet, LactUtxoSet)> {
-    let (mut state, timestamps) = derive_state_after(storage, tip, parent)?;
-    let mut set = storage.lact_at(tip_set, tip.height, parent + 1)?;
+) -> std::result::Result<(State, Vec<u64>, LactUtxoSet, LactUtxoSet), ForkCheckError> {
+    let (mut state, timestamps) =
+        derive_state_after(storage, tip, parent).map_err(ForkCheckError::Unavailable)?;
+    let mut set = storage
+        .lact_at(tip_set, tip.height, parent + 1)
+        .map_err(ForkCheckError::Unavailable)?;
     let before = set.clone();
-    apply_lact_batch(&mut state, &mut set, block, &timestamps)?;
+    apply_lact_batch(&mut state, &mut set, block, &timestamps)
+        .map_err(ForkCheckError::Invalid)?;
     Ok((state, timestamps, before, set))
 }
 
@@ -1173,6 +1356,10 @@ pub struct Node {
     /// Set when the PQ set could not be kept in step with the chain: PQ work
     /// is then refused rather than validated against a set that disagrees.
     lact_error: Option<String>,
+    /// Set while the PQ set is known to disagree with the chain and is being
+    /// rebuilt: nothing may be validated against it, and a sync starts from a
+    /// set rebuilt at its own fork point.
+    lact_repair: Option<LactRepair>,
     /// Wallets waiting to hear whether their PQ transaction was queued.
     lact_tx_replies: HashMap<[u8; 32], oneshot::Sender<Result<[u8; 32]>>>,
     /// The PQ payload the current mining template commits to (empty for a
@@ -1289,6 +1476,72 @@ fn load_or_create_identity(dir: &std::path::Path) -> Result<Keypair> {
     Ok(kp)
 }
 
+/// The PQ set a node starts with: the stored one when it was written for this
+/// tip, else one rebuilt from the stored blocks.
+///
+/// Runs at every start and costs nothing when the set is current. The rebuild
+/// is what repairs a database a multi-chunk sync under v2.2.1 (or a reorg under
+/// v2.2.0) left with a set that has lost coins.
+///
+/// # Postconditions
+/// - `(set, None, None)` when `set` is the set the stored chain leaves.
+/// - Otherwise the stored set, why it is not to be used, and the repair that
+///   has to finish first.
+fn load_checked_lact_set(
+    storage: &Storage,
+    state: &State,
+) -> Result<(LactUtxoSet, Option<String>, Option<LactRepair>)> {
+    let stored = storage.load_lact_utxos()?;
+    if storage.lact_set_tip()? == Some(state.header_hash) {
+        if let Some(set) = stored {
+            return Ok((set, None, None));
+        }
+    }
+    if state.height > crate::core::turnstile::H_PQ {
+        tracing::info!(
+            "Checking the PQ set against the chain's blocks up to height {} (once; this can take a minute)",
+            state.height
+        );
+    }
+    let ctx = LactContext::network();
+    match rebuild_lact_set(storage, ctx.clone(), state.height, crate::core::turnstile::H_PQ) {
+        Ok(set) => {
+            let held = stored.as_ref().map_or(0, |s| s.len());
+            if stored.as_ref().map_or(!set.is_empty(), |s| !same_lact_set(s, &set)) {
+                tracing::warn!(
+                    "The stored PQ set did not match the chain ({held} outputs, the chain's blocks leave {}): repaired",
+                    set.len()
+                );
+            }
+            if stored.is_some() || !set.is_empty() {
+                storage.save_lact_utxos(&set)?;
+            }
+            Ok((set, None, None))
+        }
+        Err(e) => {
+            let mut repair = LactRepair::default();
+            repair.note(&e);
+            let why = format!("the PQ set could not be checked against the chain: {e:#}");
+            tracing::warn!("{why}");
+            let set = stored.unwrap_or_else(|| LactUtxoSet::new(ctx));
+            Ok((set, Some(why), Some(repair)))
+        }
+    }
+}
+
+impl LactRepair {
+    /// Takes in why a rebuild failed: the heights to fetch, or that there is
+    /// nothing to fetch.
+    fn note(&mut self, e: &anyhow::Error) {
+        match e.downcast_ref::<LactRebuildError>() {
+            Some(LactRebuildError::Missing(heights)) => {
+                self.missing.extend(heights.iter().copied())
+            }
+            _ => self.stuck = true,
+        }
+    }
+}
+
 impl Node {
     pub async fn new(config: NodeConfig) -> Result<(Node, NodeHandle)> {
         let storage = Storage::open(&config.data_dir)?;
@@ -1364,15 +1617,13 @@ impl Node {
         // PQ block yet. Its pool verifies against the same context, so a
         // snapshot from another network is refused at load rather than
         // producing commitments that never match.
-        let lact = Arc::new(
-            storage
-                .load_lact_utxos()?
-                .unwrap_or_else(|| LactUtxoSet::new(LactContext::network())),
-        );
+        let (lact, lact_error, lact_repair) = load_checked_lact_set(&storage, &state)?;
+        let lact = Arc::new(lact);
         let lact_pool = LactMempool::new(lact.context().clone());
         let lact_view = Arc::new(RwLock::new(LactView {
             tip: state.height,
             utxos: lact.clone(),
+            error: lact_error.clone(),
             ..Default::default()
         }));
 
@@ -1441,7 +1692,8 @@ impl Node {
             lact,
             lact_pool,
             lact_view,
-            lact_error: None,
+            lact_error,
+            lact_repair,
             lact_tx_replies: HashMap::new(),
             mining_lact: Vec::new(),
             migration_pool: crate::core::lact::migration::MigrationPool::new(),
@@ -1578,6 +1830,7 @@ impl Node {
                     // payload lands; this is what picks it up when nothing else
                     // arrives to trigger it.
                     self.try_apply_next();
+                    self.drive_lact_repair();
                     if (self.config.mine_to.is_some() || self.config.mine_to_pq.is_some())
                         && !self.miner.is_running()
                         && !self.chain_syncing()
@@ -2296,6 +2549,7 @@ impl Node {
                 result,
             } => self.on_headers_verified(session, chunk, result),
             Internal::ForkState { session, result } => self.on_fork_state(session, result),
+            Internal::LactRebuilt { tip, result } => self.on_lact_rebuilt(tip, result),
             Internal::SnapshotReady {
                 checkpoint_id,
                 result,
@@ -2757,7 +3011,7 @@ impl Node {
         // The PQ set at the fork point has to be taken before the commit
         // replaces the undo records a rewind reads; a legacy block carries no
         // payload of its own, so this is also the set the new branch leaves.
-        let lact_base = self.storage.lact_at(&self.lact, self.state.height, first).ok();
+        let lact_base = self.storage.lact_at(&self.lact, self.state.height, first);
         if let Err(e) = self.storage.commit_chain(
             first,
             std::slice::from_ref(&batch),
@@ -2780,6 +3034,12 @@ impl Node {
             self.state.height - first,
             if from.is_none() { " (ours)" } else { "" },
         );
+        let (lact_base, lost) = match lact_base {
+            Ok(set) => (Some(set), None),
+            // Adopted unchanged and marked wrong: once the commit has replaced
+            // the undo records there is nothing left to rewind it with.
+            Err(e) => (Some((*self.lact).clone()), Some(format!("{e:#}"))),
+        };
         self.adopt_chain_lact(
             candidate,
             timestamps.into(),
@@ -2788,6 +3048,9 @@ impl Node {
             true,
             lact_base,
         );
+        if let Some(e) = lost {
+            self.distrust_lact(&e);
+        }
         self.publish_info();
         self.resolve_block(&hash, Ok(()));
         self.network.broadcast_except(from, Message::Batch(batch));
@@ -2863,8 +3126,7 @@ impl Node {
             None if reorg => {
                 if let Err(e) = self.rewind_lact(first, old_height, self.state.height) {
                     tracing::error!("PQ set failed to rewind after a reorg: {e:#}");
-                    self.lact_error =
-                        Some(format!("PQ set did not rewind after a reorg: {e:#}"));
+                    self.distrust_lact(&format!("it did not rewind after a reorg: {e:#}"));
                 }
             }
             None => {}
@@ -2903,6 +3165,143 @@ impl Node {
     /// Why PQ work is refused, if the set is no longer in step with the chain.
     fn lact_ready(&self) -> Option<String> {
         self.lact_error.clone()
+    }
+
+    /// Records that the PQ set disagrees with the chain: PQ work is refused
+    /// until it has been rebuilt, which [`Node::drive_lact_repair`] sees to.
+    fn distrust_lact(&mut self, why: &str) {
+        if self.lact_repair.is_none() {
+            tracing::warn!("The PQ set does not match the chain ({why}): rebuilding it");
+            self.lact_repair = Some(LactRepair::default());
+        }
+        self.lact_error = Some(format!(
+            "the PQ set does not match the chain and is being rebuilt ({why})"
+        ));
+        self.publish_lact();
+    }
+
+    /// Records that `self.lact` is the set the chain leaves.
+    fn trust_lact(&mut self) {
+        if self.lact_repair.take().is_some() {
+            self.lact_error = None;
+            tracing::info!(
+                "The PQ set matches the chain again ({} outputs at height {})",
+                self.lact.len(),
+                self.state.height
+            );
+            self.publish_lact();
+        }
+    }
+
+    /// Moves a repair of the PQ set along: asks peers for the payloads this
+    /// node lost, then rebuilds the set once it has them all.
+    ///
+    /// A payload only this node's own branch had may never come. A sync does not
+    /// wait for it: it rebuilds at the fork point, below that branch.
+    fn drive_lact_repair(&mut self) {
+        let syncing = self.chain_syncing();
+        let Some(r) = self.lact_repair.as_mut() else {
+            return;
+        };
+        if r.running || r.stuck {
+            return;
+        }
+        if r.missing.is_empty() {
+            if syncing {
+                return; // the sync replaces the set itself
+            }
+            r.running = true;
+            let (storage, ctx, height, tip, tx) = (
+                self.storage.clone(),
+                self.lact.context().clone(),
+                self.state.height,
+                self.state.header_hash,
+                self.internal_tx.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                let result =
+                    rebuild_lact_set(&storage, ctx, height, crate::core::turnstile::H_PQ);
+                let _ = tx.send(Internal::LactRebuilt { tip, result });
+            });
+            return;
+        }
+        let peers = self.network.lact_peers();
+        if peers.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let retry = Duration::from_secs(LACT_REPAIR_RETRY_SECS);
+        let due: Vec<u64> = r
+            .missing
+            .iter()
+            .copied()
+            .filter(|h| r.asked_at.get(h).map_or(true, |t| now.duration_since(*t) >= retry))
+            .take(LACT_REPAIR_REQUESTS_PER_TICK)
+            .collect();
+        for height in due {
+            // Another peer each time: the one asked may hold another branch's
+            // block there, or none.
+            let peer = peers[rand::random::<usize>() % peers.len()];
+            let rate = self
+                .lact_ask_rates
+                .entry(peer)
+                .or_insert_with(|| LactRate::limited_at(LACT_PAYLOAD_REQUESTS_PER_WINDOW, now));
+            let ask = LactMessage::GetBlock { height };
+            if !rate.allow(LactRate::cost(&ask), now) {
+                continue;
+            }
+            r.requests.retain(|_, h| *h != height);
+            r.requests.insert(self.network.lact_request(peer, ask), height);
+            r.asked_at.insert(height, now);
+        }
+    }
+
+    /// Takes a peer's answer to a repair request. `block` is stored only if it
+    /// is the block the committed header at `height` names.
+    fn on_repair_payload(&mut self, peer: PeerId, height: u64, block: &LactBatch) {
+        let ours = matches!(self.storage.load_header(height), Ok(Some(header))
+            if lact_payload_matches(&header, block));
+        if !ours {
+            tracing::debug!("{peer} holds another block at {height}: not the payload this node lost");
+            return;
+        }
+        if let Err(e) = self.storage.save_lact_batch(height, block) {
+            tracing::error!("PQ payload at {height} did not persist: {e:#}");
+            return;
+        }
+        if let Some(r) = self.lact_repair.as_mut() {
+            r.missing.remove(&height);
+            r.asked_at.remove(&height);
+            tracing::info!(
+                "Recovered the PQ payload of block {height} from {peer} ({} to go)",
+                r.missing.len()
+            );
+        }
+    }
+
+    fn on_lact_rebuilt(&mut self, tip: [u8; 32], result: Result<LactUtxoSet>) {
+        let Some(r) = self.lact_repair.as_mut() else {
+            return; // a sync got there first
+        };
+        r.running = false;
+        if tip != self.state.header_hash {
+            return; // the chain moved: the next tick starts again
+        }
+        match result {
+            Ok(set) => {
+                if let Err(e) = self.storage.save_lact_utxos(&set) {
+                    tracing::error!("The rebuilt PQ set did not persist: {e:#}");
+                }
+                self.lact = Arc::new(set);
+                self.lact_pool.retain_valid(&self.lact);
+                self.trust_lact();
+                self.refresh_mining();
+            }
+            Err(e) => {
+                r.note(&e);
+                self.distrust_lact(&format!("{e:#}"));
+            }
+        }
     }
 
     /// Republishes what the handle and the RPC answer PQ questions from.
@@ -3117,8 +3516,7 @@ impl Node {
         let checked = block.clone();
         let tx = self.internal_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let result = check_lact_fork(&storage, &tip, &tip_set, parent, &checked)
-                .map_err(|e| format!("{e:#}"));
+            let result = check_lact_fork(&storage, &tip, &tip_set, parent, &checked);
             let _ = tx.send(Internal::LactForkChecked {
                 parent,
                 block: Box::new(checked),
@@ -3133,15 +3531,21 @@ impl Node {
         parent: u64,
         block: Box<LactBatch>,
         from: Option<PeerId>,
-        result: std::result::Result<(State, Vec<u64>, LactUtxoSet, LactUtxoSet), String>,
+        result: std::result::Result<(State, Vec<u64>, LactUtxoSet, LactUtxoSet), ForkCheckError>,
     ) {
         self.block_validation = None;
         let block = *block;
         let hash = block.batch.extension.final_hash;
         let (state, timestamps, before, after) = match result {
             Ok(v) => v,
-            Err(e) => {
-                self.resolve_block(&hash, Err(e.clone()));
+            Err(ForkCheckError::Unavailable(e)) => {
+                // This node could not work out the parent: no fault of the
+                // block's or of the peer that sent it.
+                self.resolve_block(&hash, Err(format!("could not check the block: {e:#}")));
+                return;
+            }
+            Err(ForkCheckError::Invalid(e)) => {
+                self.resolve_block(&hash, Err(format!("{e:#}")));
                 if let Some(peer) = from {
                     self.ban_peer(peer, "invalid PQ block on a fork");
                 }
@@ -3381,21 +3785,23 @@ impl Node {
     }
 
     /// Counts a PQ payload the lane could not deliver for `height`, and ends
-    /// the session once a few answers in a row have been refused.
+    /// the session once a few answers have been refused and every PQ peer has
+    /// had its turn ([`payload_peer`]).
     ///
     /// Without the limit a peer that cannot serve the payload — or serves one
     /// from another branch — is asked for it again on every reply and on every
     /// tick, and the chunk never applies or moves on.
     fn refuse_lact_payload(&mut self, peer: PeerId, height: u64) {
+        let limit = LACT_PAYLOAD_REFUSALS_MAX.max(self.network.lact_peer_count() as u32 + 1);
         let refusals = self.lact_refusals.entry(height).or_insert(0);
         *refusals += 1;
-        if *refusals < LACT_PAYLOAD_REFUSALS_MAX {
+        if *refusals < limit {
             tracing::debug!(
                 "PQ payload for {} from {} is not the verified block ({} of {})",
                 height,
                 peer,
                 *refusals,
-                LACT_PAYLOAD_REFUSALS_MAX
+                limit
             );
             return;
         }
@@ -3434,7 +3840,15 @@ impl Node {
                 Err(e) => tracing::debug!("PQ transaction from {} does not decode: {e}", peer),
             },
             LactMessage::Block(bytes) => match LactBatch::from_bytes(&bytes) {
-                Ok(block) => match request.and_then(|id| self.lact_requests.remove(&id)) {
+                Ok(block) => {
+                    let repair = self.lact_repair.as_mut();
+                    if let Some(height) =
+                        repair.zip(request).and_then(|(r, id)| r.requests.remove(&id))
+                    {
+                        self.on_repair_payload(peer, height, &block);
+                        return;
+                    }
+                    match request.and_then(|id| self.lact_requests.remove(&id)) {
                     // A payload this node asked for to go with a sync chunk.
                     // It has to be the block the verified header commits to:
                     // storing one that is not would fail the chunk's integrity
@@ -3458,7 +3872,8 @@ impl Node {
                         }
                     }
                     None => self.on_lact_block(block, Some(peer)),
-                },
+                    }
+                }
                 Err(e) => tracing::debug!("PQ block from {} does not decode: {e}", peer),
             },
             LactMessage::GetState => {
@@ -3472,7 +3887,13 @@ impl Node {
                 }
             }
             LactMessage::GetBlock { height } => {
-                let reply = match self.storage.load_lact_batch(height) {
+                // Only the block this chain holds there: a row another branch
+                // left would be refused by whoever asked.
+                let held = committed_lact_payload(&self.storage, height).and_then(|row| match row {
+                    Some(block) => Ok(Some(block)),
+                    None => self.storage.load_lact_batch(height),
+                });
+                let reply = match held {
                     Ok(Some(block)) => LactMessage::block(&block).unwrap_or(LactMessage::Pong),
                     Ok(None) => LactMessage::Pong,
                     Err(e) => {
@@ -4214,6 +4635,10 @@ impl Node {
             HeaderStep::Continue => {
                 self.request_headers();
                 self.verify_next_header_chunk();
+                // A resumed session starts its blocks here, once the peer has
+                // shown it has the stored headers.
+                self.maybe_start_blocks();
+                self.schedule_batch_requests();
                 self.maybe_finish_sync();
             }
             HeaderStep::Ban(reason) => self.ban_peer(peer, reason),
@@ -4484,8 +4909,22 @@ impl Node {
             return;
         }
         let Some(fork) = s.headers.fork else { return };
+        if s.headers.expect_overlap.is_some() {
+            // Resumed from headers another peer may have served: this one has
+            // not shown yet that it is on that chain. Asked for its blocks now,
+            // an honest peer on a heavier branch was banned for not having them.
+            return;
+        }
         if s.headers.verified_weight <= our_weight || s.headers.verified_to <= fork {
             return;
+        }
+        if let Some(r) = &self.lact_repair {
+            if r.missing.iter().any(|h| *h < fork) {
+                // The set at the fork point cannot be rebuilt yet; the repair is
+                // asking for what it lacks (`drive_lact_repair`).
+                self.abort_sync("waiting for PQ payloads this node lost", Blame::Pause);
+                return;
+            }
         }
         let our_len = self.state.height;
         let timestamps: VecDeque<u64> = self
@@ -4499,18 +4938,20 @@ impl Node {
         // has to be derived exactly as the state is. Validating a competing
         // block against the tip's set rejects every coin both branches spend —
         // the tip set has already spent it — and reports it as a proof failure.
-        let mut failure: Option<String> = None;
-        if fork == our_len {
+        //
+        // A set that is known to be wrong is no start for either: it is rebuilt
+        // at the fork point instead, off the event loop.
+        let trusted = self.lact_repair.is_none();
+        let cached = self.state_cache.get(&fork).filter(|_| trusted).and_then(|(state, _)| {
+            let set = self.storage.lact_at(&self.lact, our_len, fork).ok()?;
+            Some((state.clone(), set))
+        });
+        if fork == our_len && trusted {
             blocks.candidate = Some(self.state.clone());
             blocks.base_lact = Some((*self.lact).clone());
-        } else if let Some((cached, _)) = self.state_cache.get(&fork) {
-            blocks.candidate = Some(cached.clone());
-            match self.storage.lact_at(&self.lact, our_len, fork) {
-                Ok(set) => blocks.base_lact = Some(set),
-                Err(e) => {
-                    failure = Some(format!("PQ set at fork height {fork} is unavailable: {e:#}"))
-                }
-            }
+        } else if let Some((state, set)) = cached {
+            blocks.candidate = Some(state);
+            blocks.base_lact = Some(set);
         } else {
             // Pipelined: derive the fork state and its PQ set while blocks
             // download. Both or neither — the state alone is what the reorg
@@ -4529,9 +4970,9 @@ impl Node {
             );
             tokio::task::spawn_blocking(move || {
                 let result = storage.state_at(&current, fork).and_then(|state| {
-                    storage
-                        .lact_at(&tip_set, current.height, fork)
-                        .map(|set| (state, set))
+                    let (set, rebuilt) =
+                        lact_set_at(&storage, &tip_set, trusted, current.height, fork)?;
+                    Ok((state, set, rebuilt))
                 });
                 let _ = tx.send(Internal::ForkState {
                     session: id,
@@ -4540,43 +4981,43 @@ impl Node {
             });
         }
         s.blocks = Some(blocks);
-        if let Some(e) = failure {
-            // Fail closed: no session validates a PQ block against a set that
-            // is not its parent's.
-            self.abort_sync(&e, Blame::Pause);
-            return;
-        }
         // From here the chain is about to change: blocks and templates built
         // on it are stale.
         self.miner.stop();
         self.publish_info();
     }
 
-    fn on_fork_state(&mut self, id: u64, result: Result<(State, LactUtxoSet)>) {
+    fn on_fork_state(&mut self, id: u64, result: Result<(State, LactUtxoSet, bool)>) {
         let Some(s) = self.sync.as_mut() else { return };
         if s.id != id {
             return;
         }
         match result {
-            Ok((state, lact)) => {
+            Ok((state, lact, rebuilt)) => {
                 s.last_progress = Instant::now();
                 if let Some(b) = s.blocks.as_mut() {
                     b.rebuilding = false;
                     b.candidate = Some(state);
                     b.base_lact = Some(lact);
                 }
+                if rebuilt {
+                    // This session has a good set, the tip still does not: if
+                    // the session fails, the tip's has to be repaired too.
+                    self.distrust_lact("it does not agree with the chain's undo records");
+                }
                 self.try_apply_next();
             }
             Err(e) => {
-                // The undo records and the set this node holds disagree: it
-                // cannot rewind to any fork point, so every reorg will fail the
-                // same way. Say so on `/lact/state` rather than retrying peer
-                // after peer in silence — the repair is a resync.
                 tracing::error!("Could not derive the fork state: {:#}", e);
-                self.lact_error = Some(format!(
-                    "the PQ set does not match the chain's undo records ({e:#}); this node cannot follow a reorg until it is resynced"
-                ));
-                self.publish_lact();
+                // Neither the undo records nor the stored blocks give the set
+                // at the fork point. Say so on `/lact/state`, and fetch what is
+                // missing: a later session then gets through.
+                if e.downcast_ref::<LactRebuildError>().is_some() {
+                    self.distrust_lact(&format!("{e:#}"));
+                    if let Some(r) = self.lact_repair.as_mut() {
+                        r.note(&e);
+                    }
+                }
                 self.abort_sync("fork state unavailable", Blame::Pause);
             }
         }
@@ -4827,7 +5268,15 @@ impl Node {
             let now = Instant::now();
             let retry_after = Duration::from_secs(LACT_PAYLOAD_RETRY_SECS);
             let mut asked = 0usize;
+            let others: Vec<PeerId> = self
+                .network
+                .lact_peers()
+                .into_iter()
+                .filter(|p| *p != source)
+                .collect();
             for height in missing {
+                let asks = b.payload_asks.get(&height).copied().unwrap_or(0);
+                let target = payload_peer(source, &others, asks);
                 if self
                     .lact_requests
                     .values()
@@ -4842,7 +5291,7 @@ impl Node {
                 // window rolls over.
                 let rate = self
                     .lact_ask_rates
-                    .entry(source)
+                    .entry(target)
                     .or_insert_with(|| LactRate::limited_at(LACT_PAYLOAD_REQUESTS_PER_WINDOW, now));
                 if !rate.allow(LactRate::cost(&LactMessage::GetBlock { height }), now) {
                     continue;
@@ -4850,13 +5299,14 @@ impl Node {
                 // An unanswered request is dropped before asking again, so a
                 // lost answer does not leave the height unaskable.
                 self.lact_requests.retain(|_, (h, _)| *h != height);
-                let id = self.network.lact_request(source, LactMessage::GetBlock { height });
+                let id = self.network.lact_request(target, LactMessage::GetBlock { height });
                 self.lact_requests.insert(id, (height, now));
+                b.payload_asks.insert(height, asks + 1);
                 asked += 1;
             }
             if asked > 0 {
                 tracing::info!(
-                    "{asked} PQ payload(s) missing from {source} for the chunk at {k}: asked the PQ lane, chunk kept"
+                    "{asked} PQ payload(s) missing for the chunk at {k} from {source}: asked the PQ lane, chunk kept"
                 );
             }
             b.applying = false;
@@ -5002,14 +5452,19 @@ impl Node {
                             // Committed heights are the chain's now: their
                             // payloads are on disk and the staged copies go.
                             b.received_payloads.retain(|h, _| *h >= new_state.height);
+                            // The next chunk applies on top of this one. Left
+                            // at the session's starting set, every chunk threw
+                            // away the coins of the chunk before it.
+                            b.staged_lact = Some(lact.clone());
                             self.adopt_chain_lact(
                                 new_state.clone(),
                                 new_ts.clone(),
                                 first,
                                 &applied,
                                 false,
-                                Some(lact.clone()),
+                                Some(lact),
                             );
+                            self.trust_lact();
                         }
                     }
                 }
@@ -5028,10 +5483,12 @@ impl Node {
                     let staged_payloads = std::mem::take(&mut b.staged_payloads);
                     let staged_undos = std::mem::take(&mut b.staged_undos);
                     // The set this branch leaves: staged with the chunk that
-                    // applied, or the fork-point set it started from. The tip's
-                    // set is not a fallback — validating and adopting against it
-                    // is the reorg bug this path exists to avoid.
-                    let staged_lact = b.staged_lact.take().or_else(|| b.base_lact.clone());
+                    // applied. The tip's set is not a fallback — validating and
+                    // adopting against it is the reorg bug this path exists to
+                    // avoid.
+                    //
+                    // Copied, not taken: the next chunk starts from it.
+                    let staged_lact = b.staged_lact.clone();
                     if let Some(staged_lact) = staged_lact {
                         let with_pq = Self::lact_blocks(&blocks, &staged_payloads);
                         match self.storage.commit_chain_lact(
@@ -5068,6 +5525,7 @@ impl Node {
                                             true,
                                             Some(staged_lact),
                                         );
+                                        self.trust_lact();
                                         b.committed = true;
                                     }
                                 }
@@ -7534,4 +7992,318 @@ mod liveness_tests {
         );
     }
 
+    /// Runs `blocks` through one sync session in the given chunks, from `fork`,
+    /// and returns once the last has been taken.
+    async fn sync_in_chunks(
+        node: &mut Node,
+        fork: u64,
+        base: (State, VecDeque<u64>, LactUtxoSet),
+        blocks: &[LactBatch],
+        sizes: &[usize],
+    ) {
+        let peer = PeerId::random();
+        let end = fork + blocks.len() as u64;
+        let (state, timestamps, set) = base;
+        let mut b = BlockSync::new(fork, timestamps, fork == node.state.height);
+        b.candidate = Some(state);
+        b.base_lact = Some(set);
+        b.next_request = end;
+        let mut at = 0;
+        for size in sizes {
+            let run = &blocks[at..at + size];
+            let headers = run
+                .iter()
+                .enumerate()
+                .map(|(i, block)| {
+                    let mut header = block.header().expect("header");
+                    header.height = fork + (at + i) as u64;
+                    b.received_payloads.insert(header.height, block.clone());
+                    header
+                })
+                .collect();
+            b.buffer.insert(
+                fork + at as u64,
+                Chunk {
+                    source: peer,
+                    batches: run.iter().map(|block| block.batch.clone()).collect(),
+                    headers,
+                    bytes: 0,
+                },
+            );
+            at += size;
+        }
+        node.sync = Some(SyncSession {
+            id: 21,
+            peer,
+            peer_height: end,
+            peer_weight: u128::MAX,
+            step_back: 0,
+            last_progress: Instant::now(),
+            headers: HeaderSync {
+                start: fork,
+                fork: Some(fork),
+                tip: None,
+                window: VecDeque::new(),
+                verified_to: end,
+                verified_weight: u128::MAX,
+                work_floor: im::Vector::new(),
+                queue: VecDeque::new(),
+                verifying: false,
+                next_fetch: end,
+                fetch_in_flight: false,
+                fetch_deferred: false,
+                done: false,
+                expect_overlap: None,
+                resumed: false,
+                request: None,
+            },
+            blocks: Some(b),
+            backed: true,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        node.try_apply_next();
+        for _ in sizes {
+            let msg = next_internal(node).await;
+            match &msg {
+                Internal::BatchesApplied { error, .. } => assert_eq!(*error, None),
+                _ => panic!("the worker answered with something else"),
+            }
+            node.handle_internal(msg);
+            assert!(node.sync.is_some(), "the session goes on after the chunk");
+        }
+        assert_eq!(node.state.height, end, "every chunk was taken");
+    }
+
+    async fn next_internal(node: &mut Node) -> Internal {
+        tokio::time::timeout(Duration::from_secs(120), node.internal_rx.recv())
+            .await
+            .expect("the worker answers")
+            .expect("a message")
+    }
+
+    async fn plain_node(dir: &std::path::Path) -> Node {
+        let mut config = NodeConfig::new(dir.to_path_buf(), "/ip4/127.0.0.1/tcp/0".parse().unwrap());
+        config.poll_interval = Duration::from_secs(60);
+        config.mining_threads = 1;
+        Node::new(config).await.expect("node").0
+    }
+
+    fn assert_set(node: &Node, want: &LactUtxoSet) {
+        use crate::core::lact_tests::coins_of;
+        assert!(coins_of(&node.lact) == coins_of(want), "the node's PQ set, coin for coin");
+        let stored = node.storage.load_lact_utxos().expect("load").expect("a set");
+        assert!(coins_of(&stored) == coins_of(want), "and the one on disk");
+        assert_eq!(
+            node.storage.lact_set_tip().expect("tag"),
+            Some(node.state.header_hash),
+            "stored as this tip's"
+        );
+    }
+
+    /// Every chunk of a sync applies on top of the one before it.
+    ///
+    /// v2.2.1 started each from the set the *session* began with, so a chunk
+    /// threw away the coins of the last: a node that synced more than one chunk
+    /// was left with a set that had lost most of the chain's outputs, and could
+    /// not roll it back to follow a reorg.
+    #[tokio::test]
+    async fn every_chunk_of_a_sync_keeps_the_coins_of_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = plain_node(dir.path()).await;
+        let (start, ts) = (node.state.clone(), node.timestamps.clone());
+        let (before, blocks, after) =
+            crate::core::lact_tests::three_pq_spends(&start, &Vec::from(ts.clone()));
+        node.lact = Arc::new(before.clone());
+
+        sync_in_chunks(&mut node, 1, (start, ts, before.clone()), &blocks, &[1, 1, 1]).await;
+
+        assert_set(&node, &after);
+        let back = node.storage.lact_at(&node.lact, 4, 1).expect("the set rolls back");
+        assert!(same_lact_set(&back, &before), "to where the sync started");
+    }
+
+    /// The same for a reorg, whose first chunks are staged and committed
+    /// together and whose later ones are not.
+    #[tokio::test]
+    async fn a_reorg_longer_than_a_chunk_keeps_every_chunks_coins() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = plain_node(dir.path()).await;
+        let (start, ts) = (node.state.clone(), node.timestamps.clone());
+        let (before, blocks, after) =
+            crate::core::lact_tests::three_pq_spends(&start, &Vec::from(ts.clone()));
+        node.lact = Arc::new(before.clone());
+        // This node's own chain is one block, the first of theirs but for its
+        // payload: lighter than two.
+        let ours = blocks[0].batch.clone();
+        let mut state = start.clone();
+        let mut header = ours.header();
+        header.height = 1;
+        apply_batch_skip_pow(
+            &mut state,
+            &ours,
+            ts.clone().make_contiguous(),
+            compute_header_hash(&header),
+        )
+        .expect("our block applies");
+        node.storage
+            .commit_chain(1, std::slice::from_ref(&ours), std::slice::from_ref(&state.effects), &state)
+            .expect("our block commits");
+        node.state = state;
+
+        sync_in_chunks(&mut node, 1, (start, ts, before.clone()), &blocks, &[2, 1]).await;
+
+        assert_set(&node, &after);
+        let back = node.storage.lact_at(&node.lact, 4, 1).expect("the set rolls back");
+        assert!(same_lact_set(&back, &before), "to the fork point");
+    }
+
+    /// Makes the database at `dir` one v2.2.1 left behind: the right blocks,
+    /// and a set with only the last block's coins, which names no tip.
+    fn damage_set(dir: &std::path::Path) -> (Vec<LactBatch>, Vec<LactUtxoSet>) {
+        let storage = Storage::open(dir).expect("storage");
+        let (blocks, sets) = crate::core::lact_tests::minted_chain(&storage);
+        let mut damaged = sets[5].clone();
+        let lost: Vec<[u8; 32]> =
+            sets[4].iter().map(|(o, _)| *o).filter(|o| damaged.contains(o)).collect();
+        assert!(!lost.is_empty());
+        for outpoint in &lost {
+            damaged.remove(outpoint);
+        }
+        storage.save_lact_utxos(&damaged).expect("save");
+        storage.forget_lact_set_tip_for_test().expect("as v2.2.1 wrote it");
+        (blocks, sets)
+    }
+
+    /// Starting on a database whose stored set has lost coins repairs it from
+    /// the chain's own blocks, with no resync.
+    #[tokio::test]
+    async fn a_damaged_pq_set_is_repaired_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, sets) = damage_set(dir.path());
+        let node = plain_node(dir.path()).await;
+        assert_eq!(node.state.height, 5);
+        assert_eq!(node.lact_error, None);
+        assert!(node.lact_repair.is_none());
+        assert_set(&node, &sets[5]);
+    }
+
+    /// When one of the blocks' payloads was overwritten too, PQ work stays
+    /// refused until a peer has served it; only the chain's own block is taken,
+    /// and the set is then rebuilt.
+    #[tokio::test]
+    async fn a_lost_payload_is_fetched_before_the_set_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blocks, sets) = damage_set(dir.path());
+        {
+            let storage = Storage::open(dir.path()).expect("storage");
+            storage.save_lact_batch(2, &blocks[2]).expect("another block's row");
+        }
+        let mut node = plain_node(dir.path()).await;
+        assert!(node.lact_ready().is_some(), "PQ work is refused meanwhile");
+        assert!(node.lact_view.read().expect("view").error.is_some(), "and the RPC says so from the start");
+        let missing = |node: &Node| node.lact_repair.as_ref().expect("a repair").missing.clone();
+        assert_eq!(missing(&node), BTreeSet::from([2]));
+
+        let peer = PeerId::random();
+        node.on_repair_payload(peer, 2, &blocks[3]);
+        assert_eq!(missing(&node), BTreeSet::from([2]), "not the block the chain holds");
+        node.on_repair_payload(peer, 2, &blocks[1]);
+        assert!(missing(&node).is_empty());
+
+        node.drive_lact_repair();
+        let msg = next_internal(&mut node).await;
+        node.handle_internal(msg);
+        assert_eq!(node.lact_ready(), None);
+        assert!(node.lact_repair.is_none());
+        assert_set(&node, &sets[5]);
+    }
+
+    /// A fork block this node could not check, because its own PQ set would not
+    /// roll back, does not blame the peer that sent it.
+    #[tokio::test]
+    async fn an_uncheckable_pq_fork_block_does_not_ban_its_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blocks, sets) = damage_set(dir.path());
+        let mut node = plain_node(dir.path()).await;
+        let mut damaged = sets[5].clone();
+        let newest = crate::core::lact::ledger::outpoints_of(&blocks[3].txs[0]).expect("outpoints")[0];
+        damaged.remove(&newest).expect("held");
+
+        let result = check_lact_fork(&node.storage, &node.state, &damaged, 2, &blocks[2]);
+        assert!(matches!(result, Err(ForkCheckError::Unavailable(_))));
+        let peer = PeerId::random();
+        node.on_lact_fork_checked(2, Box::new(blocks[2].clone()), Some(peer), result);
+        assert!(!node.network.is_banned(&peer));
+    }
+
+    /// A session that resumed from three stored headers of `blocks`' chain, as
+    /// `start_sync` leaves it: the request for the last of them is out.
+    fn resumed_session(node: &mut Node, peer: PeerId, blocks: &[LactBatch]) -> Vec<BatchHeader> {
+        let headers: Vec<BatchHeader> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, block)| {
+                let mut header = block.header().expect("header");
+                header.height = 1 + i as u64;
+                header
+            })
+            .collect();
+        node.storage.save_sync_headers(&headers).expect("headers saved");
+        node.start_sync(peer, 4, u128::MAX, INITIAL_STEP_BACK, true);
+        let s = node.sync.as_ref().expect("a session");
+        assert!(s.headers.resumed, "the stored headers were picked up");
+        assert!(
+            s.blocks.is_none(),
+            "no block is asked for before the peer has shown it has the headers"
+        );
+        headers
+    }
+
+    /// Headers on disk may be another branch's. A peer on a heavier one is not
+    /// asked for blocks it never claimed to have, which got it banned ("blocks
+    /// do not match the verified headers"): the session starts over with it.
+    #[tokio::test]
+    async fn resuming_with_a_peer_on_another_branch_starts_over_without_a_ban() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = plain_node(dir.path()).await;
+        let (start, ts) = (node.state.clone(), Vec::from(node.timestamps.clone()));
+        let (before, blocks, _) = crate::core::lact_tests::three_pq_spends(&start, &ts);
+        node.lact = Arc::new(before);
+        let peer = PeerId::random();
+        let headers = resumed_session(&mut node, peer, &blocks);
+
+        let mut other = headers[2].clone();
+        other.extension.final_hash = [0xEE; 32];
+        node.on_headers(peer, 3, vec![other]);
+        assert!(!node.network.is_banned(&peer));
+        let s = node.sync.as_ref().expect("the session goes on with the same peer");
+        assert_eq!(s.peer, peer);
+        assert!(!s.headers.resumed, "from our own chain, not the stored headers");
+    }
+
+    /// A peer that does have the stored headers is resumed from.
+    #[tokio::test]
+    async fn a_confirmed_resume_starts_its_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = plain_node(dir.path()).await;
+        let (start, ts) = (node.state.clone(), Vec::from(node.timestamps.clone()));
+        let (before, blocks, _) = crate::core::lact_tests::three_pq_spends(&start, &ts);
+        node.lact = Arc::new(before);
+        let peer = PeerId::random();
+        let headers = resumed_session(&mut node, peer, &blocks);
+
+        node.on_headers(peer, 3, vec![headers[2].clone()]);
+        let s = node.sync.as_ref().expect("the session goes on");
+        assert!(s.headers.resumed);
+        assert!(s.blocks.is_some(), "its blocks are downloaded now");
+    }
+
+    /// The chunk's source is asked for a payload first, then every other peer.
+    #[test]
+    fn a_payload_is_asked_of_every_peer_in_turn() {
+        let peers: Vec<PeerId> = (0..3).map(|_| PeerId::random()).collect();
+        let asked: Vec<PeerId> = (0..4).map(|n| payload_peer(peers[0], &peers[1..], n)).collect();
+        assert_eq!(asked, [peers[0], peers[1], peers[2], peers[0]]);
+        assert_eq!(payload_peer(peers[0], &[], 5), peers[0], "with nobody else to ask");
+    }
 }
