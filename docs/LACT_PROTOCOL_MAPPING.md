@@ -40,7 +40,7 @@ proof, which is create-only and never verified, so it is not used.
 | `get_carry_range(n)` / `set_carries` | `header.rs` packing; `tx::LactTx::wire_len` | The payload budget is priced in bytes (`MAX_LACT_TX_BYTES`), not legacy weight |
 | `lactx_ucoin_add` | `LactUtxoSet::validate_and_apply` | Stores the outpoint, commitment rows, spend key |
 | `lactx_ucoin_check` | the same `validate_and_apply`, before any mutation | Duplicate-input and existence checks happen before the first write |
-| `lactx_ucoin_delete` | spend inside `validate_and_apply`; undo in `storage::LactUndo` | Rollback is an explicit undo record, not a re-derivation |
+| `lactx_ucoin_delete` | spend inside `validate_and_apply`; undo in `storage::LactUndo` | Rollback is an explicit undo record; a set that does not match the chain is rebuilt from stored blocks (`node::rebuild_lact_set`) |
 | `lactx_header_add` | block payload storage (`storage::save_lact_batch`) and the PQ root fold | Feeds `lact_root` and the block's midstate |
 | `lactx_db_read` (aggr_pk, aggr_u) | not ported | `LactUtxoSet` keeps records directly; no aggregate-`u` read is needed |
 | `lactx_db_connect` / `lactx_db_close` | `storage::Storage` (redb) | The reference's SQLite store is replaced, not wrapped |

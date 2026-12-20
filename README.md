@@ -16,7 +16,20 @@ old chain has a dormant hash-based recovery claim under it either way.
 **Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
 31 October 2026. Not audited.
 
-The current release is **v2.2.1**: a sync that follows a reorg now validates a
+The current release is **v2.2.2**, and every node that has run v2.2.1 should
+take it: a v2.2.1 sync longer than one chunk applied each chunk to the PQ set
+the session started with, so the coins of the chunk before were lost. Such a
+node later fails to follow a reorg ("PQ undo names output … the set does not
+hold"), or refuses a valid block. v2.2.2 carries the set from chunk to chunk,
+and on its first start checks the stored set against the chain's own blocks and
+rebuilds it if it is wrong, fetching any payload an older version overwrote.
+It also stops banning honest peers on a heavier branch when a sync resumes, and
+asks every PQ peer for a payload the sync peer does not have.
+Replace the binary and keep the database: no resync, no consensus change.
+A repaired node refuses block 91,495 of the chain damaged nodes built; see the
+notes.
+
+**v2.2.1**: a sync that follows a reorg validates a
 competing block against the PQ set at the fork point, not at the tip. The two
 sets differ by exactly the coins the branch being replaced spent, so a competing
 block that spends one of them — a relayed transaction both producers included —
@@ -28,8 +41,7 @@ replayed, and `/lact/block/{height}` served them to wallets; payloads are now
 held on the sync session until a chunk commits, and a row that is not the block
 the chain holds is refused (the RPC answers `409 Conflict`). A node that adopted
 a competing branch without a collision under v2.2.0 has a PQ set that is quietly
-wrong and needs a resync from a checkpoint, or a database written before that
-reorg; a node that only rejected the block is fixed by the binary alone.
+wrong; v2.2.2 repairs it.
 
 **v2.2.0** changed one rule: the per-block burn cap steps up to 1,000 MDW
 at block **105,000**, and two wallet bugs that hid PQ coins are fixed. A legacy
@@ -55,7 +67,8 @@ hard per-bond block cap is gone.
 The escalator's `N` counts the bonds that are *in use* — those that signed the
 trailing 1,440-block window — so an idle registered bond set cannot move the
 schedule, and the built-in miner grinds the escalated target rather than the
-one the header claims. Notes: `docs/releases/v2.2.1.md` (v2.2.0's burn cap and wallet fixes:
+one the header claims. Notes: `docs/releases/v2.2.2.md` (v2.2.1's fork-point fix:
+`docs/releases/v2.2.1.md`; v2.2.0's burn cap and wallet fixes:
 `docs/releases/v2.2.0.md`; v2.1.4's scan and
 template fixes: `docs/releases/v2.1.4.md`; v2.1.3's sync and relay fixes:
 `docs/releases/v2.1.3.md`; v2.1.2's storage repair: `docs/releases/v2.1.2.md`;
@@ -495,7 +508,7 @@ Each hash is exactly its nonce's walk (`core/walk.rs`, midstate's, whole).
 ## Usage
 
 ```sh
-midwimble --version                               # 2.2.1
+midwimble --version                               # 2.2.2
 midwimble params                                  # launch parameters, emission, activation height, turnstile cap
 export MIDWIMBLE_PASSWORD=...
 midwimble wallet --wallet w.mww create            # prints a v1 address + 24 words (recovery key: ~seconds to a minute)
