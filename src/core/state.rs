@@ -624,12 +624,12 @@ fn apply_lact_batch_internal(
         }
     }
 
-    // 3. The proofs, against a clone: the ledger's own `validate_and_apply` is
+    // 3. The proofs, against a clone: the ledger's `validate_and_apply_at` is
     //    atomic per transaction, and the clone is what makes the *block* atomic
     //    across them.
     let mut next = lact.clone();
     for (index, tx) in block.txs.iter().enumerate() {
-        next.validate_and_apply(tx)
+        next.validate_and_apply_at(state.height, tx)
             .map_err(|e| anyhow!("PQ transaction {index} rejected: {e}"))?;
     }
 

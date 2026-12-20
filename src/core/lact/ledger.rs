@@ -58,6 +58,50 @@ use crate::core::lact::LactError;
 /// Domain tag for output outpoints.
 const OUTPOINT_DOMAIN: &[u8] = b"midwimble.lact.outpoint.v1";
 
+/// A spend the chain keeps although no block on it created the coin.
+///
+/// Consensus. Matched on the height *and* the transaction id, which is a hash of
+/// every byte of the transaction, so the same bytes are refused at any other
+/// height and no other transaction gains anything by naming the coin.
+struct UnbackedSpend {
+    /// The only height the transaction is valid at.
+    height: u64,
+    /// [`LactTx::id`] of the transaction.
+    txid: [u8; 32],
+    /// The one input that need not be in the set.
+    outpoint: [u8; 32],
+}
+
+/// Block 91,495 (`dde3b195ae615107…`), transaction 1.
+///
+/// v2.2.1 nodes whose PQ set a sync had damaged accepted it and the chain was
+/// built on. A correct set does not hold the coin, so without this a repaired
+/// node would stop there. See `docs/releases/v2.2.2.md`.
+const UNBACKED_SPEND: UnbackedSpend = UnbackedSpend {
+    height: 91_495,
+    // 5266e12050fbb452e07faf04e00a4370e5db821d215962ba680161124121e834
+    txid: [
+        0x52, 0x66, 0xe1, 0x20, 0x50, 0xfb, 0xb4, 0x52, 0xe0, 0x7f, 0xaf, 0x04, 0xe0, 0x0a, 0x43,
+        0x70, 0xe5, 0xdb, 0x82, 0x1d, 0x21, 0x59, 0x62, 0xba, 0x68, 0x01, 0x61, 0x12, 0x41, 0x21,
+        0xe8, 0x34,
+    ],
+    // 5af7f244eb94a94131d0b95f0dca08f1cbc2a8f21ad4becbefc3d490ec69ff24
+    outpoint: [
+        0x5a, 0xf7, 0xf2, 0x44, 0xeb, 0x94, 0xa9, 0x41, 0x31, 0xd0, 0xb9, 0x5f, 0x0d, 0xca, 0x08,
+        0xf1, 0xcb, 0xc2, 0xa8, 0xf2, 0x1a, 0xd4, 0xbe, 0xcb, 0xef, 0xc3, 0xd4, 0x90, 0xec, 0x69,
+        0xff, 0x24,
+    ],
+};
+
+/// The input of `tx` that may be missing from the set in a block at `height`:
+/// `None` for every transaction but [`UNBACKED_SPEND`] at its own height.
+fn unbacked_input(height: u64, tx: &LactTx) -> Result<Option<[u8; 32]>, LactError> {
+    if height != UNBACKED_SPEND.height || tx.id()? != UNBACKED_SPEND.txid {
+        return Ok(None);
+    }
+    Ok(Some(UNBACKED_SPEND.outpoint))
+}
+
 /// One unspent output, as consensus state keeps it.
 ///
 /// Exists because the two facts a spend must be checked against — the
@@ -357,6 +401,12 @@ impl LactUtxoSet {
     ///   whose input is not the mint account, or a commitment/key that is not
     ///   the one on record. Nothing is mutated.
     pub fn check_unspent_and_bound(&self, tx: &LactTx) -> Result<(), LactError> {
+        self.check_inputs(tx, None)
+    }
+
+    /// [`LactUtxoSet::check_unspent_and_bound`], with one input allowed to be
+    /// missing. If the set does hold it, it is checked like any other.
+    fn check_inputs(&self, tx: &LactTx, unbacked: Option<[u8; 32]>) -> Result<(), LactError> {
         let mut seen = BTreeSet::new();
         for input in &tx.inputs {
             if !seen.insert(input.outpoint) {
@@ -380,10 +430,12 @@ impl LactUtxoSet {
         }
 
         for input in &tx.inputs {
-            let record = self
-                .utxos
-                .get(&input.outpoint)
-                .ok_or(LactError::UnknownInput)?;
+            let Some(record) = self.utxos.get(&input.outpoint) else {
+                if unbacked == Some(input.outpoint) {
+                    continue;
+                }
+                return Err(LactError::UnknownInput);
+            };
             if record.commitment != input.u {
                 return Err(LactError::InputMismatch);
             }
@@ -395,6 +447,8 @@ impl LactUtxoSet {
     }
 
     /// Validates a transaction against the set and, on success, applies it.
+    ///
+    /// For a transaction in a block, use [`LactUtxoSet::validate_and_apply_at`].
     ///
     /// # Postconditions
     /// - On `Ok(txid)` the spent outpoints are gone, every output is present
@@ -408,6 +462,18 @@ impl LactUtxoSet {
         self.apply_checked(tx)
     }
 
+    /// Validates and applies a transaction in the block at `height`.
+    ///
+    /// # Postconditions
+    /// - As [`LactUtxoSet::validate_and_apply`], except that the one spend in
+    ///   [`UNBACKED_SPEND`] is accepted at its height without its coin. Its
+    ///   proofs, its signature and its other inputs are still checked.
+    pub fn validate_and_apply_at(&mut self, height: u64, tx: &LactTx) -> Result<[u8; 32], LactError> {
+        self.check_inputs(tx, unbacked_input(height, tx)?)?;
+        tx.verify(&self.ctx)?;
+        self.apply_checked(tx)
+    }
+
     /// Applies a transaction out of a block this chain has already accepted,
     /// without verifying its proofs and signatures again.
     ///
@@ -417,10 +483,10 @@ impl LactUtxoSet {
     /// are what notices a replay that has lost a block.
     ///
     /// # Postconditions
-    /// - As [`LactUtxoSet::validate_and_apply`], except that the proof and
+    /// - As [`LactUtxoSet::validate_and_apply_at`], except that the proof and
     ///   signature layer is not run. Never use it on a block from a peer.
-    pub fn apply_committed(&mut self, tx: &LactTx) -> Result<[u8; 32], LactError> {
-        self.check_unspent_and_bound(tx)?;
+    pub fn apply_committed(&mut self, height: u64, tx: &LactTx) -> Result<[u8; 32], LactError> {
+        self.check_inputs(tx, unbacked_input(height, tx)?)?;
         self.apply_checked(tx)
     }
 
@@ -690,6 +756,113 @@ mod tests {
             Some(LactError::InputMismatch)
         );
         assert_eq!(set.validate_and_apply(&tx).err(), Some(LactError::InputMismatch));
+    }
+
+    /// Transaction 1 of block 91,495, byte for byte.
+    fn unbacked_tx() -> LactTx {
+        LactTx::from_bytes(include_bytes!("testdata/block_91495_tx1.bin")).expect("decodes")
+    }
+
+    /// A set holding every coin the transaction spends but the unbacked one.
+    fn set_without_the_coin(tx: &LactTx) -> LactUtxoSet {
+        let mut set = LactUtxoSet::new(LactContext::network());
+        for input in tx.inputs.iter().filter(|i| i.outpoint != UNBACKED_SPEND.outpoint) {
+            let record = LactUtxo::new(input.u.clone(), input.spend_pk.clone()).expect("record");
+            set.insert(input.outpoint, record);
+        }
+        set
+    }
+
+    /// The real transaction applies at 91,495, proofs and all, and a rebuild
+    /// from stored blocks agrees.
+    #[test]
+    fn the_unbacked_spend_applies_at_its_height() {
+        let tx = unbacked_tx();
+        assert_eq!(tx.id().expect("id"), UNBACKED_SPEND.txid);
+        assert!(tx.inputs.iter().any(|i| i.outpoint == UNBACKED_SPEND.outpoint));
+
+        let mut validated = set_without_the_coin(&tx);
+        let mut rebuilt = validated.clone();
+        validated.validate_and_apply_at(91_495, &tx).expect("validates");
+        rebuilt.apply_committed(91_495, &tx).expect("replays");
+        for set in [&validated, &rebuilt] {
+            let held: Vec<_> = set.iter().map(|(o, _)| *o).collect();
+            let mut made = outpoints_of(&tx).expect("outpoints");
+            made.sort();
+            assert_eq!(held, made, "its inputs are gone and its outputs are there");
+        }
+
+        // A set that still has the coin ends up the same.
+        let mut damaged = set_without_the_coin(&tx);
+        let input = tx.inputs.iter().find(|i| i.outpoint == UNBACKED_SPEND.outpoint).expect("input");
+        damaged.insert(
+            input.outpoint,
+            LactUtxo::new(input.u.clone(), input.spend_pk.clone()).expect("record"),
+        );
+        damaged.validate_and_apply_at(91_495, &tx).expect("validates");
+        assert!(damaged.iter().map(|(o, _)| o).eq(validated.iter().map(|(o, _)| o)));
+    }
+
+    /// The same bytes are refused at every other height and outside a block, so
+    /// the coin cannot be spent a second time.
+    #[test]
+    fn the_unbacked_spend_is_refused_anywhere_else() {
+        let tx = unbacked_tx();
+        let mut set = set_without_the_coin(&tx);
+        let before = set.len();
+        for height in [0, 91_494, 91_496, u64::MAX] {
+            assert_eq!(set.validate_and_apply_at(height, &tx).err(), Some(LactError::UnknownInput));
+            assert_eq!(set.apply_committed(height, &tx).err(), Some(LactError::UnknownInput));
+        }
+        assert_eq!(set.validate_and_apply(&tx).err(), Some(LactError::UnknownInput));
+        assert_eq!(set.check_unspent_and_bound(&tx).err(), Some(LactError::UnknownInput));
+        assert_eq!(set.len(), before);
+    }
+
+    /// Nothing but that transaction gains: not a changed copy of it at the same
+    /// height, not its other inputs, and not a coin on record that differs.
+    #[test]
+    fn the_exception_covers_one_transaction_and_one_input() {
+        let tx = unbacked_tx();
+        let base = set_without_the_coin(&tx);
+
+        let mut changed = tx.clone();
+        changed.fee += 1;
+        assert_eq!(
+            base.clone().validate_and_apply_at(91_495, &changed).err(),
+            Some(LactError::UnknownInput)
+        );
+
+        for input in tx.inputs.iter().filter(|i| i.outpoint != UNBACKED_SPEND.outpoint) {
+            let mut set = base.clone();
+            set.remove(&input.outpoint);
+            assert_eq!(
+                set.validate_and_apply_at(91_495, &tx).err(),
+                Some(LactError::UnknownInput)
+            );
+        }
+
+        let mut set = base.clone();
+        let input = tx.inputs.iter().find(|i| i.outpoint == UNBACKED_SPEND.outpoint).expect("input");
+        set.insert(input.outpoint, LactUtxo::new(input.u.clone(), Vec::new()).expect("record"));
+        assert_eq!(
+            set.validate_and_apply_at(91_495, &tx).err(),
+            Some(LactError::InputMismatch)
+        );
+    }
+
+    /// Undoing the block does not bring back a coin the set never held.
+    #[cfg(feature = "node")]
+    #[test]
+    fn undoing_the_unbacked_spend_restores_the_set_before_it() {
+        let tx = unbacked_tx();
+        let before = set_without_the_coin(&tx);
+        let undo = crate::storage::LactUndo::record(&before, std::slice::from_ref(&tx)).expect("undo");
+        let mut set = before.clone();
+        set.validate_and_apply_at(91_495, &tx).expect("applies");
+        undo.rollback(&mut set).expect("rolls back");
+        assert!(set.iter().map(|(o, _)| o).eq(before.iter().map(|(o, _)| o)));
+        assert!(!set.contains(&UNBACKED_SPEND.outpoint));
     }
 
     /// An unknown outpoint is refused.

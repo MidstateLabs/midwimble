@@ -25,8 +25,9 @@ and on its first start checks the stored set against the chain's own blocks and
 rebuilds it if it is wrong, fetching any payload an older version overwrote.
 It also stops banning honest peers on a heavier branch when a sync resumes, and
 asks every PQ peer for a payload the sync peer does not have.
-Replace the binary and keep the database: no resync, no consensus change.
-A repaired node refuses block 91,495 of the chain damaged nodes built; see the
+Replace the binary and keep the database: no resync. One consensus exception:
+block 91,495 spends a PQ coin no block created, which damaged nodes accepted and
+built on, and v2.2.2 accepts that single transaction at that height; see the
 notes.
 
 **v2.2.1**: a sync that follows a reorg validates a

@@ -1086,7 +1086,7 @@ pub(crate) fn rebuild_lact_set(
                 continue; // only the list of missing heights is wanted now
             }
             for tx in &block.txs {
-                set.apply_committed(tx).map_err(|e| {
+                set.apply_committed(h, tx).map_err(|e| {
                     LactRebuildError::Impossible(format!(
                         "a PQ transaction at height {h} does not apply: {e}"
                     ))
@@ -1203,7 +1203,7 @@ pub(crate) fn rewind_lact_to(
             continue;
         };
         for tx in &block.txs {
-            set.validate_and_apply(tx)
+            set.validate_and_apply_at(h, tx)
                 .map_err(|e| anyhow!("PQ transaction at height {h} no longer applies: {e}"))?;
         }
     }
@@ -1236,7 +1236,7 @@ pub(crate) fn lact_replay_branch(
             continue;
         };
         for tx in &block.txs {
-            set.validate_and_apply(tx)
+            set.validate_and_apply_at(h, tx)
                 .map_err(|e| anyhow!("PQ transaction at height {h} no longer applies: {e}"))?;
         }
     }

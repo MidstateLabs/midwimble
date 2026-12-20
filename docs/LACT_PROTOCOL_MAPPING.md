@@ -21,7 +21,7 @@ proof, which is create-only and never verified, so it is not used.
 | `context_t` (H, q, one_N, seed) | `coin::LactContext` — matrix `H` expanded from `derive_seed(seed)`; `LactContext::network()` seeds it from `midstate.pq.params.v1` | `coin.rs`, `params.rs`; printed by `midwimble params`, never read from env |
 | `coin_t` (`u`, `t1`, `t2_hints`, `z[]`, `R[]`, `s`, `x2`) | `coin::Coin` (packed 31,568 B) with its `coin::Opening { value, mask }`; the legacy `mw::Output` is untouched and shares no field with it | `coin.rs` (create/verify/open), `pack.rs` (wire form) |
 | `header_t` (`pk`, `sigma[]`, `u`, `t1`, `z0`, `z1`, `R[]`, `y_hints`, `delta`, `s_hat_p`, `s0_hat`) | `header::Header` — balance and carry proofs over the coin set, with `create_minted` for the coinbase path | `header.rs`; wrapped by `tx::LactTx` |
-| `store_t` (`supply`, `coinbase`, `ctx`, `u`) | `ledger::LactUtxoSet` — commitments, spend keys and optional value/height per outpoint | `ledger.rs` (`validate_and_apply`); the legacy supply stays in `State` |
+| `store_t` (`supply`, `coinbase`, `ctx`, `u`) | `ledger::LactUtxoSet` — commitments, spend keys and optional value/height per outpoint | `ledger.rs` (`validate_and_apply_at`; one spend at block 91,495 is excepted, see `releases/v2.2.2.md`); the legacy supply stays in `State` |
 | `key` (`[LACTX_m - D][r_BYTES]`) | `Opening { value, mask }` **plus** an ML-DSA-65 signature per input — the opening alone is not authority (architecture doc §2) | `coin.rs`, `tx.rs` (`tx::Input.spend_pk`, signature over the tx digest) |
 
 ## 2. Function mapping
