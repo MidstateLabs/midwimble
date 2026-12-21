@@ -16,8 +16,13 @@ old chain has a dormant hash-based recovery claim under it either way.
 **Status:** Live since 16 October 2026 (03:41 UTC); full bond rules since
 31 October 2026. Not audited.
 
-The current release is **v2.2.2**, and every node that has run v2.2.1 should
-take it: a v2.2.1 sync longer than one chunk applied each chunk to the PQ set
+The current release is **v2.2.3**. A v2.2.2 node following a heavier branch could
+ban the honest peers it needed, and over a slow link could fetch the same PQ
+payloads again and again without finishing a chunk; v2.2.3 fixes both. Replace
+the binary and keep the database: no resync and no consensus change.
+
+**v2.2.2**, which every node that has run v2.2.1 should have or go past: a
+v2.2.1 sync longer than one chunk applied each chunk to the PQ set
 the session started with, so the coins of the chunk before were lost. Such a
 node later fails to follow a reorg ("PQ undo names output … the set does not
 hold"), or refuses a valid block. v2.2.2 carries the set from chunk to chunk,
@@ -68,7 +73,8 @@ hard per-bond block cap is gone.
 The escalator's `N` counts the bonds that are *in use* — those that signed the
 trailing 1,440-block window — so an idle registered bond set cannot move the
 schedule, and the built-in miner grinds the escalated target rather than the
-one the header claims. Notes: `docs/releases/v2.2.2.md` (v2.2.1's fork-point fix:
+one the header claims. Notes: `docs/releases/v2.2.3.md` (v2.2.2's
+PQ set repair and block 91,495: `docs/releases/v2.2.2.md`; v2.2.1's fork-point fix:
 `docs/releases/v2.2.1.md`; v2.2.0's burn cap and wallet fixes:
 `docs/releases/v2.2.0.md`; v2.1.4's scan and
 template fixes: `docs/releases/v2.1.4.md`; v2.1.3's sync and relay fixes:
@@ -509,7 +515,7 @@ Each hash is exactly its nonce's walk (`core/walk.rs`, midstate's, whole).
 ## Usage
 
 ```sh
-midwimble --version                               # 2.2.2
+midwimble --version                               # 2.2.3
 midwimble params                                  # launch parameters, emission, activation height, turnstile cap
 export MIDWIMBLE_PASSWORD=...
 midwimble wallet --wallet w.mww create            # prints a v1 address + 24 words (recovery key: ~seconds to a minute)
