@@ -522,6 +522,12 @@ pub enum NetworkEvent {
         channel: Option<ResponseChannel<LactMessage>>,
         request: Option<OutboundRequestId>,
     },
+    /// One of our PQ requests ([`Network::lact_request`]) will get no answer:
+    /// it timed out, the connection closed, or the peer does not speak PQ.
+    LactRequestFailed {
+        peer: PeerId,
+        request: OutboundRequestId,
+    },
     /// A peer identified itself as a midwimble node. `dialled` is the
     /// address this node reached it at, if this node dialled it; `listening`
     /// are the routable addresses the peer says it listens on, unchecked.
@@ -1498,10 +1504,13 @@ impl Network {
                     // A legacy peer: forget it speaks PQ and say nothing. This
                     // is not a fault on either side.
                     self.lact_peers.remove(&peer);
-                    return None;
+                } else {
+                    tracing::debug!("Outbound PQ request to {} failed: {}", peer, error);
                 }
-                tracing::debug!("Outbound PQ request to {} failed: {}", peer, error);
-                return None;
+                return Some(NetworkEvent::LactRequestFailed {
+                    peer,
+                    request: request_id,
+                });
             }
             SwarmEvent::Behaviour(MidwimbleBehaviourEvent::RrLact(
                 request_response::Event::InboundFailure { peer, error, .. },

@@ -2016,12 +2016,27 @@ impl Storage {
                 undo_table.remove(h)?;
             }
 
-            // 5. Verified sync headers below the new tip have been consumed.
+            // 5. Verified sync headers this chain now holds have been consumed.
+            //
+            // Only those: while a session follows a heavier branch, this commit
+            // may be a block on the branch it is about to replace. Dropping
+            // every header below the new tip then left the session nothing to
+            // check the peer's blocks against, and it banned an honest peer.
             let mut sync = txn.open_table(SYNC_HEADERS)?;
-            let applied: Vec<u64> = sync
-                .range(..state.height)?
-                .map(|e| e.map(|(k, _)| k.value()))
-                .collect::<Result<_, _>>()?;
+            let mut applied: Vec<u64> = Vec::new();
+            for entry in sync.range(..state.height)? {
+                let (k, v) = entry?;
+                let Some(held) = headers.get(k.value())? else {
+                    continue;
+                };
+                let held: BatchHeader = bincode::deserialize(held.value())?;
+                // One that does not decode is of no use to a session either.
+                let other_branch = bincode::deserialize::<BatchHeader>(v.value())
+                    .is_ok_and(|x| x.extension.final_hash != held.extension.final_hash);
+                if !other_branch {
+                    applied.push(k.value());
+                }
+            }
             for h in applied {
                 sync.remove(h)?;
             }
@@ -3474,6 +3489,37 @@ mod tests {
         );
         storage.clear_sync_headers().unwrap();
         assert!(storage.load_sync_headers(3, 100).unwrap().is_empty());
+    }
+
+    /// A block committed on this node's own branch while a sync follows a
+    /// heavier one leaves that branch's verified headers alone: the session
+    /// still has the peer's blocks to check against them.
+    #[test]
+    fn a_commit_keeps_another_branchs_sync_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let a = chain_with_spend(2);
+        let theirs: Vec<BatchHeader> = a
+            .batches
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(h, b)| {
+                let mut x = b.header();
+                x.height = h as u64;
+                x.extension.final_hash = [h as u8 ^ 0xa5; 32];
+                x.prev_header_hash = [(h - 1) as u8 ^ 0xa5; 32];
+                x
+            })
+            .collect();
+        storage.save_sync_headers(&theirs).unwrap();
+        storage
+            .commit_chain(0, &a.batches[..3], &fx(&a.states[..3]), &a.states[2])
+            .unwrap();
+        assert_eq!(
+            storage.load_sync_headers(1, 100).unwrap().len(),
+            theirs.len()
+        );
     }
 
     #[test]

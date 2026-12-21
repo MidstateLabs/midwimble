@@ -113,6 +113,15 @@ const LACT_PAYLOAD_RETRY_SECS: u64 = 15;
 /// after which a sync session gives up instead of asking forever, once every PQ
 /// peer has been asked.
 const LACT_PAYLOAD_REFUSALS_MAX: u32 = 4;
+/// Heights of a sync chunk whose PQ payload is being waited for at once.
+///
+/// A payload is up to 400 KB. Asked for thirty at a time, a slow link had them
+/// all share it, none finished in time, and all were asked for again. A few at
+/// a time each finish, and the next are asked for as they land.
+const LACT_PAYLOADS_IN_FLIGHT: usize = 8;
+/// Bytes of verified PQ payloads kept from a sync session that ended early, for
+/// the next one to start from.
+const MAX_KEPT_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
 /// PQ payload requests this node sends a peer per `LACT_WINDOW`.
 ///
 /// A chunk needs one `GetBlock` per block, and the peer charges *everything*
@@ -1370,8 +1379,14 @@ pub struct Node {
     /// Whether this producer has already said it has no `--mine-to-pq` and so
     /// stops at activation; keeps the tick from repeating the warning.
     warned_no_pq_payout: bool,
+    /// PQ payloads an ended session had received and not committed. The next
+    /// session starts with them, so a link too slow to bring a whole chunk
+    /// within one session still gets through it. Each was checked against a
+    /// verified header, and is checked again before it is used.
+    kept_payloads: std::collections::BTreeMap<u64, LactBatch>,
     /// PQ payload requests in flight: by request id, the height asked for and
-    /// when. A `LactMessage::Block` reply that belongs to one is stored where
+    /// when. A height asked for again keeps its earlier request here, whose
+    /// answer is as good when it comes late. A `LactMessage::Block` reply that belongs to one is stored where
     /// the chunk will look; an answer that does not match the verified header
     /// is refused instead.
     lact_requests: HashMap<OutboundRequestId, (u64, Instant)>,
@@ -1698,6 +1713,7 @@ impl Node {
             mining_lact: Vec::new(),
             migration_pool: crate::core::lact::migration::MigrationPool::new(),
             warned_no_pq_payout: false,
+            kept_payloads: std::collections::BTreeMap::new(),
             lact_requests: HashMap::new(),
             lact_refusals: HashMap::new(),
             lact_ask_rates: HashMap::new(),
@@ -2256,6 +2272,14 @@ impl Node {
                 channel,
                 request,
             } => self.handle_lact_message(peer, message, channel, request),
+            NetworkEvent::LactRequestFailed { peer, request } => {
+                // Asked again at once, and of the next peer, rather than when
+                // the retry window runs out.
+                if let Some((height, _sent)) = self.lact_requests.remove(&request) {
+                    tracing::debug!("PQ payload request for {} to {} failed", height, peer);
+                    self.try_apply_next();
+                }
+            }
             NetworkEvent::LightRequest {
                 peer,
                 request,
@@ -3792,6 +3816,17 @@ impl Node {
     /// from another branch — is asked for it again on every reply and on every
     /// tick, and the chunk never applies or moves on.
     fn refuse_lact_payload(&mut self, peer: PeerId, height: u64) {
+        // Asked of two peers, a height can be answered well by one and badly by
+        // the other: once it is held, the bad answer costs nothing.
+        let held = self
+            .sync
+            .as_ref()
+            .and_then(|s| s.blocks.as_ref())
+            .and_then(|b| b.received_payloads.get(&height))
+            .is_some_and(|block| self.payload_matches_verified(height, block));
+        if held {
+            return;
+        }
         let limit = LACT_PAYLOAD_REFUSALS_MAX.max(self.network.lact_peer_count() as u32 + 1);
         let refusals = self.lact_refusals.entry(height).or_insert(0);
         *refusals += 1;
@@ -3945,6 +3980,9 @@ impl Node {
                 if let Some((height, _sent)) = request.and_then(|id| self.lact_requests.remove(&id))
                 {
                     tracing::debug!("PQ payload for {} was not served by {}", height, peer);
+                    // The slot it held goes to the next height; the budgets
+                    // kept per peer bound how fast this can go round.
+                    self.try_apply_next();
                 }
             }
             LactMessage::StateInfo { .. } | LactMessage::Blocks { .. } => {}
@@ -4441,8 +4479,20 @@ impl Node {
         self.lact_requests.clear();
         self.lact_refusals.clear();
         self.lact_ask_rates.clear();
-        if let Some(s) = self.sync.take() {
+        if let Some(mut s) = self.sync.take() {
             let peer = s.peer;
+            if let Some(b) = s.blocks.as_mut() {
+                self.kept_payloads
+                    .append(&mut std::mem::take(&mut b.received_payloads));
+                // Lowest heights first: they are the ones applied next.
+                let mut bytes = 0u64;
+                self.kept_payloads.retain(|_, block| {
+                    bytes = bytes.saturating_add(
+                        block.to_bytes().map_or(u64::MAX, |encoded| encoded.len() as u64),
+                    );
+                    bytes <= MAX_KEPT_PAYLOAD_BYTES
+                });
+            }
             drop(s);
             tracing::info!("Sync with {} ended: {}", peer, reason);
             if self
@@ -4576,6 +4626,7 @@ impl Node {
                     self.state.height
                 );
                 self.sync = None;
+                self.kept_payloads.clear();
                 self.lact_requests.clear();
                 self.lact_refusals.clear();
                 self.lact_ask_rates.clear();
@@ -4933,6 +4984,8 @@ impl Node {
             .unwrap_or_default()
             .into();
         let mut blocks = BlockSync::new(fork, timestamps, fork == our_len);
+        blocks.received_payloads = std::mem::take(&mut self.kept_payloads);
+        blocks.received_payloads.retain(|h, _| *h >= fork);
         // The PQ set the first chunk applies to. A fast-forward starts from the
         // tip's own set; a reorg starts from the set at the fork point, which
         // has to be derived exactly as the state is. Validating a competing
@@ -5128,12 +5181,17 @@ impl Node {
                 .storage
                 .load_sync_headers(start_height, batches.len() as u64)
                 .unwrap_or_default();
-            let matches = expected.len() == batches.len()
+            let ours_missing = expected.len() < batches.len();
+            let matches = !ours_missing
                 && batches
                     .iter()
                     .zip(&expected)
                     .all(|(x, h)| x.extension == h.extension && x.aux_pow == h.aux_pow);
-            if !matches {
+            if ours_missing {
+                // The headers to judge these blocks by are gone from this
+                // node's own store, which says nothing about the peer.
+                Verdict::Abort("this node no longer holds the verified headers of these blocks")
+            } else if !matches {
                 b.retry.push_back((start_height, req.count));
                 if peer == session_peer {
                     Verdict::Ban("blocks do not match the verified headers")
@@ -5274,16 +5332,21 @@ impl Node {
                 .into_iter()
                 .filter(|p| *p != source)
                 .collect();
+            let mut waiting: HashSet<u64> = self
+                .lact_requests
+                .values()
+                .filter(|(_, sent)| sent.elapsed() < retry_after)
+                .map(|(h, _)| *h)
+                .collect();
             for height in missing {
-                let asks = b.payload_asks.get(&height).copied().unwrap_or(0);
-                let target = payload_peer(source, &others, asks);
-                if self
-                    .lact_requests
-                    .values()
-                    .any(|(h, sent)| *h == height && sent.elapsed() < retry_after)
-                {
+                if waiting.contains(&height) {
                     continue;
                 }
+                if waiting.len() >= LACT_PAYLOADS_IN_FLIGHT {
+                    break;
+                }
+                let asks = b.payload_asks.get(&height).copied().unwrap_or(0);
+                let target = payload_peer(source, &others, asks);
                 // The peer charges inbound requests against its own budget, so
                 // a 64-payload chunk asked for at once overruns it and the
                 // excess is answered `Pong` (the payload never arrives). Ask
@@ -5296,11 +5359,11 @@ impl Node {
                 if !rate.allow(LactRate::cost(&LactMessage::GetBlock { height }), now) {
                     continue;
                 }
-                // An unanswered request is dropped before asking again, so a
-                // lost answer does not leave the height unaskable.
-                self.lact_requests.retain(|_, (h, _)| *h != height);
+                // An earlier request for the height stays: its answer may only
+                // be slow. The network layer reports the ones that get none.
                 let id = self.network.lact_request(target, LactMessage::GetBlock { height });
                 self.lact_requests.insert(id, (height, now));
+                waiting.insert(height);
                 b.payload_asks.insert(height, asks + 1);
                 asked += 1;
             }
@@ -7175,16 +7238,132 @@ mod liveness_tests {
         node.try_apply_next();
         assert_eq!(
             node.lact_requests.len(),
-            LACT_PAYLOAD_REQUESTS_PER_WINDOW as usize,
-            "the chunk asks for what one window admits, not all 64 at once"
+            LACT_PAYLOADS_IN_FLIGHT,
+            "the chunk asks for a few payloads, not all 64 at once"
         );
-        // A second attempt in the same window asks for nothing more.
         node.try_apply_next();
         assert_eq!(
             node.lact_requests.len(),
-            LACT_PAYLOAD_REQUESTS_PER_WINDOW as usize,
-            "the rest wait for the window to roll over"
+            LACT_PAYLOADS_IN_FLIGHT,
+            "the rest wait for one of those to be settled"
         );
+
+        // Each request that fails gives its slot up at once, until the peer's
+        // window is spent.
+        let mut asked = LACT_PAYLOADS_IN_FLIGHT;
+        while let Some(&request) = node.lact_requests.keys().next() {
+            let before = node.lact_requests.len();
+            node.handle_network_event(NetworkEvent::LactRequestFailed { peer, request })
+                .await;
+            asked += node.lact_requests.len() + 1 - before;
+        }
+        assert_eq!(
+            asked, LACT_PAYLOAD_REQUESTS_PER_WINDOW as usize,
+            "the peer is sent what one window admits"
+        );
+    }
+
+    /// A payload that takes longer than the retry window still counts when it
+    /// lands: the height was asked for again, and the first answer is as good.
+    /// Kept when the session then ends, it is there for the next one.
+    #[tokio::test]
+    async fn a_slow_payload_is_taken_and_outlives_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spend, output) = coin(1_000_000);
+        let (mut node, _handle) = node_at(dir.path(), H_PQ, &output).await;
+        let (block, header) = pq_block_at(&mut node);
+        let height = node.state.height;
+        let peer = PeerId::random();
+        node.storage
+            .save_sync_headers(std::slice::from_ref(&header))
+            .expect("the verified header is stored");
+        // The payload of the second block never comes, so the chunk waits.
+        let mut second = header.clone();
+        second.height = height + 1;
+        session_with_chunk(
+            &mut node,
+            peer,
+            Chunk {
+                source: peer,
+                batches: vec![block.batch.clone(), block.batch.clone()],
+                headers: vec![header.clone(), second],
+                bytes: 0,
+            },
+            Instant::now(),
+        );
+        node.try_apply_next();
+        let first = *node
+            .lact_requests
+            .iter()
+            .find(|(_, (h, _))| *h == height)
+            .expect("asked for")
+            .0;
+        for (_, sent) in node.lact_requests.values_mut() {
+            *sent -= Duration::from_secs(LACT_PAYLOAD_RETRY_SECS + 1);
+        }
+        node.try_apply_next();
+        assert_eq!(node.lact_requests.len(), 4, "both heights were asked for again");
+
+        let answer = LactMessage::block(&block).expect("payload message");
+        node.handle_lact_message(peer, answer, None, Some(first));
+        let held = |b: &BlockSync| b.received_payloads.contains_key(&height);
+        let blocks = node.sync.as_ref().and_then(|s| s.blocks.as_ref());
+        assert!(blocks.is_some_and(held), "the late answer was taken");
+
+        node.abort_sync("timed out", Blame::Pause);
+        assert!(
+            node.kept_payloads
+                .get(&height)
+                .is_some_and(|kept| lact_payload_matches(&header, kept)),
+            "the next session starts with it"
+        );
+    }
+
+    /// Blocks this node can no longer judge, its own copy of their headers
+    /// being gone, end the session without a ban: the peer did nothing wrong.
+    #[tokio::test]
+    async fn a_peer_is_not_banned_for_headers_this_node_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spend, output) = coin(1_000_000);
+        let (mut node, _handle) = node_at(dir.path(), H_PQ, &output).await;
+        let (block, header) = pq_block_at(&mut node);
+        let height = node.state.height;
+        let peer = PeerId::random();
+        for (stored, banned) in [(false, false), (true, true)] {
+            session_with_chunk(
+                &mut node,
+                peer,
+                Chunk {
+                    source: peer,
+                    batches: vec![block.batch.clone()],
+                    headers: vec![header.clone()],
+                    bytes: 0,
+                },
+                Instant::now(),
+            );
+            let blocks = node.sync.as_mut().and_then(|s| s.blocks.as_mut()).unwrap();
+            blocks.buffer.clear();
+            blocks.in_flight.insert(
+                height,
+                InFlight {
+                    peer,
+                    count: 1,
+                    sent: Instant::now(),
+                    request: None,
+                },
+            );
+            let mut served = block.batch.clone();
+            if stored {
+                // The header is held and the block is not its block.
+                node.storage
+                    .save_sync_headers(std::slice::from_ref(&header))
+                    .unwrap();
+                served.extension.final_hash = [0x5a; 32];
+            }
+            node.on_batches(peer, height, vec![served]);
+            assert!(node.sync.is_none(), "the session ended");
+            assert_eq!(node.network.is_banned(&peer), banned);
+        }
     }
 
     /// A payload that lands for a sync session is the peer working for it: the
