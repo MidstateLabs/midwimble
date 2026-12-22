@@ -2213,15 +2213,10 @@ impl Node {
                 let _ = reply.send(txs);
             }
             Command::PqPayload { payout, reply } => {
-                let turns = crate::core::turnstile::Turnstile::default();
                 let mints: Vec<LactTx> = self
-                    .migration_pool
-                    .select_for_block(
-                        turns.burn_budget(self.state.height),
-                        self.state.legacy_pool_remaining,
-                    )
+                    .migrations_for_block()
                     .into_iter()
-                    .map(|b| b.mint.clone())
+                    .map(|b| b.mint)
                     .collect();
                 let _ = reply.send(self.pq_payload_for(self.state.height, &payout, mints));
             }
@@ -2230,16 +2225,8 @@ impl Node {
                 // on: `refresh_mining` selects the same way, so a template a
                 // miner gets over RPC carries what the node's own miner would
                 // have produced.
-                let turns = crate::core::turnstile::Turnstile::default();
-                let migrations: Vec<crate::core::lact::migration::MigrationBundle> = self
-                    .migration_pool
-                    .select_for_block(
-                        turns.burn_budget(self.state.height),
-                        self.state.legacy_pool_remaining,
-                    )
-                    .into_iter()
-                    .cloned()
-                    .collect();
+                let migrations: Vec<crate::core::lact::migration::MigrationBundle> =
+                    self.migrations_for_block();
                 let mints: Vec<LactTx> = migrations.iter().map(|m| m.mint.clone()).collect();
                 let payload = self.pq_payload_for(self.state.height, &payout, mints);
                 let _ = reply.send(payload.map(|txs| (migrations, txs)));
@@ -4030,6 +4017,35 @@ impl Node {
         }
         self.lact_pool
             .select_for_block(MAX_LACT_TXS_PER_BLOCK, MAX_LACT_BLOCK_BYTES)
+    }
+
+    /// The migrations this node may put in a block at its tip.
+    ///
+    /// Empty while a block here may carry a bond registration: a registration
+    /// is ~8.7 KB of UTXO proof that no migration budget reserves, and a block
+    /// with both it and a full-size migration would exceed the envelope —
+    /// `with_lact` refuses the block and the producer stops. The registration
+    /// rides first; the migration waits a block (`template::may_register`).
+    fn migrations_for_block(
+        &self,
+    ) -> Vec<crate::core::lact::migration::MigrationBundle> {
+        let bond = self
+            .mining_bond
+            .read()
+            .expect("mining bond lock poisoned")
+            .clone();
+        if crate::core::template::may_register(&self.state, bond.as_ref()) {
+            return Vec::new();
+        }
+        let turns = crate::core::turnstile::Turnstile::default();
+        self.migration_pool
+            .select_for_block(
+                turns.burn_budget(self.state.height),
+                self.state.legacy_pool_remaining,
+            )
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     /// The PQ payload a template at `height` must carry from activation: the
@@ -6186,6 +6202,10 @@ impl Node {
                 if base.is_some() {
                     self.orphan.declined = true;
                 }
+                // Selected before the state and timestamp borrows below: the
+                // draw reads the whole node (bond, migration pool, tip).
+                let mut migrations: Vec<crate::core::lact::migration::MigrationBundle> =
+                    self.migrations_for_block();
                 let state = &self.state;
                 let timestamps: &[u64] = self.timestamps.make_contiguous();
                 let budget = transaction_budget(state, payouts.len(), bond.as_ref(), Some(&feed));
@@ -6200,16 +6220,6 @@ impl Node {
                 };
                 // A migration rides whole or not at all: its burn goes into this
                 // body only because its mint goes into the payload below.
-                let gates = crate::core::turnstile::Turnstile::default();
-                let mut migrations: Vec<crate::core::lact::migration::MigrationBundle> = self
-                    .migration_pool
-                    .select_for_block(
-                        gates.burn_budget(self.state.height),
-                        self.state.legacy_pool_remaining,
-                    )
-                    .into_iter()
-                    .cloned()
-                    .collect();
                 txs.extend(migrations.iter().map(|m| m.burn.clone()));
                 let build = |txs: &[crate::core::mw::Transaction]| {
                     crate::core::template::build_template_relayed(

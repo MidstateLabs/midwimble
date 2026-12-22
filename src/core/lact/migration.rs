@@ -44,7 +44,7 @@ use super::burn::{self, BurnNote};
 use super::tx::{LactKind, LactTx};
 use crate::core::mw::transaction::{Output, Transaction};
 use crate::core::turnstile::Turnstile;
-use crate::core::types::{State, COINBASE_MATURITY};
+use crate::core::types::{State, COINBASE_MATURITY, MAX_LACT_SUBMIT_BYTES};
 
 /// Most bundles a pool will hold.
 ///
@@ -61,6 +61,67 @@ pub const MAX_MIGRATIONS: usize = 256;
 /// burns is refused by the legacy body rules themselves. Selecting in burn
 /// order keeps two nodes choosing the same one from the same pool.
 pub const MAX_MIGRATIONS_PER_BLOCK: usize = 1;
+
+/// Bytes one legacy coin adds to a bundle's burn transaction.
+///
+/// The input it becomes: a commitment, an owner key and a Schnorr signature
+/// (32 + 32 + 64). Nothing else in the pair moves with the number of coins.
+pub const MIGRATION_COIN_BYTES: u64 = 32 + 32 + 64;
+
+/// The bytes a bundle costs before its coins: the burn's single output group,
+/// its kernel and offsets, the mint that receives it, and the envelope's
+/// length prefixes.
+///
+/// Measured rather than derived, and pinned by
+/// `a_bundle_at_the_input_limit_fits_a_block`, which builds a pair at
+/// [`MAX_MIGRATION_INPUTS`] and asserts its serialized length stays under
+/// [`MAX_MIGRATION_BUNDLE_BYTES`].
+pub const MIGRATION_BUNDLE_BASE_BYTES: u64 = 112_000;
+
+/// The serialized size of the PQ reward coinbase, in bytes.
+///
+/// One input on the mint account, one output, and a fixed-shape header, so it
+/// does not move with the block, the reward or the payee.
+/// `the_pq_coinbase_fits_its_reservation` pins it against a real coinbase.
+pub const PQ_COINBASE_BYTES: u64 = 110_577;
+
+/// The bytes a full relay run adds to a block: [`MAX_RELAY_HEADERS_PER_BLOCK`]
+/// headers of 144 bytes, plus the run's own `prev` hash, length prefix and the
+/// option tag it rides under.
+///
+/// [`MAX_RELAY_HEADERS_PER_BLOCK`]: crate::core::relay::MAX_RELAY_HEADERS_PER_BLOCK
+pub const RELAY_RUN_BYTES: u64 =
+    (crate::core::relay::MAX_RELAY_HEADERS_PER_BLOCK as u64) * 144 + 41;
+
+/// The bytes a block's own fields cost: both previous hashes, the extension,
+/// timestamp, target, state root, chain weight, and the empty body's three
+/// length prefixes.
+pub const BLOCK_FIELDS_BYTES: u64 = 512;
+
+/// The most a migration pair may serialize to, so that a block carrying it can
+/// always be built.
+///
+/// A PQ block is submitted, relayed and stored as one `LactBatch` envelope,
+/// bounded by [`MAX_LACT_SUBMIT_BYTES`]. Everything else a block must carry is
+/// bounded too — a full relay run, the reward coinbase, and the block's own
+/// fields — and what remains is the pair's budget. A pair over it is refused
+/// at admission (`MigrationPool::insert`) instead of being left to make every
+/// template that selects it unbuildable: `BlockTemplate::with_lact` keeps the
+/// coinbase and the mints, so an over-size pair stops the producer for as long
+/// as it is queued.
+pub const MAX_MIGRATION_BUNDLE_BYTES: u64 = MAX_LACT_SUBMIT_BYTES
+    .saturating_sub(RELAY_RUN_BYTES)
+    .saturating_sub(PQ_COINBASE_BYTES)
+    .saturating_sub(BLOCK_FIELDS_BYTES);
+
+/// Most legacy coins one migration may spend.
+///
+/// The largest bundle that fits [`MAX_MIGRATION_BUNDLE_BYTES`]. The wallet
+/// packs to it and an admission refusal names it, both derived from the same
+/// budget so the two cannot drift.
+pub const MAX_MIGRATION_INPUTS: usize = ((MAX_MIGRATION_BUNDLE_BYTES
+    .saturating_sub(MIGRATION_BUNDLE_BASE_BYTES))
+    / MIGRATION_COIN_BYTES) as usize;
 
 /// A burn and its mint, as one object.
 ///
@@ -96,6 +157,22 @@ impl MigrationBundle {
     /// The PQ transaction's id, which is what a wallet tracks as pending.
     pub fn mint_id(&self) -> Result<[u8; 32]> {
         self.mint.id().map_err(|e| anyhow!("mint id: {e}"))
+    }
+
+    /// The bytes this pair adds to a block's serialized envelope.
+    ///
+    /// The burn's bincode bytes (what the legacy body grows by), the mint's
+    /// packed length, and the u32 length prefix [`LactBatch::to_bytes`] writes
+    /// in front of every PQ transaction — the same parts
+    /// [`LactBatch::serialized_len`] counts.
+    ///
+    /// [`LactBatch::to_bytes`]: crate::core::types::LactBatch::to_bytes
+    /// [`LactBatch::serialized_len`]: crate::core::types::LactBatch::serialized_len
+    pub fn serialized_len(&self) -> Result<u64> {
+        let burn = bincode::serialized_size(&self.burn).map_err(|e| anyhow!("burn: {e}"))?;
+        Ok(burn
+            .saturating_add(4)
+            .saturating_add(self.mint.wire_len() as u64))
     }
 
     /// The pair as one message body: `u32 len ‖ bincode(burn) ‖ mint bytes`.
@@ -293,11 +370,26 @@ impl MigrationPool {
     /// Queues `bundle` after checking it, and returns the burn it moves.
     ///
     /// # Postconditions
-    /// - On `Ok(burn)` the pool holds the bundle under that burn.
-    /// - On `Err` the pool is exactly as it was: the check runs first, and a full
-    ///   pool refuses rather than evicting someone else's migration.
+    /// - On `Ok(burn)` the pool holds the bundle under that burn, and the pair
+    ///   fits a block: its serialized length is at most
+    ///   [`MAX_MIGRATION_BUNDLE_BYTES`].
+    /// - On `Err` the pool is exactly as it was: the checks run first, and a
+    ///   full pool refuses rather than evicting someone else's migration.
     pub fn insert(&mut self, bundle: MigrationBundle, state: &State, turns: &Turnstile) -> Result<[u8; 32]> {
         check_bundle(&bundle, state, turns)?;
+        // A pair a block cannot hold is one this node can never carry: every
+        // template that selects it fails to build (`with_lact` keeps the
+        // coinbase and the mints, so the envelope stays over the cap), which
+        // stops the producer for as long as the pair is queued. Refuse it at
+        // the door, where the sender can act on the reason.
+        let bytes = bundle.serialized_len()?;
+        if bytes > MAX_MIGRATION_BUNDLE_BYTES {
+            bail!(
+                "the migration pair serializes to {bytes} bytes, over the \
+                 {MAX_MIGRATION_BUNDLE_BYTES} a block can carry beside a full relay run and \
+                 its coinbase: send it as bundles of at most {MAX_MIGRATION_INPUTS} coins"
+            );
+        }
         let burn = bundle.burn_commitment()?;
         if self.bundles.contains_key(&burn) {
             bail!("burn {} is already queued", hex::encode(burn));
@@ -347,6 +439,9 @@ impl MigrationPool {
     /// - Returns bundles whose total value is at most `budget` (the velocity cap)
     ///   and at most `pool_remaining`, in burn order so two nodes select the same
     ///   set from the same pool.
+    /// - Every returned bundle fits a block: [`MigrationPool::insert`] refuses
+    ///   one that does not, and the size is checked again here so a pool filled
+    ///   by any other path can never hand a template a pair it cannot carry.
     /// - Never returns half a bundle, and never more than
     ///   [`MAX_MIGRATIONS_PER_BLOCK`]: two burns in one body share the turnstile's
     ///   owner key and would be refused.
@@ -362,6 +457,10 @@ impl MigrationPool {
             let next = total.saturating_add(value);
             if next > cap {
                 continue;
+            }
+            match bundle.serialized_len() {
+                Ok(bytes) if bytes <= MAX_MIGRATION_BUNDLE_BYTES => {}
+                _ => continue,
             }
             total = next;
             out.push(bundle);
@@ -452,14 +551,59 @@ mod tests {
     }
 
     fn bundle(coin: &Spendable, to: &PqAddress, rng: &mut TestRng) -> MigrationBundle {
+        bundle_of(std::slice::from_ref(coin), to, rng)
+    }
+
+    /// A funded state holding `count` coins of `value`, and the openings that
+    /// spend them.
+    fn funded(count: usize, value: u64) -> (State, Vec<Spendable>, PqAddress) {
+        let mut state = State::genesis();
+        let mut spend = Vec::with_capacity(count);
+        for _ in 0..count {
+            let blinding = random_scalar();
+            let owner_secret = random_scalar();
+            let commitment = compress(&commit(value, &blinding));
+            let owner_key = compress(&curve25519_dalek::ristretto::RistrettoPoint::mul_base(
+                &owner_secret,
+            ));
+            let output = Output {
+                commitment,
+                owner_key,
+                ephemeral_key: owner_key,
+                view_tag: 0,
+                payload: vec![0u8; PAYLOAD_LEN],
+                recovery_commitment: [0u8; 32],
+            };
+            let entry = UtxoEntry {
+                output_hash: output.metadata_hash(),
+                owner_key,
+                recovery_commitment: [0u8; 32],
+                height: 1,
+                coinbase: false,
+            };
+            state.utxo_set.insert(utxo_leaf(&commitment, &entry), true);
+            state.utxos.insert(commitment, entry);
+            spend.push(Spendable {
+                commitment,
+                value,
+                blinding,
+                owner_secret,
+            });
+        }
+        (state, spend, alt())
+    }
+
+    /// A pair burning `coins` into `to`, as a wallet builds it.
+    fn bundle_of(coins: &[Spendable], to: &PqAddress, rng: &mut TestRng) -> MigrationBundle {
         let ctx = LactContext::init(&[3u8; 48]);
+        let total = coins.iter().map(|c| c.value).sum();
         let note = BurnNote {
-            value: coin.value,
+            value: total,
             mask: random_scalar().to_bytes(),
             recipient: BurnNote::recipient_of(to),
         };
         let burn = build_transaction_with_burn(
-            std::slice::from_ref(coin),
+            coins,
             &[],
             Some(&note),
             &crate::core::mw::WalletKeys::random().address(),
@@ -469,7 +613,7 @@ mod tests {
         .expect("burn transaction")
         .tx;
         let burn_commitment = note.output().expect("burn output").commitment;
-        let (pay, opening) = Coin::create(&ctx, coin.value, rng).expect("coin");
+        let (pay, opening) = Coin::create(&ctx, total, rng).expect("coin");
         let mint = LactTx::mint(
             &ctx,
             MintTicket {
@@ -541,6 +685,118 @@ mod tests {
         // And it goes once its burn is in a block.
         assert_eq!(pool.remove_confirmed(&[burn]), 1);
         assert!(pool.is_empty());
+    }
+
+    /// A pair at the input limit fits a block that relays a full run: the
+    /// budget is what admission refuses on and what the wallet packs to, so a
+    /// pair it admits can always be mined.
+    #[test]
+    fn a_bundle_at_the_input_limit_fits_a_block() {
+        use crate::core::anchor::HeaderLink;
+        use crate::core::relay::{RelayHeaders, MAX_RELAY_HEADERS_PER_BLOCK};
+        use crate::core::template::pq_coinbase;
+        use crate::core::types::{Extension, LactBatch, MAX_LACT_SUBMIT_BYTES};
+
+        let (_, coins, to) = funded(MAX_MIGRATION_INPUTS, 70_000_000);
+        let mut rng = TestRng { state: 0x5151 };
+        let pair = bundle_of(&coins, &to, &mut rng);
+        let bytes = pair.serialized_len().expect("length");
+        assert!(
+            bytes <= MAX_MIGRATION_BUNDLE_BYTES,
+            "a pair at the input limit fits the budget: {bytes} > {MAX_MIGRATION_BUNDLE_BYTES}"
+        );
+
+        // The block it makes: the burn in the body, the mint in the payload,
+        // the reward coinbase, and a full relay run.
+        let ctx = LactContext::init(&[3u8; 48]);
+        let coinbase = pq_coinbase(&ctx, 95_000, &to, &mut rng)
+            .expect("coinbase")
+            .expect("a height that pays a reward");
+        assert_eq!(
+            coinbase.wire_len() as u64,
+            PQ_COINBASE_BYTES,
+            "the coinbase reservation is the coinbase's own size"
+        );
+        let relay = RelayHeaders {
+            prev: [0u8; 32],
+            headers: (0..MAX_RELAY_HEADERS_PER_BLOCK)
+                .map(|_| HeaderLink {
+                    post_tx_midstate: [0u8; 32],
+                    state_root: [0u8; 32],
+                    timestamp: 0,
+                    target: [0xffu8; 32],
+                    nonce: 0,
+                    final_hash: [0u8; 32],
+                })
+                .collect(),
+        };
+        let batch = crate::core::types::Batch {
+            prev_midstate: [0u8; 32],
+            prev_header_hash: [0u8; 32],
+            body: crate::core::mw::transaction::Transaction::aggregate(
+                std::slice::from_ref(&pair.burn),
+            )
+            .expect("aggregate"),
+            coinbase: None,
+            extension: Extension {
+                nonce: 0,
+                final_hash: [0u8; 32],
+            },
+            timestamp: 0,
+            target: [0xffu8; 32],
+            state_root: [0u8; 32],
+            aux_pow: None,
+            registrations: Vec::new(),
+            miner: None,
+            relay: Some(relay),
+            chain_weight: 0,
+        };
+        let len = LactBatch::serialized_len(&batch, &[coinbase, pair.mint.clone()]).expect("length");
+        assert!(
+            len <= MAX_LACT_SUBMIT_BYTES,
+            "the block a full-size pair makes fits the envelope: {len} > {MAX_LACT_SUBMIT_BYTES}"
+        );
+    }
+
+    /// A pair over the budget is refused at the door, naming the size that
+    /// would fit; the same pair one coin under is admitted. This is the
+    /// 1,078-coin bundle whose block serialized to 477,655 bytes: nodes took
+    /// it, and then no block could be built while it was queued.
+    #[test]
+    fn a_pair_a_block_cannot_hold_is_refused() {
+        let turns = Turnstile {
+            h_pq: 10,
+            h_sunset: 20,
+            max_burn_per_block: u64::MAX,
+            h_burn_cap_raise: u64::MAX,
+            max_burn_per_block_v2: u64::MAX,
+        };
+        let mut rng = TestRng { state: 0x6161 };
+        let mut pool = MigrationPool::with_limits(4);
+
+        let (state, coins, to) = funded(MAX_MIGRATION_INPUTS + 2, 70_000_000);
+        let over = bundle_of(&coins, &to, &mut rng);
+        let bytes = over.serialized_len().expect("length");
+        assert!(
+            bytes > MAX_MIGRATION_BUNDLE_BYTES,
+            "the fixture is over the budget: {bytes}"
+        );
+        let err = pool
+            .insert(over, &state, &turns)
+            .expect_err("a pair a block cannot hold is refused");
+        let text = format!("{err}");
+        assert!(text.contains(&format!("{bytes} bytes")), "{text}");
+        assert!(
+            text.contains(&format!("at most {MAX_MIGRATION_INPUTS} coins")),
+            "the refusal names a size that fits: {text}"
+        );
+        assert!(pool.is_empty(), "nothing was queued");
+
+        let (state, coins, to) = funded(MAX_MIGRATION_INPUTS, 70_000_000);
+        let fits = bundle_of(&coins, &to, &mut rng);
+        pool.insert(fits, &state, &turns)
+            .expect("a pair at the limit is admitted");
+        assert_eq!(pool.len(), 1);
     }
 
     /// The halves must name each other: a ticket pointing at another burn, a

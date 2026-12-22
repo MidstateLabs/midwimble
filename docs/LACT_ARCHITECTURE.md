@@ -397,10 +397,21 @@ output or a legacy coinbase, and crossing the height purges what the pool
 held. Templates draw a migration whole: `/mining/template`, `/lact/template`
 and `/merge/job` take the burns and the payload's mints from one call
 (`NodeHandle::pq_payload_with_migrations`), so the body holds exactly the burns
-the mints name; a block that carried a bundle drops it from the pool.
+the mints name; a block that carried a bundle drops it from the pool. A pair
+is admitted only if a block can hold it: the block envelope is bounded by
+`MAX_LACT_SUBMIT_BYTES`, and `MigrationPool::insert` refuses a pair over
+`MAX_MIGRATION_BUNDLE_BYTES` — what is left after a full relay run, the reward
+coinbase and the block's own fields. A pair that fits alone but not beside a
+registration is not selected into that block: `template::may_register` lets the
+registration ride first. Without the bound a queued pair that no block could
+carry stopped the producer outright (`with_lact` keeps the coinbase and the
+mints, so trimming cannot rescue it).
 
 **The wallet.** `wallet migrate` packs the spendable coins into bundles of at
-most the cap in force at the node's next block, submits one pair per bundle, and
+most the cap in force at the node's next block *and* at most
+`MAX_MIGRATION_INPUTS` coins — the largest pair that fits a block beside a full
+relay run and the reward coinbase (a legacy input is a fixed 128 bytes, so the
+coin count is the size). It submits one pair per bundle, and
 refuses a single legacy output over that cap up front, naming the way out that
 exists there: a burn spends whole coins and keeps no legacy change, so before
 `H_PQ` such an output has to be split with a legacy send-to-self (and the split

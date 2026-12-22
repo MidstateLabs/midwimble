@@ -360,6 +360,35 @@ fn choose_relay(
     None
 }
 
+/// Whether a block this producer builds may carry a bond registration.
+///
+/// The producer's own bond, then its co-bonds', ride in its blocks until the
+/// chain has them, one a block. A registration is a UTXO proof of 256
+/// siblings — about 8.7 KB — and no migration budget reserves it, so a block
+/// that carries one cannot also carry a full-size migration: the envelope
+/// would exceed [`MAX_LACT_SUBMIT_BYTES`](crate::core::types::MAX_LACT_SUBMIT_BYTES)
+/// and `BlockTemplate::with_lact` would refuse the block, stopping the
+/// producer. Selection asks this first and lets the registration ride; the
+/// migration waits a block.
+///
+/// A registration past its eligibility never registers
+/// ([`Bond::eligible_at`](crate::core::bond::Bond::eligible_at) runs down with
+/// time), so it does not hold migrations back.
+pub fn may_register(state: &State, bond: Option<&MinerBond>) -> bool {
+    let now = crate::core::state::current_timestamp();
+    bond.into_iter()
+        .flat_map(|b| {
+            std::iter::once((b.bond_id, b.registration.as_ref())).chain(
+                b.co_bonds
+                    .iter()
+                    .map(|c| (c.bond_id, c.registration.as_ref())),
+            )
+        })
+        .filter(|(id, _)| !state.bonds.contains_key(id))
+        .filter_map(|(_, r)| r)
+        .any(|r| r.eligible_at(now))
+}
+
 /// The block weight a block on `state` paying `payouts` coinbase outputs has
 /// left for transactions: what its coinbase kernel, the next registration
 /// the producer's bonds carry (its own, then its co-bonds', one a block until

@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::lact::burn::BurnNote;
 use crate::core::lact::coin::{Coin, LactContext, Opening};
 use crate::core::lact::ledger::{output_outpoint, LactUtxoSet};
+use crate::core::lact::migration::{MAX_MIGRATION_BUNDLE_BYTES, MAX_MIGRATION_INPUTS};
 use crate::core::lact::params::{MASK_ROW_BYTES, M, D, N};
 use crate::core::lact::stealth::{MasterSeed, PqAddress, ScanKey, SpendKey, MASTER_SEED_BYTES};
 use crate::core::lact::tx::{LactKind, LactTx, MintTicket, PayRef, SpendRef};
@@ -479,13 +480,23 @@ pub fn transfer(
     Ok(tx)
 }
 
-/// Packs `spend` into whole-UTXO bundles of at most the height's cap each.
+/// Packs `spend` into whole-UTXO bundles a block can hold.
 ///
-/// A migration burns whole UTXOs and keeps no legacy change, so the cap is the
-/// per-block burn cap in force at `height`
-/// ([`max_turnstile_burn_per_block`](crate::core::turnstile::max_turnstile_burn_per_block)):
-/// a wallet holding more than that has to move in several blocks. Coins are
-/// packed greedily in the order given; each bundle's sum is at most that cap.
+/// A migration burns whole UTXOs and keeps no legacy change, so two limits
+/// bind: the cap is the per-block burn cap in force at `height`
+/// ([`max_turnstile_burn_per_block`](crate::core::turnstile::max_turnstile_burn_per_block)),
+/// and the pair the wallet builds — the burn and the mint that receives it —
+/// has to fit the block envelope beside a full relay run and the PQ coinbase,
+/// which [`MAX_MIGRATION_INPUTS`] coins is the most that does. Coins are packed
+/// greedily in the order given; each bundle's sum is at most the cap and its
+/// count at most that limit.
+///
+/// The count is not a second rule but the same one measured: a legacy input is
+/// a fixed 128 bytes, so a bundle's size is its coin count, and
+/// [`MAX_MIGRATION_INPUTS`] is [`MAX_MIGRATION_BUNDLE_BYTES`] less the pair's
+/// fixed cost, divided by that. A value-only split put 1,078 coins into one
+/// bundle whose block serialized to 477,655 bytes, over the 440,000 a node
+/// accepts; the node could then build no block at all while it was queued.
 ///
 /// `height` decides the cap *and* explains a refusal, and it is the only input
 /// that does either: what an owner can do about an output over the cap depends
@@ -495,8 +506,9 @@ pub fn transfer(
 /// explains the refusal with another.
 ///
 /// # Postconditions
-/// - `Ok(bundles)` with `bundles.iter().flatten().count() == spend.len()` and
-///   every bundle's total `<= max_turnstile_burn_per_block(height)`, or
+/// - `Ok(bundles)` with `bundles.iter().flatten().count() == spend.len()`,
+///   every bundle's total `<= max_turnstile_burn_per_block(height)`, and every
+///   bundle's count `<= MAX_MIGRATION_INPUTS`, or
 /// - `Err` naming the first coin larger than that cap, with the way out that
 ///   actually exists at `height`: split it before activation, wait for the
 ///   raise, or — over the raised cap too — that it is stranded.
@@ -548,7 +560,11 @@ pub fn migration_chunks(
     let mut current: Vec<Spendable> = Vec::new();
     let mut total = 0u64;
     for coin in spend {
-        if !current.is_empty() && total.saturating_add(coin.value) > cap {
+        // Two limits, one bundle: the value a block may burn, and the coins a
+        // block's envelope can hold beside a full relay run and the coinbase.
+        if !current.is_empty()
+            && (total.saturating_add(coin.value) > cap || current.len() >= MAX_MIGRATION_INPUTS)
+        {
             bundles.push(std::mem::take(&mut current));
             total = 0;
         }
@@ -615,6 +631,20 @@ pub fn migrate(
     .map_err(|e| anyhow!("mint: {e}"))?;
     if mint.kind != LactKind::Mint {
         bail!("the mint is not a mint");
+    }
+    // The same bound the node's pool refuses on, checked before the pair is
+    // sent: a bundle over it would be refused at `/lact/migrate`, and one that
+    // somehow got queued would make every block that selected it unbuildable.
+    let bytes = bincode::serialized_size(&built.tx)
+        .map_err(|e| anyhow!("burn: {e}"))?
+        .saturating_add(4)
+        .saturating_add(mint.wire_len() as u64);
+    if bytes > MAX_MIGRATION_BUNDLE_BYTES {
+        bail!(
+            "this migration serializes to {bytes} bytes, over the {MAX_MIGRATION_BUNDLE_BYTES} \
+             a block can carry beside a full relay run and its coinbase: migrate at most \
+             {MAX_MIGRATION_INPUTS} coins at a time"
+        );
     }
     Ok(Migration {
         burn_tx: built.tx,
@@ -938,6 +968,32 @@ mod tests {
             .collect();
         assert_eq!(totals, vec![60 * crate::core::types::COIN, cap]);
         assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), spend.len());
+    }
+
+    /// A balance whose coins are individually tiny but numerous is split by
+    /// the block's size, not only its value: 1,078 coins of 0.07 MDW fit the
+    /// 1,000 MDW cap as one bundle, and that bundle's block serialized to
+    /// 477,655 bytes — over the 440,000 a node accepts, which stopped the
+    /// producer for as long as the pair was queued.
+    #[test]
+    fn a_balance_of_many_coins_is_split_by_the_block_size() {
+        use crate::core::turnstile::H_BURN_CAP_RAISE;
+        let spend: Vec<Spendable> = (0..1_078).map(|_| spendable(70_000_000)).collect();
+        let chunks = migration_chunks(&spend, H_BURN_CAP_RAISE).expect("chunks");
+        assert!(chunks.len() > 1, "one bundle would not fit a block");
+        assert_eq!(
+            chunks.iter().map(|c| c.len()).sum::<usize>(),
+            spend.len(),
+            "every coin lands in exactly one bundle"
+        );
+        for chunk in &chunks {
+            assert!(
+                chunk.len() <= MAX_MIGRATION_INPUTS,
+                "a bundle holds at most {MAX_MIGRATION_INPUTS} coins, not {}",
+                chunk.len()
+            );
+        }
+        assert_eq!(chunks.len(), 1_078usize.div_ceil(MAX_MIGRATION_INPUTS));
     }
 
     /// A single output over the cap is named before anything is built: it can

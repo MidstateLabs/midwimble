@@ -649,7 +649,11 @@ midwimble wallet migrate --yes --wallet ~/.midwimble/wallet.mww
 block's **per-block turnstile cap** — 100 MDW below block `105,000`, 1,000 MDW
 from it until the seal — and submits one `MigrationBundle` per bundle. A block
 carries at most one migration, so a wallet moving more than one cap's worth
-needs one block per bundle. A single legacy output worth more than the cap in
+needs one block per bundle. Size binds as well as value: a pair has to fit the
+block envelope beside a full midstate relay run and the reward coinbase, which
+is at most 74 coins at the current block shape, so a wallet of many small coins
+is split by size too — 1,078 coins of 0.07 MDW is 15 bundles, not one. A single
+legacy output worth more than the cap in
 force cannot be burned at all — a migration spends whole coins and keeps no
 legacy change — so `migrate` refuses it up front and names the one way out that
 exists at the chain's height: before block `87,000`, split it with a legacy
