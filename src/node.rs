@@ -3362,6 +3362,23 @@ impl Node {
             self.handle_new_batch(block.batch, from);
             return;
         }
+        // A block that is already this node's tip is a duplicate, not a fork:
+        // its parent is the block *below* the tip, so the tip-extension test
+        // further down fails and it would be taken to `on_lact_fork_block`.
+        // There it is judged against its parent's state, which lands on the
+        // same weight and midstate as the tip — and `choose_best_state` answers
+        // a full tie with its second argument, so the node re-adopted and
+        // re-broadcast the block it already had, once per delivery. A tip that
+        // keeps re-announcing itself filled the log with "PQ fork block at
+        // height N replaced 1 block(s)" while the tip never moved.
+        //
+        // The legacy lane has always screened this in `handle_new_batch`; the
+        // PQ lane had no such test. A submitter still hears `Ok`: the block is
+        // on the chain, so there is nothing to refuse.
+        if hash == self.state.header_hash {
+            self.resolve_block(&hash, Ok(()));
+            return;
+        }
         if let Some(why) = self.lact_ready() {
             self.resolve_block(&hash, Err(why));
             return;
@@ -7120,6 +7137,54 @@ mod liveness_tests {
             !node.network.is_banned(&peer),
             "a PQ block accepted on its lane does not blame its sender"
         );
+    }
+
+    /// A PQ block that is already this node's tip is a duplicate, not a fork.
+    ///
+    /// Its parent is the block below the tip, so the tip-extension test fails
+    /// and the block used to be taken to `on_lact_fork_block`. There it is
+    /// judged against its parent's state, which lands on the tip's own weight
+    /// and midstate — and `choose_best_state` answers a full tie with its
+    /// second argument, so the node adopted the block it already had and
+    /// broadcast it again, once per delivery. A tip that re-announced itself
+    /// logged "PQ fork block at height N replaced 1 block(s)" indefinitely
+    /// while the tip never moved.
+    #[tokio::test]
+    async fn a_pq_block_that_is_already_the_tip_is_not_taken_as_a_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spend, output) = coin(1_000_000);
+        let (mut node, _handle) = node_at(dir.path(), H_PQ, &output).await;
+        let (block, _header) = pq_block_at(&mut node);
+        let peer = PeerId::random();
+
+        // The tip is this block. The fixture's storage is genesis only — see
+        // `node_at` — so a block at this height cannot be committed, and the
+        // tip is left as adoption would leave it: the block's own hash and
+        // the height its parent was at.
+        node.state.header_hash = block.batch.extension.final_hash;
+        node.state.height = H_PQ + 1;
+
+        // It arrives again: gossip hands every relay back to its origin, and
+        // a pool re-submits what it already sent.
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        node.block_replies
+            .entry(block.batch.extension.final_hash)
+            .or_default()
+            .push(reply);
+        node.on_lact_block(block.clone(), Some(peer));
+        assert!(
+            node.block_validation.is_none(),
+            "a block that is already the tip never enters the fork path"
+        );
+        assert_eq!(
+            node.state.header_hash, block.batch.extension.final_hash,
+            "the tip did not move"
+        );
+        answer
+            .await
+            .expect("the submitter was answered")
+            .expect("a block already on the chain is accepted");
+        assert!(!node.network.is_banned(&peer));
     }
 
     /// A bare PQ block on an earlier parent is not run through the legacy fork
